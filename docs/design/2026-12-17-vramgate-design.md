@@ -1,0 +1,387 @@
+# vramgate — Design Spec
+
+- **Date:** 2026-12-17
+- **Status:** Approved, pending implementation plan
+- **Repo:** https://github.com/Cl3mi/vramgate (public portfolio project)
+
+## 1. Purpose
+
+vramgate is a production-hardened gateway for running several local AI models on **one GPU server**. It covers chat LLMs, embedders/rerankers, speech-to-text (ASR) and OCR (via vision-language models). Clients see one OpenAI-compatible API.
+
+The target is a company that must keep inference data in-house: **"offline inference, online management"**. The machine has internet access for downloading models and images, but **no prompt, document or response ever leaves the box**.
+
+The project is also a portfolio piece. Its novel engineering is a **Go VRAM orchestrator** that LiteLLM lacks: VRAM-budget scheduling, model lifecycle, fast model switching, self-rotating mTLS, and a verified model supply chain.
+
+### 1.1 Goals
+
+- One OpenAI-compatible endpoint for chat, embeddings, rerank, transcription and OCR.
+- Several models resident in VRAM at once. Switching one model for another is a single command and is invisible to clients (stable aliases).
+- Fast switching: weights are pre-downloaded to local NVMe. vLLM models have an optional warm standby (sleep mode).
+- Security by default: API keys at the edge, mTLS between components, no egress from inference components, hardened containers, verified downloads.
+- Runs on the developer's 6 GB GTX 1660 SUPER (`dev` profile) and targets a single ~96 GB GPU server (`prod` profile).
+- The whole system is testable in CI without a GPU.
+
+### 1.2 Non-goals (v1)
+
+- Multi-GPU or multi-node placement. The runtime backend sits behind an interface so a Kubernetes backend can come later, but v1 ships Docker only.
+- End-user SSO/OIDC. v1 authenticates services by API key only.
+- Fully air-gapped install (no internet at all). See the roadmap.
+- Fine-tuning, training, prompt management, a chat UI.
+
+## 2. Hardware and runtime profiles
+
+| | `dev` profile | `prod` profile |
+|---|---|---|
+| GPU | GTX 1660 SUPER, 6 GB, Turing (CC 7.5) | single GPU, ~96 GB (e.g. RTX PRO 6000 Blackwell / H100 NVL class) |
+| Chat LLM | llama.cpp server (small quantized GGUF) | vLLM |
+| Embeddings + rerank | TEI (Turing image) | TEI |
+| ASR | speaches (faster-whisper, small model) | speaches (large model) |
+| OCR | llama.cpp multimodal, small VL model | vLLM with VL model (e.g. Qwen2.5-VL / olmOCR class) |
+| Typical behaviour | frequent swapping, few models resident | VRAM-budget packing, ~3+ models resident |
+
+OCR deliberately has **no dedicated endpoint**: it is a VL model behind `/v1/chat/completions` with image input. No extra runtime type is needed.
+
+## 3. Architecture
+
+```
+ clients (apps, services)
+     │  HTTPS (company CA cert), API key
+     ▼
+┌──────────────────┐  network: edge (only published port: 443)
+│ Caddy + sidecar  │  TLS termination, body-size limits, security headers, access logs
+└────────┬─────────┘
+         │ mTLS (sidecar ⇄ sidecar)
+┌────────▼─────────┐  network: control (internal)        ┌──────────┐
+│ LiteLLM + sidecar│────────────────────────────────────▶│ Postgres │
+└────────┬─────────┘  virtual keys, budgets, rate limits, └──────────┘
+         │            per-key model allow-lists, usage logging
+         │ mTLS (LiteLLM sidecar → orchestrator, native Go TLS)
+┌────────▼──────────────────────────────────────────────┐
+│ vramgate orchestrator (Go, distroless, non-root)      │
+│  catalog · model store · scheduler · reconciler       │
+│  reverse proxy + queues · internal CA · NVML metrics  │
+│  admin API on Unix socket only · audit log            │
+└──┬──────────────────────┬──────────────────────┬──────┘
+   │ Docker API           │ network: runtime     │ network: egress
+┌──▼──────────────┐  ┌────▼───────────────────┐  │ (model/image downloads,
+│ docker-socket-  │  │ runtime containers:    │  │  corporate proxy aware)
+│ proxy (allowlist)│ │ vLLM · llama.cpp · TEI │  ▼
+└─────────────────┘  │ · speaches (on demand) │  Hugging Face Hub
+                     └────────────────────────┘
+ Prometheus + Grafana on network: control (scrape via mTLS)
+```
+
+### 3.1 Components and responsibilities
+
+| Component | Owns | Does not own |
+|---|---|---|
+| **Caddy** (edge) | TLS with the company certificate, request-size limits, header hygiene, access logs | auth, routing logic |
+| **LiteLLM proxy** | API product: virtual keys, budgets, RPM/TPM limits, model allow-lists, usage/spend logging, OpenAI API surface | anything GPU-related |
+| **Postgres** | LiteLLM keys, spend, usage | — |
+| **vramgate orchestrator** | catalog, model store, VRAM scheduling, runtime lifecycle, request proxying to runtimes, internal CA, GPU metrics, admin API, audit | API keys and quotas |
+| **vramgate sidecar** | mTLS for third-party components (Caddy, LiteLLM) that cannot hot-reload certificates | — |
+| **docker-socket-proxy** | restricts the Docker API to `containers/*` and `images/*` | — |
+| **Runtimes** | inference | networking beyond the `runtime` network |
+| **Prometheus + Grafana** | metrics, dashboards, alert rules (all provisioned as code) | — |
+
+### 3.2 Networks
+
+| Network | Members | `internal` |
+|---|---|---|
+| `edge` | Caddy | no (publishes 443) |
+| `control` | Caddy, LiteLLM, Postgres, orchestrator, Prometheus, Grafana | yes |
+
+Sidecars share their component's network namespace (`network_mode: service:<name>`), so they inherit its network memberships. Caddy is the only container on both `edge` and `control`.
+| `runtime` | orchestrator, runtime containers | yes |
+| `docker-api` | orchestrator, docker-socket-proxy | yes |
+| `egress` | orchestrator only | no |
+
+Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemetry and outbound callbacks are disabled.
+
+### 3.3 Single binary
+
+`cmd/vramgate` builds one static Go binary with these subcommands:
+
+- `serve`: the orchestrator.
+- `sidecar`: the mTLS sidecar.
+- `models`: `pull | list | activate | deactivate | standby | swap | gc`.
+- `ca`: `init | status`.
+- `doctor`: environment checks.
+- `litellm-config`: renders the LiteLLM model list from the catalog.
+
+## 4. Model lifecycle and scheduling
+
+### 4.1 Three layers
+
+1. **Catalog** (`catalog/<profile>.yaml`, versioned in git). Every model the box *may* run. Each entry has:
+   - `id`, `modality` (`chat | embed | rerank | asr | ocr`), `runtime` (`vllm | llamacpp | tei | speaches`)
+   - runtime image **pinned by digest**
+   - Hugging Face repo **pinned to a commit SHA**, plus an optional file include list
+   - `vram_estimate_mib`, runtime args, per-model `load_timeout`, `request_timeout`, `max_queue`
+   - `allow_pickle` (default `false`)
+2. **Model store** (`/var/lib/vramgate/models/<id>@<revision>/`, on local NVMe). Verified weights plus a `manifest.json` (file list, SHA-256, size, pull time). Runtimes mount their model directory **read-only**.
+3. **Active set** (`/var/lib/vramgate/state.json`, written atomically: temp file + fsync + rename). Holds the desired state of each model and the alias mapping. A restart restores it.
+
+### 4.2 States
+
+```
+              pull                activate(pinned)
+  (catalog) ───────▶ stored ─────────────────────────▶ active ◀──┐
+                       │  ▲    activate --on-demand              │ wake
+                       │  │ deactivate                           │
+                       ▼  │                                      │
+                    on-demand ──(first request)──▶ loaded ──▶ standby (vLLM only)
+                       │                            │ idle + VRAM needed
+                       │                            ▼
+                       │                         evicted ──▶ (back to on-demand)
+                    disabled
+  any loading state ──load error / OOM──▶ failed(reason)
+```
+
+- **active (pinned):** always loaded. Its VRAM is reserved first and it is never evicted.
+- **on-demand:** loaded on its first request and evictable (LRU) when idle and VRAM is needed.
+- **standby (vLLM only):** vLLM sleep mode. Weights are offloaded to host RAM, VRAM is mostly released, and the model wakes in seconds. This is an adapter capability: adapters without it report `standby: unsupported`.
+- **failed:** the reservation is released and the reason is recorded. A circuit breaker blocks automatic retries until an operator acts or the backoff window expires.
+
+### 4.3 Aliases
+
+- Clients call stable role names (`chat`, `embed`, `rerank`, `asr`, `ocr`, plus any custom names). Each maps to exactly one concrete model id.
+- Concrete ids remain addressable.
+- **Who resolves aliases:** the orchestrator. LiteLLM's model list (rendered by `vramgate litellm-config`) holds aliases and catalog ids, all pointing at the orchestrator. A swap therefore changes **no LiteLLM config**. Only adding *new catalog entries* needs a re-render plus a LiteLLM reload.
+- **Per-key allow-lists** in LiteLLM refer to aliases and/or ids.
+
+### 4.4 Swap semantics
+
+`vramgate models swap <alias> <from-id> <to-id>`:
+
+1. **Pre-check:** `<to-id>` is in the store with a valid manifest. If not, fail immediately and do not download implicitly.
+2. **If `<to-id>` fits in the free budget:** load it alongside `<from-id>`, wait for readiness, flip the alias atomically, then drain and unload `<from-id>`. **Zero downtime.**
+3. **If it does not fit:** mark `<from-id>` draining (no new requests; new requests for the alias wait in that alias's queue), wait for in-flight requests (bounded by `drain_timeout`), unload, load `<to-id>`, flip the alias, release the queue. Downtime equals the drain time plus the load time. The CLI reports this up front.
+4. If loading `<to-id>` fails, **roll back**: reload `<from-id>` and keep the alias unchanged.
+5. Every step is recorded as an audit event.
+
+### 4.5 Scheduler
+
+- **Inputs:** total VRAM budget (configurable: total minus a safety margin), catalog entries, current reservations, learned VRAM figures, the queue of pending load requests.
+- **Pure core:** `Decide(state, event) -> []Action`. It has no I/O, so it is testable in isolation. The surrounding loop executes the actions against the backend and feeds results back in as events.
+- **Reservation order:** pinned models first, then on-demand models in request order.
+- **Eviction:** LRU among models that are **idle (no in-flight requests), unpinned and not loading**. Standby is preferred over a full unload when supported.
+- **Fails fast:** if a request cannot fit even after every possible eviction, return `503` with `Retry-After` and an OpenAI-format error. Never queue indefinitely.
+- **Bounded queues:** per model `max_queue` and `queue_timeout`. Overflow → `429`/`503`.
+- **Learned VRAM:** after each load, measure actual per-process usage via NVML and persist it. Later reservations use `max(estimate, learned)`.
+- **vLLM:** `--gpu-memory-utilization` is computed as `reservation_mib / total_vram_mib`.
+
+**Invariants** (enforced by property-based tests):
+
+1. The sum of reservations never exceeds the budget.
+2. Pinned models are never evicted.
+3. A model with requests in flight is never evicted.
+4. An alias only ever points at a model in state `loaded`/`active`, or at a model whose queue is held during a swap.
+5. Every load has a matching release when it fails.
+
+## 5. Request path
+
+1. Client → Caddy (TLS, size limits) → LiteLLM (key auth, limits, allow-list) → orchestrator over mTLS.
+2. The orchestrator resolves the alias to a model id. If the model is loaded, it proxies the request. If not, it enqueues the request and triggers a load through the scheduler. Concurrent requests share one load.
+3. The orchestrator proxies to the runtime over the `runtime` network (plain HTTP, isolated network):
+   - **SSE streaming is passed through without buffering.**
+   - A client disconnect cancels the upstream request.
+4. Errors use the **OpenAI error schema**, with a correct HTTP status: `400`, `404` (unknown model), `429`, `503` + `Retry-After`, `504`.
+5. **Transcription uploads** get a size limit configured separately (larger than for JSON bodies), enforced at Caddy and in the orchestrator.
+
+## 6. Security
+
+### 6.1 Edge and API auth
+
+- Caddy terminates TLS with the company's certificate (a self-signed certificate for `dev`), TLS 1.2+ only. It sets HSTS and security headers and strips hop-by-hop and spoofable headers (`X-Forwarded-*` are rewritten).
+- LiteLLM virtual keys authenticate services: one key per team or app, with budgets, RPM/TPM limits and model allow-lists.
+- The LiteLLM master key and admin UI are **not reachable through Caddy**. Admins use an SSH tunnel.
+
+### 6.2 mTLS between components
+
+- **PKI:**
+  - `vramgate ca init` creates a root CA (10 years, ECDSA P-256) and an intermediate CA (1 year) held by the orchestrator. The root key can be moved off the box after init.
+  - Leaf certificates last **7 days**, renew at **2/3 of their lifetime**, and are backdated 5 minutes against clock skew.
+  - Identities are SAN URIs: `spiffe://vramgate/<service>`.
+- **Distribution:** the orchestrator writes each service's key and certificate into a per-service volume (`certs-<service>`, mounted read-only into its consumer). Consumers watch the files (fsnotify plus a periodic poll as fallback). **No network enrollment and no bootstrap tokens.**
+- **Sidecar pattern:** Caddy and LiteLLM can't hot-reload certificates, and LiteLLM can't enforce client certificates. Each gets a `vramgate sidecar` sharing its network namespace (`network_mode: service:<name>`), and the component talks plain HTTP to `localhost`. Sidecars and the orchestrator load certificates per handshake (`GetCertificate` / `GetClientCertificate`), so **rotation never needs a restart or drops a connection**.
+- **Authorization per hop:**
+
+  | Endpoint | Allowed identities |
+  |---|---|
+  | orchestrator data API | `litellm`, `prometheus` |
+  | LiteLLM ingress sidecar | `caddy` |
+  | orchestrator metrics | `prometheus` |
+
+- **Prometheus** scrapes with a client certificate from its own volume. Prometheus re-reads the certificate files itself.
+- **Runtimes:** no mTLS. They are protected by the isolated `runtime` network and have no published ports.
+- **Mode:** `mtls.mode: required | permissive` (default `required`). `permissive` accepts connections without a valid client certificate, logs a warning per connection, and sets the health check to `degraded`. It exists **only** as a documented operator escape hatch.
+- **Early warning:**
+  - metric `vramgate_cert_expiry_seconds{service}`
+  - health check `degraded` when any certificate has less than 48 h left
+  - Prometheus alert rule
+  - `vramgate doctor` checks the certificate chain and the clock
+
+### 6.3 Admin plane
+
+- The admin API is served **only on a Unix socket** (`/run/vramgate/admin.sock`), mode `0660`, group `vramgate-admin`. No network listener exists for admin operations.
+- The CLI talks to that socket.
+- Every admin action emits a structured audit event (JSON, with actor uid from `SO_PEERCRED`, action, target and result).
+
+### 6.4 Containers
+
+- **Policy, enforced by an integration test that inspects running containers:**
+  - non-root user
+  - `read_only: true` root filesystem with explicit `tmpfs` for `/tmp`
+  - `cap_drop: [ALL]`, `security_opt: no-new-privileges`
+  - pids and memory limits
+  - images referenced by digest
+- Our own images are distroless and static.
+- Runtime containers are created only by the orchestrator, only from catalog templates, with these security options hard-coded (the catalog cannot override them). GPU access is via CDI (`nvidia.com/gpu=all`).
+- **Docker socket risk:** the socket proxy allows only the `containers` and `images` endpoints. The remaining risk (anyone who controls the orchestrator can create containers) is documented in `docs/THREAT_MODEL.md`.
+
+### 6.5 Secrets
+
+- Docker secrets (files) hold the LiteLLM master key, the Postgres password and the CA key passphrase.
+- Components that only accept environment variables get them through a minimal entrypoint shim that reads the `_FILE` path.
+- No secrets in compose files, images or logs.
+
+### 6.6 Privacy
+
+- LiteLLM stores usage metadata (key, model, tokens, latency) but **not prompt or response bodies** by default.
+- Orchestrator logs never contain request bodies.
+
+### 6.7 Egress and corporate proxies
+
+- Only the orchestrator's `pull` path and the Docker daemon (for image pulls) reach the internet.
+- The orchestrator honours `HTTPS_PROXY`/`NO_PROXY` and a custom CA bundle for TLS-intercepting corporate proxies.
+- Optional host allowlist for downloads (default: `huggingface.co` plus its CDN hosts).
+
+## 7. Supply chain
+
+### 7.1 Models (`vramgate models pull <id>`)
+
+- Resolves the pinned revision via the Hugging Face API and downloads the included files with resume support.
+- **Checks every file** against the SHA-256 that Hugging Face publishes for it (LFS metadata). Non-LFS small files are checked against the git blob hash.
+- Downloads to `<id>@<rev>.partial/`, verifies, writes `manifest.json`, then **renames atomically**.
+- **Refuses** `*.bin`/`*.pt`/`*.pkl` pickle weights unless `allow_pickle: true`.
+- Supports HF tokens for gated models (Docker secret).
+- `models gc` removes store entries that no catalog entry references.
+
+### 7.2 Our release chain
+
+- GoReleaser: static binaries plus distroless multi-arch images.
+- Syft SBOMs attached to each release.
+- **cosign keyless signing** via GitHub OIDC, plus SLSA build provenance.
+- CI runs `govulncheck`, Trivy (images and filesystem), hadolint and CodeQL.
+- Renovate proposes Go module and image digest updates.
+- All GitHub Actions are pinned by SHA with minimal `permissions:`, plus an OpenSSF Scorecard workflow and badge.
+
+## 8. Reliability
+
+- **Reconciler:** a control loop compares the desired state (`state.json`) with the actual state (Docker containers labelled `vramgate.managed=true`, `vramgate.model=<id>`, `vramgate.revision=<rev>`). On startup it **adopts** healthy running runtimes rather than restarting them, so an orchestrator restart does not interrupt inference.
+- **Runtime crash:** the reconciler restarts the runtime with exponential backoff, and only that model returns `503`. The circuit breaker opens after N failures in a window, and the model moves to `failed`.
+- **Load failure / OOM:** the reservation is released, the model is marked `failed(reason)`, and stderr from the container's last lines goes into the audit or log event.
+- **Health:**
+  - `/healthz`: liveness.
+  - `/readyz`: the orchestrator can reach Docker and NVML and has loaded state.
+  - Aggregate status `ok | degraded | failing` with reasons, exposed via the admin API and `doctor`.
+- **Graceful shutdown:** stop accepting requests, drain in-flight requests (bounded), leave runtimes running (they are adopted on restart). A full stop is `vramgate models deactivate --all`.
+- **Timeouts** are explicit everywhere: load, request, drain, queue wait, Docker API calls.
+
+## 9. Observability
+
+- **Metrics (Prometheus):**
+  - `vramgate_model_state{model,state}`
+  - `vramgate_model_load_seconds` (histogram)
+  - `vramgate_swap_seconds`
+  - `vramgate_queue_depth{model}`
+  - `vramgate_vram_bytes{kind=used|reserved|budget}` (per model and total)
+  - `vramgate_requests_total{model,code}`
+  - `vramgate_request_duration_seconds`
+  - `vramgate_ttft_seconds` (streaming)
+  - `vramgate_cert_expiry_seconds{service}`
+  - `vramgate_runtime_restarts_total{model}`
+  - GPU utilization, temperature and power via NVML
+- **Grafana:** a provisioned dashboard (GPU and VRAM, models, latency and TTFT, queues, certificates).
+- **Alert rules** shipped as code: certificate expiry < 48 h, model `failed`, VRAM pressure (reserved > 95% of budget for 10 min), runtime restart loop, orchestrator not ready.
+- **Logs:** structured JSON (`log/slog`) on stdout with correlation IDs propagated from LiteLLM.
+- **`vramgate doctor`** checks: NVIDIA driver, CUDA, the NVIDIA container toolkit / CDI spec, Docker version, free disk in the model store, clock sanity, the certificate chain and expiry, catalog validity, and image digests present locally. Each failing check prints a concrete fix.
+
+## 10. Testing
+
+| Layer | What | Where |
+|---|---|---|
+| Unit | catalog parsing/validation, PKI, alias resolution, store manifest/verification, OpenAI error mapping | CI |
+| Scheduler | table-driven plus **property-based** tests (`pgregory.net/rapid`) of invariants 1–5 in §4.5 | CI |
+| Fuzz | Go native fuzzing of the catalog parser and request model extraction | CI (short), nightly (long) |
+| Fakes | `gpu.Fake` (implements the GPU interface) and `test/fakeruntime` (OpenAI-compatible server with configurable load delay, simulated VRAM claim, failure injection, streaming) | used by the layers above and below |
+| Integration (no GPU) | full compose stack with fake runtimes: swap under load drops **zero** requests; crash recovery; orchestrator restart adopts runtimes; **mTLS rotation with 2-minute certificates under load drops zero requests**; a runtime cannot reach the internet; the container hardening policy holds; LiteLLM key, allow-list and limits behave correctly | CI |
+| E2E (real GPU) | `make e2e-gpu` with the `dev` profile on the GTX 1660: real llama.cpp, TEI, speaches and a small VL model; one request per modality; a swap | local, manual |
+
+Tests are written test-first per the project workflow.
+
+## 11. Repository layout
+
+```
+cmd/vramgate/                 main + subcommands
+internal/
+  catalog/                    schema, load, validate
+  store/                      pull, verify, manifest, gc
+  scheduler/                  pure Decide() core + loop
+  runtime/                    Adapter interface
+    vllm/ llamacpp/ tei/ speaches/
+  backend/                    Backend interface
+    docker/                   Docker Engine API implementation (via socket proxy)
+  proxy/                      reverse proxy, SSE, queues, OpenAI errors
+  pki/                        CA, issuance, rotation, file watching
+  sidecar/                    mTLS sidecar
+  gpu/                        GPU interface
+    nvml/ fake/
+  state/                      atomic state persistence, aliases
+  admin/                      Unix-socket admin API + client
+  audit/                      audit events
+  doctor/                     environment checks
+deploy/compose/               compose.yaml, profiles dev/prod, caddy/, litellm/, prometheus/, grafana/
+catalog/                      dev.yaml, prod.yaml
+test/
+  fakeruntime/ integration/ e2e/
+docs/
+  architecture.md  THREAT_MODEL.md  adr/  runbooks/  design/
+SECURITY.md  README.md  Makefile  .goreleaser.yaml  .golangci.yml
+```
+
+Interfaces at the seams: `runtime.Adapter`, `backend.Backend`, `gpu.GPU`. Each can be swapped and faked independently.
+
+## 12. Milestones
+
+Each milestone is shippable and demoable. Implementation plans are written one milestone at a time.
+
+1. **M1 Hello GPU.** Catalog, `models pull` with verification, Docker backend, llama.cpp adapter, proxy, one on-demand model end-to-end on the 1660. CI skeleton (lint, unit).
+2. **M2 Scheduler.** VRAM budget, pinned/on-demand, LRU eviction, aliases, swap with rollback, state persistence, reconciler with adoption, NVML plus learned VRAM, fakeruntime, integration-test harness.
+3. **M3 All runtimes.** vLLM adapter (including warm standby via sleep mode), TEI (embed + rerank), speaches (ASR), VL OCR via llama.cpp (dev) and vLLM (prod). `catalog/dev.yaml` and `catalog/prod.yaml`.
+4. **M4 API product.** LiteLLM, Postgres, Caddy, `litellm-config` rendering, virtual keys, allow-lists, limits, networks per §3.2.
+5. **M5 mTLS.** `ca init`, issuance and rotation, sidecar, per-hop authorization, permissive mode, rotation-under-load test.
+6. **M6 Production polish.** Container-policy test, egress-block test, metrics and dashboards and alerts, `doctor`, the release chain (GoReleaser, SBOM, cosign, SLSA, Scorecard), THREAT_MODEL, SECURITY.md, ADRs, runbooks, README with demo GIF and a "prior art" section (llama-swap, LiteLLM, Ollama) explaining the differences.
+
+## 13. Assumptions to verify during implementation
+
+These are external behaviours the design relies on. Each must be confirmed (and an ADR written if it fails) in the milestone where it is used.
+
+- **vLLM sleep mode** (`--enable-sleep-mode`, `/sleep` and `/wake_up` endpoints) works for the chosen prod models in the pinned vLLM version (M3).
+- **Several vLLM instances share one GPU** correctly when each has a computed `--gpu-memory-utilization` (M3).
+- **A TEI Turing image** exists for the 1660 and serves both embed and rerank models (M3).
+- **speaches** exposes `/v1/audio/transcriptions` compatible with LiteLLM's audio routing (M3).
+- **LiteLLM routes** `/v1/rerank` and `/v1/audio/transcriptions` to an OpenAI-compatible upstream with a custom `api_base` (M4).
+- **The Hugging Face API exposes LFS SHA-256** per file for pinned revisions (M1).
+- **Prometheus reloads** client-certificate files without a restart (M5).
+
+## 14. Roadmap (post-v1)
+
+- Fully air-gapped install: `vramgate bundle` / `import` (signed bundles of images and weights), a local OCI registry, and a documented manual fallback runbook.
+- End-user SSO (OIDC/JWT validation, IdP group → model mapping).
+- Kubernetes backend (implements `backend.Backend`).
+- Multi-GPU placement.
+- OpenTelemetry tracing.
+- Admin web UI.
+- A dedicated `/v1/ocr` document endpoint (Docling/PaddleOCR).
