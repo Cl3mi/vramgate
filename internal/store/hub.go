@@ -20,6 +20,7 @@ type HubFile struct {
 }
 
 // Hub is a source of model files. HFClient implements it for the Hugging Face Hub.
+// repo and revision come from a validated catalog.
 type Hub interface {
 	ListFiles(ctx context.Context, repo, revision string) ([]HubFile, error)
 	// Open streams the file starting at offset. It returns the offset the
@@ -30,7 +31,8 @@ type Hub interface {
 
 // HFClient talks to the Hugging Face Hub (or a mirror with the same API).
 type HFClient struct {
-	baseURL string
+	base    *url.URL
+	baseErr error
 	token   string
 	http    *http.Client
 }
@@ -40,7 +42,20 @@ type HFClient struct {
 func NewHFClient(baseURL, token string) *HFClient {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.ResponseHeaderTimeout = 60 * time.Second
-	return &HFClient{baseURL: strings.TrimRight(baseURL, "/"), token: token, http: &http.Client{Transport: tr}}
+	base, err := url.Parse(strings.TrimRight(baseURL, "/"))
+	if err == nil && (base.Scheme == "" || base.Host == "") {
+		err = fmt.Errorf("invalid hub URL %q", baseURL)
+	}
+	return &HFClient{base: base, baseErr: err, token: token, http: &http.Client{Transport: tr}}
+}
+
+// escapeRepo escapes each segment of a repo id ("org/name").
+func escapeRepo(repo string) string {
+	segs := strings.Split(repo, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	return strings.Join(segs, "/")
 }
 
 type treeEntry struct {
@@ -56,9 +71,17 @@ type treeEntry struct {
 
 // ListFiles lists every file of repo at revision.
 func (c *HFClient) ListFiles(ctx context.Context, repo, revision string) ([]HubFile, error) {
-	next := fmt.Sprintf("%s/api/models/%s/tree/%s?recursive=true", c.baseURL, repo, revision)
+	if c.baseErr != nil {
+		return nil, c.baseErr
+	}
+	next := fmt.Sprintf("%s/api/models/%s/tree/%s?recursive=true", c.base.String(), escapeRepo(repo), url.PathEscape(revision))
 	var files []HubFile
+	seen := map[string]bool{}
 	for next != "" {
+		if seen[next] {
+			return nil, fmt.Errorf("pagination loop at %s", next)
+		}
+		seen[next] = true
 		resp, err := c.get(ctx, next, nil)
 		if err != nil {
 			return nil, err
@@ -80,7 +103,10 @@ func (c *HFClient) ListFiles(ctx context.Context, repo, revision string) ([]HubF
 			}
 			files = append(files, f)
 		}
-		next = c.nextLink(resp.Header.Get("Link"))
+		next, err = c.nextLink(resp.Header.Get("Link"))
+		if err != nil {
+			return nil, err
+		}
 	}
 	return files, nil
 }
@@ -91,7 +117,10 @@ func (c *HFClient) Open(ctx context.Context, repo, revision, path string, offset
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}
-	u := fmt.Sprintf("%s/%s/resolve/%s/%s", c.baseURL, repo, revision, strings.Join(segs, "/"))
+	if c.baseErr != nil {
+		return nil, 0, c.baseErr
+	}
+	u := fmt.Sprintf("%s/%s/resolve/%s/%s", c.base.String(), escapeRepo(repo), url.PathEscape(revision), strings.Join(segs, "/"))
 	hdr := http.Header{}
 	if offset > 0 {
 		hdr.Set("Range", fmt.Sprintf("bytes=%d-", offset))
@@ -131,21 +160,26 @@ func (c *HFClient) get(ctx context.Context, u string, hdr http.Header) (*http.Re
 	return resp, nil
 }
 
-// nextLink extracts the rel="next" URL from a Link header.
-func (c *HFClient) nextLink(header string) string {
+// nextLink extracts the rel="next" URL from a Link header. It refuses links
+// that leave the hub's origin, so the bearer token cannot be sent elsewhere.
+func (c *HFClient) nextLink(header string) (string, error) {
 	for _, part := range strings.Split(header, ",") {
 		if !strings.Contains(part, `rel="next"`) {
 			continue
 		}
 		start, end := strings.Index(part, "<"), strings.Index(part, ">")
 		if start < 0 || end <= start {
-			return ""
+			return "", nil
 		}
-		link := part[start+1 : end]
-		if strings.HasPrefix(link, "/") {
-			link = c.baseURL + link
+		ref, err := url.Parse(part[start+1 : end])
+		if err != nil {
+			return "", fmt.Errorf("invalid pagination link: %w", err)
 		}
-		return link
+		link := c.base.ResolveReference(ref)
+		if link.Scheme != c.base.Scheme || link.Host != c.base.Host {
+			return "", fmt.Errorf("refusing pagination link to %s://%s (hub is %s://%s)", link.Scheme, link.Host, c.base.Scheme, c.base.Host)
+		}
+		return link.String(), nil
 	}
-	return ""
+	return "", nil
 }

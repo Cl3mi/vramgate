@@ -91,3 +91,32 @@ func TestHFClientReportsHTTPErrors(t *testing.T) {
 		t.Fatalf("err = %v, want a 404 error", err)
 	}
 }
+
+func TestHFClientRefusesForeignPaginationLink(t *testing.T) {
+	evil := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("foreign server received a request")
+	}))
+	defer evil.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Link", fmt.Sprintf(`<%s/api/models/org/m/tree/x?cursor=p2>; rel="next"`, evil.URL))
+		fmt.Fprint(w, `[{"type":"file","path":"a","size":1,"oid":"b"}]`)
+	}))
+	defer srv.Close()
+	_, err := NewHFClient(srv.URL, "tok").ListFiles(context.Background(), "org/m", testRev)
+	if err == nil || !strings.Contains(err.Error(), "refusing pagination link") {
+		t.Fatalf("err = %v, want refusing pagination link", err)
+	}
+}
+
+func TestHFClientDetectsPaginationLoop(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Link", fmt.Sprintf(`<%s%s>; rel="next"`, srv.URL, r.URL.RequestURI()))
+		fmt.Fprint(w, `[]`)
+	}))
+	defer srv.Close()
+	_, err := NewHFClient(srv.URL, "").ListFiles(context.Background(), "org/m", testRev)
+	if err == nil || !strings.Contains(err.Error(), "pagination loop") {
+		t.Fatalf("err = %v, want pagination loop", err)
+	}
+}
