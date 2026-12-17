@@ -9,10 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // GPU reports memory of one GPU.
@@ -36,13 +36,20 @@ type NvidiaSMI struct {
 
 var _ GPU = NvidiaSMI{}
 
+// smiTimeout bounds one nvidia-smi call; the tool can hang on a wedged GPU.
+const smiTimeout = 10 * time.Second
+
 func (n NvidiaSMI) query(ctx context.Context, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, smiTimeout)
+	defer cancel()
 	path := n.Path
 	if path == "" {
 		path = "nvidia-smi"
 	}
 	args = append([]string{"-i", strconv.Itoa(n.Index), "--format=csv,noheader,nounits"}, args...)
-	out, err := exec.CommandContext(ctx, path, args...).Output() //nolint:gosec // G204: fixed tool, arguments built here
+	cmd := exec.CommandContext(ctx, path, args...) //nolint:gosec // G204: fixed tool, arguments built here
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
@@ -64,6 +71,9 @@ func (n NvidiaSMI) TotalMiB(ctx context.Context) (int, error) {
 
 // ProcessMiB implements GPU.
 func (n NvidiaSMI) ProcessMiB(ctx context.Context, pid int) (int, error) {
+	if pid <= 1 {
+		return 0, fmt.Errorf("gpu: refusing to measure pid %d", pid)
+	}
 	out, err := n.query(ctx, "--query-compute-apps=pid,used_memory")
 	if err != nil {
 		return 0, err
@@ -76,8 +86,12 @@ func (n NvidiaSMI) ProcessMiB(ctx context.Context, pid int) (int, error) {
 	if root == "" {
 		root = "/proc"
 	}
+	tree, err := processTree(root, pid)
+	if err != nil {
+		return 0, err
+	}
 	total := 0
-	for _, p := range processTree(root, pid) {
+	for _, p := range tree {
 		total += procs[p]
 	}
 	return total, nil
@@ -88,24 +102,39 @@ func (n NvidiaSMI) ProcessMiB(ctx context.Context, pid int) (int, error) {
 const maxTree = 4096
 
 // processTree returns pid and its descendants, from the children lists the
-// kernel keeps per thread in /proc/<pid>/task/<tid>/children.
-func processTree(root string, pid int) []int {
+// kernel keeps per thread in /proc/<pid>/task/<tid>/children. A process that
+// is gone yields just pid; a live one without children files means the
+// kernel lacks CONFIG_PROC_CHILDREN, which is an error (it would silently
+// measure 0).
+func processTree(root string, pid int) ([]int, error) {
 	tree := []int{pid}
-	for i := 0; i < len(tree) && len(tree) < maxTree; i++ {
+	seen := map[int]bool{pid: true}
+	for i := 0; i < len(tree); i++ {
 		files, _ := filepath.Glob(filepath.Join(root, strconv.Itoa(tree[i]), "task", "*", "children"))
+		if i == 0 && len(files) == 0 {
+			if _, err := os.Stat(filepath.Join(root, strconv.Itoa(pid))); err == nil {
+				return nil, fmt.Errorf("gpu: %s/%d/task/*/children missing (kernel without CONFIG_PROC_CHILDREN?)", root, pid)
+			}
+		}
 		for _, f := range files {
 			data, err := os.ReadFile(f) //nolint:gosec // G304: path built from a pid under /proc
 			if err != nil {
 				continue // the process exited meanwhile
 			}
 			for _, field := range strings.Fields(string(data)) {
-				if c, err := strconv.Atoi(field); err == nil && !slices.Contains(tree, c) {
-					tree = append(tree, c)
+				c, err := strconv.Atoi(field)
+				if err != nil || seen[c] {
+					continue
 				}
+				if len(tree) >= maxTree {
+					return tree, nil
+				}
+				seen[c] = true
+				tree = append(tree, c)
 			}
 		}
 	}
-	return tree
+	return tree, nil
 }
 
 func parseTotal(out string) (int, error) {
@@ -117,7 +146,8 @@ func parseTotal(out string) (int, error) {
 	return v, nil
 }
 
-// parseApps parses "pid, used_memory" lines into MiB per pid.
+// parseApps parses "pid, used_memory" lines into MiB per pid. Rows whose
+// memory is not a number are skipped so one row cannot break all measurements.
 func parseApps(out string) (map[int]int, error) {
 	procs := map[int]int{}
 	for line := range strings.Lines(out) {
@@ -126,10 +156,13 @@ func parseApps(out string) (map[int]int, error) {
 			continue
 		}
 		pidS, memS, ok := strings.Cut(line, ",")
-		pid, err1 := strconv.Atoi(strings.TrimSpace(pidS))
-		mem, err2 := strconv.Atoi(strings.TrimSpace(memS))
-		if !ok || err1 != nil || err2 != nil {
+		pid, err := strconv.Atoi(strings.TrimSpace(pidS))
+		if !ok || err != nil {
 			return nil, fmt.Errorf("nvidia-smi: unexpected compute-apps line %q", line)
+		}
+		mem, err := strconv.Atoi(strings.TrimSpace(memS))
+		if err != nil {
+			continue // "[N/A]" or "[Insufficient Permissions]": not measurable
 		}
 		procs[pid] += mem
 	}

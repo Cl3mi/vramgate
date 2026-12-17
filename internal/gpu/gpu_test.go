@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -32,8 +33,17 @@ func TestParseApps(t *testing.T) {
 	if got, err := parseApps(""); err != nil || len(got) != 0 {
 		t.Fatalf("empty: %v, %v", got, err)
 	}
-	if _, err := parseApps("12, [N/A]\n"); err == nil {
-		t.Fatal("no error for N/A memory")
+	got, err = parseApps("12, [N/A]\n13, [Insufficient Permissions]\n14, 5\n")
+	if err != nil {
+		t.Fatalf("unavailable memory must be skipped: %v", err)
+	}
+	if want := map[int]int{14: 5}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("parseApps = %v, want %v", got, want)
+	}
+	for _, bad := range []string{"garbage\n", "x, 5\n", "[N/A], 5\n"} {
+		if _, err := parseApps(bad); err == nil {
+			t.Errorf("parseApps(%q): no error", bad)
+		}
 	}
 }
 
@@ -67,13 +77,72 @@ func fakeProc(t *testing.T) string {
 }
 
 func TestProcessTree(t *testing.T) {
-	got := processTree(fakeProc(t), 10)
+	got, err := processTree(fakeProc(t), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
 	slices.Sort(got)
 	if want := []int{10, 11, 12, 13}; !slices.Equal(got, want) {
 		t.Fatalf("processTree = %v, want %v", got, want)
 	}
-	if got := processTree(t.TempDir(), 42); !slices.Equal(got, []int{42}) {
-		t.Fatalf("missing process: %v", got)
+	if got, err := processTree(t.TempDir(), 42); err != nil || !slices.Equal(got, []int{42}) {
+		t.Fatalf("missing process: %v, %v", got, err)
+	}
+}
+
+func TestProcessTreeWithoutChildrenFiles(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "10"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := processTree(root, 10); err == nil || !strings.Contains(err.Error(), "CONFIG_PROC_CHILDREN") {
+		t.Fatalf("err = %v", err)
+	}
+	path, _ := fakeSMI(t, "11, 900\\n")
+	n := NvidiaSMI{Path: path, ProcRoot: root}
+	if _, err := n.ProcessMiB(context.Background(), 10); err == nil {
+		t.Fatal("ProcessMiB: no error")
+	}
+}
+
+func TestProcessTreeIsBounded(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "10", "task", "10")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var kids strings.Builder
+	for i := 0; i < 3*maxTree; i++ {
+		kids.WriteString(strconv.Itoa(1000+i) + " ")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "children"), []byte(kids.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := processTree(root, 10)
+	if err != nil || len(got) > maxTree {
+		t.Fatalf("len = %d, err = %v; want <= %d", len(got), err, maxTree)
+	}
+}
+
+func TestProcessMiBRejectsInitAndZero(t *testing.T) {
+	path, _ := fakeSMI(t, "1, 5\\n")
+	n := NvidiaSMI{Path: path, ProcRoot: t.TempDir()}
+	for _, pid := range []int{-1, 0, 1} {
+		if _, err := n.ProcessMiB(context.Background(), pid); err == nil {
+			t.Errorf("pid %d: no error", pid)
+		}
+	}
+}
+
+func TestTotalMiB(t *testing.T) {
+	path, argsFile := fakeSMI(t, "6144\\n")
+	n := NvidiaSMI{Path: path, Index: 2}
+	if total, err := n.TotalMiB(context.Background()); err != nil || total != 6144 {
+		t.Fatalf("TotalMiB = %d, %v", total, err)
+	}
+	args, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(args), "-i 2 --format=csv,noheader,nounits --query-gpu=memory.total") {
+		t.Fatalf("args = %q", args)
 	}
 }
 
