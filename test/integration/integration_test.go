@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -146,10 +146,29 @@ func (s *stack) mustChat(model string) string {
 	return served
 }
 
-// load keeps clients streaming to model until stop is closed and counts
-// requests and failures.
-func (s *stack) load(model string, clients int, stop <-chan struct{}) (total, failed *atomic.Int64, wait func()) {
-	total, failed = &atomic.Int64{}, &atomic.Int64{}
+// loadStats records what the clients of load saw.
+type loadStats struct {
+	mu      sync.Mutex
+	served  map[string]int
+	failed  int
+	slowest time.Duration
+}
+
+func (l *loadStats) record(model string, d time.Duration, ok bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !ok {
+		l.failed++
+		return
+	}
+	l.served[model]++
+	l.slowest = max(l.slowest, d)
+}
+
+// load keeps clients streaming to model until stop is closed and records
+// which model served each request, failures and the slowest request.
+func (s *stack) load(model string, clients int, stop <-chan struct{}) (stats *loadStats, wait func()) {
+	stats = &loadStats{served: map[string]int{}}
 	var wg sync.WaitGroup
 	for range clients {
 		wg.Add(1)
@@ -161,32 +180,51 @@ func (s *stack) load(model string, clients int, stop <-chan struct{}) (total, fa
 					return
 				default:
 				}
-				total.Add(1)
-				if _, code, err := s.chat(model); err != nil || code != http.StatusOK {
-					failed.Add(1)
+				start := time.Now()
+				served, code, err := s.chat(model)
+				ok := err == nil && code == http.StatusOK
+				if !ok {
 					s.t.Logf("request failed: code %d err %v", code, err)
 				}
+				stats.record(served, time.Since(start), ok)
 			}
 		}()
 	}
-	return total, failed, wg.Wait
+	return stats, wg.Wait
+}
+
+// phaseOf returns the phase Status reports for a model.
+func (s *stack) phaseOf(id string) string {
+	for _, m := range s.mgr.Status().Models {
+		if m.ID == id {
+			return m.Phase
+		}
+	}
+	return ""
 }
 
 func TestSwapUnderLoadDropsNoRequests(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		budget int
+		// zeroDowntime: b loads for a full second while a keeps serving,
+		// so no request may take anywhere near that long.
+		zeroDowntime bool
 	}{
-		{"room for both (zero downtime)", 4096},
-		{"room for one (drain, hold, load)", 1500},
+		{"room for both (zero downtime)", 4096, true},
+		{"room for one (drain, hold, load)", 1500, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStack(t, tc.budget, nil)
+			var args map[string][]string
+			if tc.zeroDowntime {
+				args = map[string][]string{"b": {"FAKE_LOAD_DELAY=1s", "FAKE_TOKEN_DELAY=10ms", "FAKE_VRAM_MIB=900"}}
+			}
+			s := newStack(t, tc.budget, args)
 			if got := s.mustChat("chat"); got != "a" {
 				t.Fatalf("chat served by %s, want a", got)
 			}
 			stop := make(chan struct{})
-			total, failed, wait := s.load("chat", 8, stop)
+			stats, wait := s.load("chat", 8, stop)
 			time.Sleep(200 * time.Millisecond)
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -196,11 +234,16 @@ func TestSwapUnderLoadDropsNoRequests(t *testing.T) {
 			time.Sleep(200 * time.Millisecond)
 			close(stop)
 			wait()
-			if failed.Load() != 0 {
-				t.Fatalf("%d of %d requests failed during the swap", failed.Load(), total.Load())
+			stats.mu.Lock()
+			defer stats.mu.Unlock()
+			if stats.failed != 0 {
+				t.Fatalf("%d requests failed during the swap (served %v)", stats.failed, stats.served)
 			}
-			if total.Load() < 20 {
-				t.Fatalf("only %d requests ran; the load generator did not exercise the swap", total.Load())
+			if stats.served["a"] == 0 || stats.served["b"] == 0 {
+				t.Fatalf("served %v; both a (before the flip) and b (after) must have answered requests", stats.served)
+			}
+			if tc.zeroDowntime && stats.slowest > 500*time.Millisecond {
+				t.Fatalf("slowest request took %v; requests waited for b's 1s load", stats.slowest)
 			}
 			if got := s.mustChat("chat"); got != "b" {
 				t.Fatalf("after swap chat served by %s, want b", got)
@@ -210,19 +253,44 @@ func TestSwapUnderLoadDropsNoRequests(t *testing.T) {
 }
 
 func TestFailedSwapRollsBack(t *testing.T) {
-	s := newStack(t, 1500, map[string][]string{"b": {"FAKE_FAIL_READY=1"}})
-	s.mustChat("chat")
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	err := s.mgr.Swap(ctx, "chat", "a", "b")
-	if err == nil || !strings.Contains(err.Error(), "swap failed") {
-		t.Fatalf("Swap err = %v, want a rolled-back swap", err)
-	}
-	if got := s.mustChat("chat"); got != "a" {
-		t.Fatalf("after rollback chat served by %s, want a", got)
-	}
-	if s.mgr.Status().Aliases["chat"] != "a" {
-		t.Fatalf("aliases = %v", s.mgr.Status().Aliases)
+	for _, tc := range []struct {
+		name   string
+		budget int
+		starts int
+	}{
+		{"room for both", 4096, 2},             // a, b
+		{"room for one (a reloaded)", 1500, 3}, // a, b, a again
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newStack(t, tc.budget, map[string][]string{"b": {"FAKE_FAIL_READY=1"}})
+			s.mustChat("chat")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			err := s.mgr.Swap(ctx, "chat", "a", "b")
+			if !errors.Is(err, scheduler.ErrSwapFailed) {
+				t.Fatalf("Swap err = %v, want scheduler.ErrSwapFailed", err)
+			}
+			// The success wordings of core.go; the failure variants say
+			// "could not be restored", "reloading a failed too" or "no
+			// longer fits".
+			msg := err.Error()
+			if !strings.Contains(msg, "still points to a") && !strings.Contains(msg, "failed; a restored") {
+				t.Fatalf("Swap err = %q, want a successful rollback", msg)
+			}
+			// Straight after Swap returns, before any request.
+			if got := s.mgr.Status().Aliases["chat"]; got != "a" {
+				t.Fatalf("alias chat = %q, want a", got)
+			}
+			if ph := s.phaseOf("a"); ph != "ready" {
+				t.Fatalf("a is %s right after the rollback, want ready", ph)
+			}
+			if got := s.mustChat("chat"); got != "a" {
+				t.Fatalf("after rollback chat served by %s, want a", got)
+			}
+			if n := s.be.startCount(); n != tc.starts {
+				t.Fatalf("started %d runtimes, want %d", n, tc.starts)
+			}
+		})
 	}
 }
 
@@ -238,49 +306,66 @@ func TestRestartAdoptsRuntimes(t *testing.T) {
 	}
 }
 
-func TestCrashedRuntimeRecovers(t *testing.T) {
+func TestCrashedPinnedModelIsReloadedWithoutRequests(t *testing.T) {
 	s := newStack(t, 4096, nil)
 	if err := s.mgr.Activate(context.Background(), "a", state.Pinned); err != nil {
 		t.Fatal(err)
 	}
 	s.be.kill("a")
+	// Send no requests: a request to an idle model reloads it at once and
+	// would hide a broken pinned auto-reload. The scheduler retries a
+	// crashed pinned model after retryBase (5s, unexported in scheduler).
 	deadline := time.Now().Add(10 * time.Second)
-	for {
-		served, code, err := s.chat("a")
-		if err == nil && code == http.StatusOK && served == "a" {
-			break
-		}
+	for s.be.startCount() != 2 || s.phaseOf("a") != "ready" {
 		if time.Now().After(deadline) {
-			t.Fatalf("a did not recover: code %d err %v", code, err)
+			t.Fatalf("pinned a was not reloaded: %d starts, phase %s", s.be.startCount(), s.phaseOf("a"))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if n := s.be.startCount(); n != 2 {
-		t.Fatalf("started %d runtimes, want 2", n)
+	if got := s.mustChat("a"); got != "a" {
+		t.Fatalf("chat served by %s, want a", got)
 	}
 }
 
+type apiError struct {
+	Error struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+	} `json:"error"`
+}
+
 func TestErrorsFollowTheOpenAIFormat(t *testing.T) {
-	s := newStack(t, 1500, map[string][]string{"c": {"FAKE_LOAD_DELAY=1s"}})
+	s := newStack(t, 1500, nil)
 	// c needs more than the budget once a is pinned: fail fast with 503.
 	if err := s.mgr.Activate(context.Background(), "a", state.Pinned); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.Post(s.front.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"c"}`))
-	if err != nil {
-		t.Fatal(err)
+	post := func(model string) (*http.Response, apiError) {
+		t.Helper()
+		resp, err := http.Post(s.front.URL+"/v1/chat/completions", "application/json", strings.NewReader(fmt.Sprintf(`{"model":%q}`, model)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body apiError
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("model %s: body is not the OpenAI error format: %v", model, err)
+		}
+		return resp, body
 	}
-	resp.Body.Close()
+	resp, body := post("c")
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
 		t.Fatalf("no-fit: %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
-	resp, err = http.Post(s.front.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"nope"}`))
-	if err != nil {
-		t.Fatal(err)
+	if body.Error.Type != "server_error" || body.Error.Message == "" {
+		t.Fatalf("no-fit error = %+v", body.Error)
 	}
-	resp.Body.Close()
+	resp, body = post("nope")
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("unknown model: %d", resp.StatusCode)
+	}
+	if body.Error.Type != "invalid_request_error" || body.Error.Message == "" {
+		t.Fatalf("unknown-model error = %+v", body.Error)
 	}
 }
 

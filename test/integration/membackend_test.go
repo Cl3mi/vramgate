@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,7 +56,7 @@ func (b *memBackend) Start(_ context.Context, spec backend.Spec) (backend.Instan
 	b.started++
 	srv := httptest.NewServer(fakeruntime.New(cfg))
 	inst := backend.Instance{
-		ID: fmt.Sprintf("mem%d", b.next), Name: spec.Name, Labels: spec.Labels,
+		ID: fmt.Sprintf("mem%d", b.next), Name: spec.Name, Labels: maps.Clone(spec.Labels),
 		Running: true, Endpoint: srv.URL, PID: 5000 + b.next,
 	}
 	b.gpu.SetProcess(inst.PID, cfg.VRAMMiB)
@@ -103,7 +104,9 @@ func (b *memBackend) Inspect(_ context.Context, id string) (backend.Instance, er
 	if !ok {
 		return backend.Instance{}, backend.ErrNotFound
 	}
-	return c.inst, nil
+	inst := c.inst
+	inst.Labels = maps.Clone(inst.Labels)
+	return inst, nil
 }
 
 func (b *memBackend) List(_ context.Context, labels map[string]string) ([]backend.Instance, error) {
@@ -117,7 +120,10 @@ next:
 				continue next
 			}
 		}
-		out = append(out, c.inst)
+		inst := c.inst
+		inst.Labels = maps.Clone(inst.Labels)
+		inst.PID = 0 // like Docker's list, which does not inspect
+		out = append(out, inst)
 	}
 	return out, nil
 }
