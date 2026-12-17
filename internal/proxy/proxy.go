@@ -1,0 +1,114 @@
+// Package proxy forwards OpenAI-compatible API requests to the runtime that
+// serves the requested model.
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"time"
+)
+
+// Target is where a model is served and how long a request may take.
+type Target struct {
+	Endpoint string
+	Timeout  time.Duration
+}
+
+// Resolver makes a model ready to serve and says where it is served.
+type Resolver interface {
+	Ensure(ctx context.Context, model string) (Target, error)
+}
+
+const defaultMaxBodyBytes = 16 << 20
+
+// DirectTransport returns a transport for talking to runtimes. It ignores
+// HTTP(S)_PROXY: those settings are for downloads, and inference traffic
+// must never leave the host.
+func DirectTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return t
+}
+
+// Handler proxies JSON API requests to the model named in the body.
+type Handler struct {
+	resolver  Resolver
+	log       *slog.Logger
+	maxBody   int64
+	transport http.RoundTripper
+}
+
+// New returns a proxy handler.
+func New(r Resolver, log *slog.Logger) *Handler {
+	return &Handler{resolver: r, log: log, maxBody: defaultMaxBodyBytes, transport: DirectTransport()}
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.maxBody))
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			WriteError(w, http.StatusRequestEntityTooLarge, "request_too_large", fmt.Sprintf("request body exceeds %d bytes", h.maxBody))
+			return
+		}
+		WriteError(w, http.StatusBadRequest, "invalid_body", "could not read the request body")
+		return
+	}
+	var req struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
+		WriteError(w, http.StatusBadRequest, "invalid_request", `request body must be JSON with a "model" field`)
+		return
+	}
+
+	target, err := h.resolver.Ensure(r.Context(), req.Model)
+	if err != nil {
+		h.log.Warn("model not available", "model", req.Model, "err", err)
+		writeResolveError(w, err)
+		return
+	}
+	upstream, err := url.Parse(target.Endpoint)
+	if err != nil {
+		h.log.Error("invalid runtime endpoint", "model", req.Model, "endpoint", target.Endpoint, "err", err)
+		WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
+		return
+	}
+	ctx := r.Context()
+	if target.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, target.Timeout)
+		defer cancel()
+	}
+
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(upstream)
+			pr.Out.Header.Del("Authorization") // client credentials stay at the gateway
+			pr.Out.Body = io.NopCloser(bytes.NewReader(body))
+			pr.Out.ContentLength = int64(len(body))
+		},
+		Transport:     h.transport,
+		FlushInterval: -1, // pass server-sent events through as they arrive
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			switch {
+			case errors.Is(err, context.Canceled):
+				// The client went away; the upstream request is already cancelled.
+			case errors.Is(err, context.DeadlineExceeded):
+				WriteError(w, http.StatusGatewayTimeout, "timeout", "the model did not answer in time")
+			default:
+				h.log.Error("runtime request failed", "model", req.Model, "err", err)
+				WriteError(w, http.StatusBadGateway, "upstream_error", "the model runtime failed to answer")
+			}
+		},
+	}
+	rp.ServeHTTP(w, r.WithContext(ctx))
+}
