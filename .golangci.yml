@@ -1,0 +1,23 @@
+version: "2"
+linters:
+  enable:
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - noctx
+    - unconvert
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters: [gosec, noctx, bodyclose]
+  settings:
+    gosec:
+      excludes:
+        - G304 # file paths come from operator configuration (flags, catalog)
+formatters:
+  enable:
+    - gofmt
+    - goimports
