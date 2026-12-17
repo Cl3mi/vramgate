@@ -30,7 +30,7 @@ import (
 const rev = "0123456789012345678901234567890123456789"
 
 type stack struct {
-	t     *testing.T
+	t     testing.TB
 	cfg   scheduler.Config
 	be    *memBackend
 	gpu   *gpu.Fake
@@ -41,7 +41,7 @@ type stack struct {
 // newStack serves models a, b and c (estimate 1000 MiB each) behind the
 // proxy, with alias chat -> a. args sets the fake runtime's settings per
 // model; models missing from args use defaults.
-func newStack(t *testing.T, budget int, args map[string][]string) *stack {
+func newStack(t testing.TB, budget int, args map[string][]string) *stack {
 	t.Helper()
 	cat := &catalog.Catalog{Version: 1, Aliases: map[string]string{"chat": "a"}}
 	st := store.New(t.TempDir())
