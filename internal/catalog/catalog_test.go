@@ -100,6 +100,8 @@ func TestValidate(t *testing.T) {
 		{"digest without name", func(c *Catalog) { c.Models[0].Image = "@sha256:" + strings.Repeat("a", 64) }, "pinned by digest"},
 		{"zero timeout", func(c *Catalog) { c.Models[0].LoadTimeout = 0 }, "timeouts must be positive"},
 		{"zero queue timeout", func(c *Catalog) { c.Models[0].QueueTimeout = 0 }, "timeouts must be positive"},
+		{"negative queue timeout", func(c *Catalog) { c.Models[0].QueueTimeout = -time.Second }, "timeouts must be positive"},
+		{"queue shorter than load", func(c *Catalog) { c.Models[0].QueueTimeout = time.Second }, "must be at least load_timeout"},
 		{"zero queue", func(c *Catalog) { c.Models[0].MaxQueue = 0 }, "max_queue"},
 		{"negative queue", func(c *Catalog) { c.Models[0].MaxQueue = -1 }, "max_queue"},
 	}
@@ -135,14 +137,25 @@ func TestParseAliases(t *testing.T) {
 	}
 }
 
+func TestParseKeepsExplicitQueueTimeout(t *testing.T) {
+	c, err := Parse([]byte(validYAML + "    queue_timeout: 10m\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	m, _ := c.Get("qwen-chat")
+	if m.QueueTimeout != 10*time.Minute {
+		t.Errorf("QueueTimeout = %v, want 10m", m.QueueTimeout)
+	}
+}
+
 func TestParseRejectsBadAliases(t *testing.T) {
-	for name, aliases := range map[string]string{
-		"unknown target": "aliases:\n  chat: missing\n",
-		"shadows id":     "aliases:\n  qwen-chat: qwen-chat\n",
-		"invalid name":   "aliases:\n  Chat!: qwen-chat\n",
+	for name, tt := range map[string]struct{ yaml, want string }{
+		"unknown target": {"aliases:\n  chat: missing\n", "unknown model"},
+		"shadows id":     {"aliases:\n  qwen-chat: qwen-chat\n", "shadows a model id"},
+		"invalid name":   {"aliases:\n  Chat!: qwen-chat\n", "invalid name"},
 	} {
-		if _, err := Parse([]byte(validYAML + aliases)); err == nil || !strings.Contains(err.Error(), "alias") {
-			t.Errorf("%s: err = %v, want alias error", name, err)
+		if _, err := Parse([]byte(validYAML + tt.yaml)); err == nil || !strings.Contains(err.Error(), tt.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tt.want)
 		}
 	}
 }

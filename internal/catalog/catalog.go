@@ -63,7 +63,7 @@ type Model struct {
 	// MaxQueue bounds the requests waiting for the model to load.
 	MaxQueue int `yaml:"max_queue"`
 	// QueueTimeout bounds how long one request waits for the model,
-	// including its load. Defaults to load_timeout plus one minute.
+	// including its load. Defaults to load_timeout plus one minute. Must be at least load_timeout.
 	QueueTimeout time.Duration `yaml:"queue_timeout"`
 	AllowPickle  bool          `yaml:"allow_pickle"`
 }
@@ -176,6 +176,9 @@ func (c *Catalog) Validate() error {
 		}
 		if m.LoadTimeout <= 0 || m.RequestTimeout <= 0 || m.QueueTimeout <= 0 {
 			bad("timeouts must be positive")
+		}
+		if m.QueueTimeout > 0 && m.QueueTimeout < m.LoadTimeout {
+			bad("queue_timeout (%v) must be at least load_timeout (%v): requests would time out before a cold load finishes", m.QueueTimeout, m.LoadTimeout)
 		}
 		if m.MaxQueue <= 0 {
 			bad("max_queue must be positive")
