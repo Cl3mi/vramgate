@@ -8,7 +8,9 @@ import (
 )
 
 // Errors that Resolver implementations wrap so the proxy answers with the
-// right status. Their messages reach API clients: keep internals out of them.
+// right status. The full error message, including anything wrapped around
+// these sentinels, is returned to API clients, so wrap only client-safe
+// detail and log the rest.
 var (
 	ErrUnknownModel   = errors.New("unknown model")
 	ErrModelNotPulled = errors.New("model weights are not in the local store")
@@ -46,6 +48,8 @@ func writeResolveError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrUnavailable):
 		w.Header().Set("Retry-After", "30")
 		WriteError(w, http.StatusServiceUnavailable, "model_unavailable", err.Error())
+	case errors.Is(err, context.Canceled):
+		// The client is gone; there is nobody to answer.
 	case errors.Is(err, context.DeadlineExceeded):
 		WriteError(w, http.StatusGatewayTimeout, "timeout", "timed out waiting for the model")
 	default:

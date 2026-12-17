@@ -19,7 +19,9 @@ import (
 // Target is where a model is served and how long a request may take.
 type Target struct {
 	Endpoint string
-	Timeout  time.Duration
+	// Timeout bounds the whole exchange, including a streamed response. If it
+	// fires mid-stream the client sees a truncated stream.
+	Timeout time.Duration
 }
 
 // Resolver makes a model ready to serve and says where it is served.
@@ -38,7 +40,9 @@ func DirectTransport() *http.Transport {
 	return t
 }
 
-// Handler proxies JSON API requests to the model named in the body.
+// Handler proxies JSON API requests to the model named in the body. It does
+// no path or method filtering, so mount it only under "POST /v1/"; any path
+// it receives is forwarded to the runtime.
 type Handler struct {
 	resolver  Resolver
 	log       *slog.Logger
@@ -46,7 +50,7 @@ type Handler struct {
 	transport http.RoundTripper
 }
 
-// New returns a proxy handler.
+// New returns a proxy handler. See Handler for how to mount it.
 func New(r Resolver, log *slog.Logger) *Handler {
 	return &Handler{resolver: r, log: log, maxBody: defaultMaxBodyBytes, transport: DirectTransport()}
 }
@@ -72,7 +76,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	target, err := h.resolver.Ensure(r.Context(), req.Model)
 	if err != nil {
-		h.log.Warn("model not available", "model", req.Model, "err", err)
+		if errors.Is(err, context.Canceled) {
+			h.log.Debug("client went away while resolving model", "model", req.Model)
+		} else {
+			h.log.Warn("model not available", "model", req.Model, "err", err)
+		}
 		writeResolveError(w, err)
 		return
 	}
@@ -92,11 +100,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(upstream)
-			pr.Out.Header.Del("Authorization") // client credentials stay at the gateway
+			// client credentials stay at the gateway
+			for _, k := range []string{"Authorization", "Cookie", "X-Api-Key", "Api-Key"} {
+				pr.Out.Header.Del(k)
+			}
 			pr.Out.Body = io.NopCloser(bytes.NewReader(body))
 			pr.Out.ContentLength = int64(len(body))
+			pr.Out.TransferEncoding = nil
 		},
 		Transport:     h.transport,
+		ErrorLog:      slog.NewLogLogger(h.log.Handler(), slog.LevelWarn),
 		FlushInterval: -1, // pass server-sent events through as they arrive
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			switch {

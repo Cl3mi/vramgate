@@ -55,8 +55,14 @@ func errorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 
 func TestForwardsRequestAndStripsCredentials(t *testing.T) {
 	var gotAuth, gotBody, gotPath string
+	var gotOther []string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth, gotPath = r.Header.Get("Authorization"), r.URL.Path
+		for _, k := range []string{"Cookie", "X-Api-Key", "Api-Key"} {
+			if v := r.Header.Get(k); v != "" {
+				gotOther = append(gotOther, k)
+			}
+		}
 		b, _ := io.ReadAll(r.Body)
 		gotBody = string(b)
 		fmt.Fprint(w, `{"ok":true}`)
@@ -65,13 +71,16 @@ func TestForwardsRequestAndStripsCredentials(t *testing.T) {
 	res := &fakeResolver{target: Target{Endpoint: upstream.URL, Timeout: time.Minute}}
 
 	body := `{"model":"qwen","messages":[]}`
-	rec := post(t, New(res, discard), body, map[string]string{"Authorization": "Bearer secret"})
+	rec := post(t, New(res, discard), body, map[string]string{"Authorization": "Bearer secret", "Cookie": "a=b", "X-Api-Key": "k", "Api-Key": "k"})
 
 	if rec.Code != http.StatusOK || rec.Body.String() != `{"ok":true}` {
 		t.Fatalf("response = %d %q", rec.Code, rec.Body.String())
 	}
 	if gotAuth != "" {
 		t.Errorf("Authorization leaked upstream: %q", gotAuth)
+	}
+	if len(gotOther) != 0 {
+		t.Errorf("credential headers leaked upstream: %v", gotOther)
 	}
 	if gotBody != body || gotPath != "/v1/chat/completions" {
 		t.Errorf("upstream got path %q body %q", gotPath, gotBody)
@@ -166,5 +175,51 @@ func TestUpstreamDownIsBadGateway(t *testing.T) {
 	rec := post(t, New(&fakeResolver{target: Target{Endpoint: dead.URL, Timeout: time.Minute}}, discard), `{"model":"qwen"}`, nil)
 	if rec.Code != http.StatusBadGateway || errorCode(t, rec) != "upstream_error" {
 		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestResolverErrorDetailReachesClient(t *testing.T) {
+	err := fmt.Errorf("%w: run `vramgate models pull m`", ErrModelNotPulled)
+	rec := post(t, New(&fakeResolver{err: err}, discard), `{"model":"m"}`, nil)
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if jerr := json.Unmarshal(rec.Body.Bytes(), &body); jerr != nil {
+		t.Fatal(jerr)
+	}
+	if !strings.Contains(body.Error.Message, "run `vramgate models pull m`") {
+		t.Errorf("wrapped detail missing from message %q", body.Error.Message)
+	}
+}
+
+func TestResolverCancellationWritesNothing(t *testing.T) {
+	rec := post(t, New(&fakeResolver{err: fmt.Errorf("wait: %w", context.Canceled)}, discard), `{"model":"m"}`, nil)
+	if rec.Body.Len() != 0 {
+		t.Errorf("body written for cancelled client: %q", rec.Body.String())
+	}
+}
+
+func TestChunkedInboundBodyGetsContentLength(t *testing.T) {
+	var gotCL int64
+	var gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCL = r.ContentLength
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+	}))
+	defer upstream.Close()
+	h := New(&fakeResolver{target: Target{Endpoint: upstream.URL, Timeout: time.Minute}}, discard)
+
+	body := `{"model":"qwen","messages":[]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", io.NopCloser(strings.NewReader(body)))
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK || gotBody != body || gotCL != int64(len(body)) {
+		t.Errorf("code %d, upstream Content-Length %d body %q", rec.Code, gotCL, gotBody)
 	}
 }
