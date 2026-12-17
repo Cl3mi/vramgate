@@ -1,0 +1,568 @@
+package scheduler
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/backend"
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/gpu"
+	"github.com/Cl3mi/vramgate/internal/proxy"
+	"github.com/Cl3mi/vramgate/internal/state"
+	"github.com/Cl3mi/vramgate/internal/store"
+)
+
+// Config configures a Manager.
+type Config struct {
+	Catalog  *catalog.Catalog
+	Store    *store.Store
+	Backend  backend.Backend
+	Adapters adapter.Registry
+	// GPU measures the VRAM of loaded runtimes; nil disables learning.
+	GPU       gpu.GPU
+	BudgetMiB int
+	// StatePath is the state file (modes, aliases, learned VRAM).
+	StatePath string
+	// Instance tells this vramgate's runtimes apart from those of another
+	// vramgate on the same Docker daemon.
+	Instance string
+	// DrainTimeout bounds how long an unload waits for in-flight requests.
+	DrainTimeout time.Duration
+	// ReconcileInterval is how often runtimes are checked for crashes.
+	ReconcileInterval time.Duration
+	Log               *slog.Logger
+}
+
+// Manager runs the scheduler core and carries out its actions. It
+// implements proxy.Resolver.
+type Manager struct {
+	cfg    Config
+	log    *slog.Logger
+	health *http.Client
+	poll   time.Duration
+	tick   time.Duration
+
+	msgs    chan msg
+	stop    chan struct{}
+	done    chan struct{}
+	closing atomic.Bool
+	nextReq atomic.Uint64
+	snap    atomic.Pointer[Snapshot]
+	runCtx  context.Context
+	cancel  context.CancelFunc
+	once    sync.Once
+
+	// Owned by the loop goroutine.
+	core        *State
+	waiters     map[ReqID]chan result
+	insts       map[string]backend.Instance
+	instEpoch   map[string]uint64 // epoch at which insts[id] was set
+	epoch       uint64
+	outstanding int // background goroutines that will post a result
+	reconciling bool
+}
+
+var _ proxy.Resolver = (*Manager)(nil)
+
+// msg is one input to the loop.
+type msg struct {
+	ev       Event
+	reply    chan result        // for Request, SetMode, Swap
+	ack      chan struct{}      // closed once ev is applied
+	inst     backend.Instance   // with Loaded (success) and Adopt
+	observed []backend.Instance // reconciler result (ev is nil)
+	epoch    uint64             // with observed: m.epoch when the listing began
+	bg       bool               // posted by a background goroutine
+}
+
+type result struct {
+	model    string
+	endpoint string
+	err      error
+}
+
+// Snapshot is a read-only view of the scheduler for status pages.
+type Snapshot struct {
+	BudgetMiB int               `json:"budget_mib"`
+	Aliases   map[string]string `json:"aliases"`
+	Swapping  string            `json:"swapping,omitempty"`
+	Models    []ModelStatus     `json:"models"`
+}
+
+// ModelStatus is one model in a Snapshot.
+type ModelStatus struct {
+	ID          string     `json:"id"`
+	Mode        state.Mode `json:"mode"`
+	Phase       string     `json:"phase"`
+	ReservedMiB int        `json:"reserved_mib"`
+	NeedMiB     int        `json:"need_mib"`
+	LearnedMiB  int        `json:"learned_mib"`
+	InFlight    int        `json:"in_flight"`
+	Queued      int        `json:"queued"`
+	Reason      string     `json:"reason,omitempty"`
+}
+
+// clientError carries a proxy sentinel (for the HTTP status) and the
+// scheduler error (for the message and errors.Is).
+type clientError struct{ kind, err error }
+
+func (e clientError) Error() string   { return e.err.Error() }
+func (e clientError) Unwrap() []error { return []error{e.kind, e.err} }
+
+func toClient(err error) error {
+	kind := proxy.ErrUnavailable
+	switch {
+	case errors.Is(err, ErrUnknown):
+		kind = proxy.ErrUnknownModel
+	case errors.Is(err, ErrQueueFull):
+		kind = proxy.ErrQueueFull
+	}
+	return clientError{kind: kind, err: err}
+}
+
+var errShuttingDown = clientError{kind: proxy.ErrUnavailable, err: errors.New("shutting down")}
+
+// New loads the state file and returns a Manager. Call Start before use.
+func New(cfg Config) (*Manager, error) {
+	if cfg.Log == nil {
+		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = 2 * time.Minute
+	}
+	if cfg.ReconcileInterval <= 0 {
+		cfg.ReconcileInterval = 10 * time.Second
+	}
+	st, err := state.Load(cfg.StatePath)
+	if err != nil {
+		return nil, err
+	}
+	var models []ModelConfig
+	for _, cm := range cfg.Catalog.Models {
+		models = append(models, ModelConfig{
+			ID:          cm.ID,
+			Mode:        st.Modes[cm.ID],
+			EstimateMiB: cm.VRAMEstimateMiB,
+			LearnedMiB:  st.LearnedMiB[state.LearnedKey(cm.ID, cm.Source.Revision)],
+			MaxQueue:    cm.MaxQueue,
+		})
+	}
+	aliases := map[string]string{}
+	for a, id := range cfg.Catalog.Aliases {
+		aliases[a] = id
+	}
+	for a, id := range st.Aliases {
+		_, known := cfg.Catalog.Aliases[a]
+		if _, ok := cfg.Catalog.Get(id); !known || !ok {
+			cfg.Log.Warn("ignoring alias from state file", "alias", a, "model", id)
+			continue
+		}
+		aliases[a] = id
+	}
+	for id := range st.Modes {
+		if _, ok := cfg.Catalog.Get(id); !ok {
+			cfg.Log.Warn("ignoring mode of a model not in the catalog", "model", id)
+		}
+	}
+	m := &Manager{
+		cfg:     cfg,
+		log:     cfg.Log,
+		health:  &http.Client{Timeout: 2 * time.Second, Transport: proxy.DirectTransport()},
+		poll:    500 * time.Millisecond,
+		tick:    time.Second,
+		msgs:    make(chan msg, 64),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+		core:    NewState(cfg.BudgetMiB, models, aliases),
+		waiters: map[ReqID]chan result{},
+		insts:   map[string]backend.Instance{},
+
+		instEpoch: map[string]uint64{},
+	}
+	m.runCtx, m.cancel = context.WithCancel(context.Background())
+	m.publish()
+	return m, nil
+}
+
+// Start adopts healthy runtimes left by a previous run, removes the rest,
+// starts the scheduler loop and loads pinned models.
+func (m *Manager) Start(ctx context.Context) error {
+	adopt, err := m.discover(ctx)
+	if err != nil {
+		return err
+	}
+	go m.run()
+	for _, inst := range adopt {
+		m.post(msg{ev: Adopt{Model: inst.Labels[LabelModel]}, inst: inst})
+	}
+	m.post(msg{ev: Tick{}})
+	return nil
+}
+
+// post sends a message to the loop unless it has exited.
+func (m *Manager) post(ms msg) bool {
+	select {
+	case m.msgs <- ms:
+		return true
+	case <-m.done:
+		return false
+	}
+}
+
+// Ensure admits a request for a model id or alias, loading the model if
+// needed. The returned Target's Release must be called when the request is
+// over.
+func (m *Manager) Ensure(ctx context.Context, name string) (proxy.Target, error) {
+	// A request whose client has already gone must not trigger a load.
+	if err := ctx.Err(); err != nil {
+		return proxy.Target{}, err
+	}
+	if m.closing.Load() {
+		return proxy.Target{}, errShuttingDown
+	}
+	id := name
+	if target, ok := m.snap.Load().Aliases[name]; ok {
+		id = target
+	}
+	model, ok := m.cfg.Catalog.Get(id)
+	if !ok {
+		return proxy.Target{}, fmt.Errorf("%w: %q", proxy.ErrUnknownModel, name)
+	}
+	if !m.cfg.Store.Has(model) {
+		return proxy.Target{}, fmt.Errorf("%w: run `vramgate models pull %s`", proxy.ErrModelNotPulled, id)
+	}
+	req := ReqID(m.nextReq.Add(1))
+	reply := make(chan result, 1)
+	if !m.post(msg{ev: Request{Req: req, Name: name}, reply: reply}) {
+		return proxy.Target{}, errShuttingDown
+	}
+	timer := time.NewTimer(model.QueueTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-reply:
+		return m.target(r)
+	case <-ctx.Done():
+		m.withdraw(req, reply)
+		return proxy.Target{}, ctx.Err()
+	case <-timer.C:
+		m.withdraw(req, reply)
+		return proxy.Target{}, fmt.Errorf("waiting for %s: %w", id, context.DeadlineExceeded)
+	}
+}
+
+func (m *Manager) target(r result) (proxy.Target, error) {
+	if r.err != nil {
+		return proxy.Target{}, toClient(r.err)
+	}
+	model, _ := m.cfg.Catalog.Get(r.model)
+	var once sync.Once
+	release := func() { once.Do(func() { m.post(msg{ev: Done{Model: r.model}}) }) }
+	return proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release}, nil
+}
+
+// withdraw cancels a waiting request. If it was admitted in the meantime,
+// the admission is released again.
+func (m *Manager) withdraw(req ReqID, reply chan result) {
+	ack := make(chan struct{})
+	if m.post(msg{ev: Cancel{Req: req}, ack: ack}) {
+		select {
+		case <-ack:
+		case <-m.done:
+		}
+	}
+	select {
+	case r := <-reply:
+		if r.err == nil {
+			m.post(msg{ev: Done{Model: r.model}})
+		}
+	default:
+	}
+}
+
+// call sends an admin event and waits for its reply.
+func (m *Manager) call(ctx context.Context, ev Event) error {
+	if m.closing.Load() {
+		return errShuttingDown
+	}
+	reply := make(chan result, 1)
+	if !m.post(msg{ev: ev, reply: reply}) {
+		return errShuttingDown
+	}
+	select {
+	case r := <-reply:
+		return r.err
+	case <-ctx.Done():
+		return fmt.Errorf("%w (the operation continues in the background)", ctx.Err())
+	}
+}
+
+func (m *Manager) reqID() ReqID { return ReqID(m.nextReq.Add(1)) }
+
+// Activate sets a model to pinned or on-demand. A pinned model is loaded
+// before Activate returns.
+func (m *Manager) Activate(ctx context.Context, id string, mode state.Mode) error {
+	model, ok := m.cfg.Catalog.Get(id)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknown, id)
+	}
+	if !m.cfg.Store.Has(model) {
+		return fmt.Errorf("%s is not pulled: run `vramgate models pull %s`", id, id)
+	}
+	if err := m.call(ctx, SetMode{Req: m.reqID(), Model: id, Mode: mode}); err != nil {
+		return err
+	}
+	if mode != state.Pinned {
+		return nil
+	}
+	t, err := m.Ensure(ctx, id) // waits for the load
+	if err != nil {
+		return err
+	}
+	t.Release()
+	return nil
+}
+
+// Deactivate stops serving a model and unloads it once its requests finish.
+func (m *Manager) Deactivate(ctx context.Context, id string) error {
+	return m.call(ctx, SetMode{Req: m.reqID(), Model: id, Mode: state.Disabled})
+}
+
+// Swap points alias at to instead of from (§4.4 of the design). It returns
+// once the swap has finished or rolled back, or when ctx expires.
+func (m *Manager) Swap(ctx context.Context, alias, from, to string) error {
+	model, ok := m.cfg.Catalog.Get(to)
+	if !ok {
+		return fmt.Errorf("%w: %q", ErrUnknown, to)
+	}
+	if !m.cfg.Store.Has(model) {
+		return fmt.Errorf("%s is not pulled: run `vramgate models pull %s`", to, to)
+	}
+	return m.call(ctx, Swap{Req: m.reqID(), Alias: alias, From: from, To: to})
+}
+
+// Status returns the current snapshot.
+func (m *Manager) Status() Snapshot { return *m.snap.Load() }
+
+// Close stops the scheduler. Loaded runtimes keep running and are adopted
+// by the next Start; loads in progress are aborted and their runtimes
+// removed. Close waits for background work until ctx expires.
+func (m *Manager) Close(ctx context.Context) error {
+	m.once.Do(func() {
+		m.closing.Store(true)
+		close(m.stop)
+	})
+	select {
+	case <-m.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) run() {
+	defer close(m.done)
+	tick := time.NewTicker(m.tick)
+	defer tick.Stop()
+	reconcile := time.NewTicker(m.cfg.ReconcileInterval)
+	defer reconcile.Stop()
+	stop := m.stop
+	for {
+		select {
+		case ms := <-m.msgs:
+			m.handle(ms)
+		case <-tick.C:
+			if stop != nil {
+				m.apply(Tick{})
+			}
+		case <-reconcile.C:
+			if !m.reconciling && stop != nil {
+				m.reconciling = true
+				epoch := m.epoch
+				m.background(func() msg { return msg{observed: m.observe(), epoch: epoch} })
+			}
+		case <-stop:
+			stop = nil
+			m.cancel()
+			for req, w := range m.waiters {
+				w <- result{err: errShuttingDown}
+				delete(m.waiters, req)
+			}
+		}
+		if stop == nil && m.outstanding == 0 {
+			return
+		}
+	}
+}
+
+// background runs f in a goroutine and posts its result to the loop.
+func (m *Manager) background(f func() msg) {
+	m.outstanding++
+	go func() {
+		ms := f()
+		ms.bg = true
+		m.post(ms)
+	}()
+}
+
+func (m *Manager) handle(ms msg) {
+	if ms.bg {
+		m.outstanding--
+	}
+	if ms.ev == nil {
+		m.reconciling = false
+		m.reconcile(ms.observed, ms.epoch)
+		return
+	}
+	if m.closing.Load() {
+		switch ms.ev.(type) {
+		case Request, SetMode, Swap:
+			ms.reply <- result{err: errShuttingDown}
+			return
+		}
+	}
+	switch ev := ms.ev.(type) {
+	case Request:
+		m.waiters[ev.Req] = ms.reply
+	case SetMode:
+		m.waiters[ev.Req] = ms.reply
+	case Swap:
+		m.waiters[ev.Req] = ms.reply
+	case Cancel:
+		delete(m.waiters, ev.Req)
+	case Loaded:
+		if ev.Err == nil {
+			m.setInst(ev.Model, ms.inst)
+		}
+	case Adopt:
+		m.setInst(ev.Model, ms.inst)
+	}
+	m.apply(ms.ev)
+	if ms.ack != nil {
+		close(ms.ack)
+	}
+}
+
+// apply runs ev through the core and carries out the resulting actions.
+// Actions can produce follow-up events, which are applied in turn.
+func (m *Manager) setInst(id string, inst backend.Instance) {
+	m.epoch++
+	m.insts[id] = inst
+	m.instEpoch[id] = m.epoch
+}
+
+func (m *Manager) apply(ev Event) {
+	queue := []Event{ev}
+	for len(queue) > 0 {
+		ev := queue[0]
+		queue = queue[1:]
+		for _, a := range Decide(m.core, time.Now(), ev) {
+			if next := m.execute(a); next != nil {
+				queue = append(queue, next)
+			}
+		}
+		switch ev := ev.(type) {
+		case Unloaded:
+			if ev.Err == nil {
+				delete(m.insts, ev.Model)
+				delete(m.instEpoch, ev.Model)
+			}
+		case Crashed:
+			if inst, ok := m.insts[ev.Model]; ok {
+				delete(m.insts, ev.Model)
+				m.background(func() msg { m.removeDead(ev.Model, inst); return msg{ev: Tick{}} })
+			}
+		}
+	}
+	m.publish()
+}
+
+// execute carries out one action and returns a follow-up event, if any.
+func (m *Manager) execute(a Action) Event {
+	switch a := a.(type) {
+	case Reply:
+		w, ok := m.waiters[a.Req]
+		if !ok {
+			if a.Err == nil && a.Model != "" { // nobody is waiting: release at once
+				return Done{Model: a.Model}
+			}
+			return nil
+		}
+		delete(m.waiters, a.Req)
+		w <- result{model: a.Model, endpoint: m.insts[a.Model].Endpoint, err: a.Err}
+	case Load:
+		if m.closing.Load() {
+			return Loaded{Model: a.Model, Err: errShuttingDown}
+		}
+		model, _ := m.cfg.Catalog.Get(a.Model)
+		m.background(func() msg {
+			inst, measured, err := m.load(m.runCtx, model)
+			return msg{ev: Loaded{Model: a.Model, Err: err, MeasuredMiB: measured}, inst: inst}
+		})
+	case Unload:
+		inst, ok := m.insts[a.Model]
+		m.background(func() msg {
+			var err error
+			if ok {
+				err = m.unload(a.Model, inst)
+			}
+			return msg{ev: Unloaded{Model: a.Model, Err: err}}
+		})
+	case StartDrainTimer:
+		time.AfterFunc(m.cfg.DrainTimeout, func() { m.post(msg{ev: DrainTimeout(a)}) })
+	case Save:
+		m.save()
+	}
+	return nil
+}
+
+func (m *Manager) save() {
+	f := state.File{Modes: map[string]state.Mode{}, Aliases: map[string]string{}, LearnedMiB: map[string]int{}}
+	for id, mod := range m.core.Models {
+		if mod.Mode != state.OnDemand {
+			f.Modes[id] = mod.Mode
+		}
+		if mod.LearnedMiB > 0 {
+			cm, _ := m.cfg.Catalog.Get(id)
+			f.LearnedMiB[state.LearnedKey(id, cm.Source.Revision)] = mod.LearnedMiB
+		}
+	}
+	for a, id := range m.core.Aliases {
+		f.Aliases[a] = id
+	}
+	if err := state.Save(m.cfg.StatePath, f); err != nil {
+		m.log.Error("saving state", "path", m.cfg.StatePath, "err", err)
+	}
+}
+
+func (m *Manager) publish() {
+	s := &Snapshot{BudgetMiB: m.core.BudgetMiB, Aliases: map[string]string{}}
+	for a, id := range m.core.Aliases {
+		s.Aliases[a] = id
+	}
+	s.Swapping, _ = m.core.Swapping()
+	for _, mod := range m.core.Models {
+		s.Models = append(s.Models, ModelStatus{
+			ID: mod.ID, Mode: mod.Mode, Phase: mod.Phase.String(), ReservedMiB: mod.ReservedMiB,
+			NeedMiB: mod.NeedMiB(), LearnedMiB: mod.LearnedMiB, InFlight: mod.InFlight,
+			Queued: len(mod.Queue), Reason: mod.Reason,
+		})
+	}
+	slices.SortFunc(s.Models, func(a, b ModelStatus) int {
+		switch {
+		case a.ID < b.ID:
+			return -1
+		case a.ID > b.ID:
+			return 1
+		}
+		return 0
+	})
+	m.snap.Store(s)
+}
