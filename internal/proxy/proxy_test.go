@@ -134,21 +134,21 @@ func TestResolverErrorsMapToStatus(t *testing.T) {
 		err        error
 		status     int
 		code       string
-		retryAfter bool
+		retryAfter string
 	}{
-		{fmt.Errorf("%w: x", ErrUnknownModel), http.StatusNotFound, "model_not_found", false},
-		{fmt.Errorf("%w: x", ErrModelNotPulled), http.StatusServiceUnavailable, "model_not_pulled", false},
-		{fmt.Errorf("%w: x", ErrUnavailable), http.StatusServiceUnavailable, "model_unavailable", true},
-		{fmt.Errorf("%w: x", ErrQueueFull), http.StatusTooManyRequests, "queue_full", true},
-		{context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout", false},
-		{errors.New("boom"), http.StatusInternalServerError, "internal_error", false},
+		{fmt.Errorf("%w: x", ErrUnknownModel), http.StatusNotFound, "model_not_found", ""},
+		{fmt.Errorf("%w: x", ErrModelNotPulled), http.StatusServiceUnavailable, "model_not_pulled", ""},
+		{fmt.Errorf("%w: x", ErrUnavailable), http.StatusServiceUnavailable, "model_unavailable", "30"},
+		{fmt.Errorf("%w: x", ErrQueueFull), http.StatusTooManyRequests, "queue_full", "5"},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout", ""},
+		{errors.New("boom"), http.StatusInternalServerError, "internal_error", ""},
 	} {
 		rec := post(t, New(&fakeResolver{err: tc.err}, discard), `{"model":"x"}`, nil)
 		if rec.Code != tc.status || errorCode(t, rec) != tc.code {
 			t.Errorf("%v: got %d %q, want %d %q", tc.err, rec.Code, errorCode(t, rec), tc.status, tc.code)
 		}
-		if got := rec.Header().Get("Retry-After") != ""; got != tc.retryAfter {
-			t.Errorf("%v: Retry-After present = %v, want %v", tc.err, got, tc.retryAfter)
+		if got := rec.Header().Get("Retry-After"); got != tc.retryAfter {
+			t.Errorf("%v: Retry-After = %q, want %q", tc.err, got, tc.retryAfter)
 		}
 	}
 }
@@ -269,6 +269,79 @@ func TestReleaseRunsWhenUpstreamFails(t *testing.T) {
 	var released atomic.Int32
 	target := Target{Endpoint: dead.URL, Timeout: time.Minute, Release: func() { released.Add(1) }}
 	post(t, New(&fakeResolver{target: target}, discard), `{"model":"qwen"}`, nil)
+	if n := released.Load(); n != 1 {
+		t.Fatalf("released %d times, want 1", n)
+	}
+}
+
+func TestReleaseRunsOnceWhenClientDisconnects(t *testing.T) {
+	var released atomic.Int32
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		<-finish
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	target := Target{Endpoint: upstream.URL, Timeout: time.Minute, Release: func() { released.Add(1) }}
+	front := httptest.NewServer(New(&fakeResolver{target: target}, discard))
+	defer front.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, front.URL+"/v1/chat/completions", strings.NewReader(`{"model":"qwen","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line, _ := bufio.NewReader(resp.Body).ReadString('\n'); line != "data: 1\n" {
+		t.Fatalf("first line = %q", line)
+	}
+	cancel()
+	resp.Body.Close()
+	close(finish)
+	deadline := time.Now().Add(2 * time.Second)
+	for released.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := released.Load(); n != 1 {
+		t.Fatalf("released %d times, want 1", n)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := released.Load(); n != 1 {
+		t.Fatalf("released %d times after the extra wait, want 1", n)
+	}
+}
+
+func TestReleaseRunsForInvalidEndpoint(t *testing.T) {
+	var released atomic.Int32
+	target := Target{Endpoint: "://bad", Timeout: time.Minute, Release: func() { released.Add(1) }}
+	post(t, New(&fakeResolver{target: target}, discard), `{"model":"qwen"}`, nil)
+	if n := released.Load(); n != 1 {
+		t.Fatalf("released %d times, want 1", n)
+	}
+}
+
+func TestReleaseRunsOnGatewayTimeout(t *testing.T) {
+	var released atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	target := Target{Endpoint: upstream.URL, Timeout: 50 * time.Millisecond, Release: func() { released.Add(1) }}
+	rec := post(t, New(&fakeResolver{target: target}, discard), `{"model":"qwen"}`, nil)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("code %d, want 504", rec.Code)
+	}
 	if n := released.Load(); n != 1 {
 		t.Fatalf("released %d times, want 1", n)
 	}

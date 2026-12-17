@@ -24,11 +24,14 @@ type Target struct {
 	Timeout time.Duration
 	// Release, if set, is called once when the exchange is over, including
 	// the whole streamed response. The resolver counts the request as in
-	// flight until then.
+	// flight until then. It runs on the handler goroutine and must not block.
 	Release func()
 }
 
 // Resolver makes a model ready to serve and says where it is served.
+//
+// When Ensure returns an error the Target, and its Release, is ignored, so
+// the resolver must not count the request as in flight.
 type Resolver interface {
 	Ensure(ctx context.Context, model string) (Target, error)
 }
