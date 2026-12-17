@@ -174,7 +174,7 @@ func TestEnsureLoadsOnceForConcurrentRequests(t *testing.T) {
 		t.Errorf("spec name %q labels %v", spec.Name, spec.Labels)
 	}
 	for _, tgt := range targets {
-		if tgt != (proxy.Target{Endpoint: "http://vramgate-a", Timeout: time.Minute}) {
+		if tgt.Endpoint != "http://vramgate-a" || tgt.Timeout != time.Minute {
 			t.Fatalf("target = %+v", tgt)
 		}
 	}

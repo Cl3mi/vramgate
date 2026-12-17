@@ -22,6 +22,10 @@ type Target struct {
 	// Timeout bounds the whole exchange, including a streamed response. If it
 	// fires mid-stream the client sees a truncated stream.
 	Timeout time.Duration
+	// Release, if set, is called once when the exchange is over, including
+	// the whole streamed response. The resolver counts the request as in
+	// flight until then.
+	Release func()
 }
 
 // Resolver makes a model ready to serve and says where it is served.
@@ -83,6 +87,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		writeResolveError(w, err)
 		return
+	}
+	if target.Release != nil {
+		defer target.Release()
 	}
 	upstream, err := url.Parse(target.Endpoint)
 	if err != nil {

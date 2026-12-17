@@ -15,6 +15,7 @@ var (
 	ErrUnknownModel   = errors.New("unknown model")
 	ErrModelNotPulled = errors.New("model weights are not in the local store")
 	ErrUnavailable    = errors.New("model unavailable")
+	ErrQueueFull      = errors.New("too many requests waiting for the model")
 )
 
 type errorBody struct {
@@ -45,6 +46,9 @@ func writeResolveError(w http.ResponseWriter, err error) {
 		WriteError(w, http.StatusNotFound, "model_not_found", err.Error())
 	case errors.Is(err, ErrModelNotPulled):
 		WriteError(w, http.StatusServiceUnavailable, "model_not_pulled", err.Error())
+	case errors.Is(err, ErrQueueFull):
+		w.Header().Set("Retry-After", "5")
+		WriteError(w, http.StatusTooManyRequests, "queue_full", err.Error())
 	case errors.Is(err, ErrUnavailable):
 		w.Header().Set("Retry-After", "30")
 		WriteError(w, http.StatusServiceUnavailable, "model_unavailable", err.Error())

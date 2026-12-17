@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -138,6 +139,7 @@ func TestResolverErrorsMapToStatus(t *testing.T) {
 		{fmt.Errorf("%w: x", ErrUnknownModel), http.StatusNotFound, "model_not_found", false},
 		{fmt.Errorf("%w: x", ErrModelNotPulled), http.StatusServiceUnavailable, "model_not_pulled", false},
 		{fmt.Errorf("%w: x", ErrUnavailable), http.StatusServiceUnavailable, "model_unavailable", true},
+		{fmt.Errorf("%w: x", ErrQueueFull), http.StatusTooManyRequests, "queue_full", true},
 		{context.DeadlineExceeded, http.StatusGatewayTimeout, "timeout", false},
 		{errors.New("boom"), http.StatusInternalServerError, "internal_error", false},
 	} {
@@ -221,5 +223,53 @@ func TestChunkedInboundBodyGetsContentLength(t *testing.T) {
 
 	if rec.Code != http.StatusOK || gotBody != body || gotCL != int64(len(body)) {
 		t.Errorf("code %d, upstream Content-Length %d body %q", rec.Code, gotCL, gotBody)
+	}
+}
+
+func TestReleaseRunsAfterTheStreamEnds(t *testing.T) {
+	var released atomic.Int32
+	finish := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		<-finish
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	target := Target{Endpoint: upstream.URL, Timeout: time.Minute, Release: func() { released.Add(1) }}
+	front := httptest.NewServer(New(&fakeResolver{target: target}, discard))
+	defer front.Close()
+
+	resp, err := http.Post(front.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"qwen","stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if line, _ := bufio.NewReader(resp.Body).ReadString('\n'); line != "data: 1\n" {
+		t.Fatalf("first line = %q", line)
+	}
+	if n := released.Load(); n != 0 {
+		t.Fatalf("released %d times while streaming, want 0", n)
+	}
+	close(finish)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	deadline := time.Now().Add(2 * time.Second)
+	for released.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := released.Load(); n != 1 {
+		t.Fatalf("released %d times, want 1", n)
+	}
+}
+
+func TestReleaseRunsWhenUpstreamFails(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	var released atomic.Int32
+	target := Target{Endpoint: dead.URL, Timeout: time.Minute, Release: func() { released.Add(1) }}
+	post(t, New(&fakeResolver{target: target}, discard), `{"model":"qwen"}`, nil)
+	if n := released.Load(); n != 1 {
+		t.Fatalf("released %d times, want 1", n)
 	}
 }
