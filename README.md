@@ -24,8 +24,10 @@ curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \
 ./bin/vramgate models status --admin-socket .data/admin.sock
 ./bin/vramgate models activate --admin-socket .data/admin.sock qwen2.5-0.5b-instruct   # pin: keep loaded
 ./bin/vramgate models swap --admin-socket .data/admin.sock chat qwen2.5-1.5b-instruct qwen2.5-0.5b-instruct
-./bin/vramgate models deactivate --admin-socket .data/admin.sock --all                 # unload everything
+./bin/vramgate models deactivate --admin-socket .data/admin.sock --all                 # unload everything and disable it
 ```
+
+`deactivate` is persistent: a disabled model is not served, not even on demand, and stays disabled across restarts until `models activate <id>` is run (add `--admin-socket` as above).
 
 Docker is reached via `DOCKER_HOST` or `--docker-host` (default `unix:///var/run/docker.sock`).
 

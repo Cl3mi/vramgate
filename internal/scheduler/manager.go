@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +47,7 @@ type Config struct {
 // implements proxy.Resolver.
 type Manager struct {
 	cfg    Config
+	kept   state.File // state entries the catalog does not use; saved unchanged
 	log    *slog.Logger
 	health *http.Client
 	poll   time.Duration
@@ -177,9 +179,24 @@ func New(cfg Config) (*Manager, error) {
 		}
 		aliases[a] = id
 	}
-	for id := range st.Modes {
+	// Entries for models and aliases missing from the catalog are not used,
+	// but kept so that they come back when the catalog does.
+	kept := state.File{Modes: map[string]state.Mode{}, Aliases: map[string]string{}, LearnedMiB: map[string]int{}}
+	for id, mode := range st.Modes {
 		if _, ok := cfg.Catalog.Get(id); !ok {
 			cfg.Log.Warn("ignoring mode of a model not in the catalog", "model", id)
+			kept.Modes[id] = mode
+		}
+	}
+	for key, mib := range st.LearnedMiB {
+		id, _, _ := strings.Cut(key, "@")
+		if _, ok := cfg.Catalog.Get(id); !ok {
+			kept.LearnedMiB[key] = mib
+		}
+	}
+	for a, id := range st.Aliases {
+		if _, ok := cfg.Catalog.Aliases[a]; !ok {
+			kept.Aliases[a] = id
 		}
 	}
 	m := &Manager{
@@ -192,6 +209,7 @@ func New(cfg Config) (*Manager, error) {
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 		core:    NewState(cfg.BudgetMiB, models, aliases),
+		kept:    kept,
 		waiters: map[ReqID]chan result{},
 		insts:   map[string]backend.Instance{},
 
@@ -583,7 +601,7 @@ func (m *Manager) execute(a Action) Event {
 }
 
 func (m *Manager) save() {
-	f := state.File{Modes: map[string]state.Mode{}, Aliases: map[string]string{}, LearnedMiB: map[string]int{}}
+	f := state.File{Modes: maps.Clone(m.kept.Modes), Aliases: maps.Clone(m.kept.Aliases), LearnedMiB: maps.Clone(m.kept.LearnedMiB)}
 	for id, mod := range m.core.Models {
 		if mod.Mode != state.OnDemand {
 			f.Modes[id] = mod.Mode
@@ -593,8 +611,11 @@ func (m *Manager) save() {
 			f.LearnedMiB[state.LearnedKey(id, cm.Source.Revision)] = mod.LearnedMiB
 		}
 	}
+	// Only swapped aliases are saved; the catalog owns the defaults.
 	for a, id := range m.core.Aliases {
-		f.Aliases[a] = id
+		if id != m.cfg.Catalog.Aliases[a] {
+			f.Aliases[a] = id
+		}
 	}
 	if err := state.Save(m.cfg.StatePath, f); err != nil {
 		m.log.Error("saving state", "path", m.cfg.StatePath, "err", err)

@@ -637,3 +637,69 @@ func TestCloseDuringLoadKeepsIdleRuntimes(t *testing.T) {
 		t.Fatalf("running after close = %v, want [a]", run)
 	}
 }
+
+func TestSaveDoesNotFreezeCatalogAliasDefaults(t *testing.T) {
+	h := newHarness(t, 4096)
+	// Any save persists the state; the unchanged default must not be frozen.
+	if err := h.mgr.Activate(context.Background(), "b", state.OnDemand); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := state.Load(h.state); len(f.Aliases) != 0 {
+		t.Fatalf("saved aliases = %v, want none", f.Aliases)
+	}
+	h.cat.Aliases["chat"] = "b"
+	h.restart(t)
+	if got := h.mgr.Status().Aliases["chat"]; got != "b" {
+		t.Fatalf("chat -> %s, want the new catalog default b", got)
+	}
+}
+
+func TestSwappedAliasSurvivesRestartAndSwapBackDropsIt(t *testing.T) {
+	h := newHarness(t, 4096)
+	if err := h.mgr.Swap(context.Background(), "chat", "a", "b"); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	if got := h.mgr.Status().Aliases["chat"]; got != "b" {
+		t.Fatalf("chat -> %s after restart, want b", got)
+	}
+	if err := h.mgr.Swap(context.Background(), "chat", "b", "a"); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := state.Load(h.state); len(f.Aliases) != 0 {
+		t.Fatalf("saved aliases = %v after swapping back to the default", f.Aliases)
+	}
+}
+
+func TestStateOfUnknownModelsSurvivesSave(t *testing.T) {
+	h := newHarness(t, 4096)
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	seed := state.File{
+		Modes:      map[string]state.Mode{"gone": state.Disabled},
+		Aliases:    map[string]string{"old": "gone"},
+		LearnedMiB: map[string]int{state.LearnedKey("gone", rev): 700},
+	}
+	if err := state.Save(h.state, seed); err != nil {
+		t.Fatal(err)
+	}
+	h.start(t)
+	if err := h.mgr.Activate(context.Background(), "b", state.Pinned); err != nil { // saves
+		t.Fatal(err)
+	}
+	f, _ := state.Load(h.state)
+	if f.Modes["gone"] != state.Disabled || f.Aliases["old"] != "gone" || f.LearnedMiB[state.LearnedKey("gone", rev)] != 700 {
+		t.Fatalf("state of the unknown model was lost: %+v", f)
+	}
+	// The model returns to the catalog: still disabled.
+	h.cat.Models = append(h.cat.Models, catalog.Model{
+		ID: "gone", Runtime: "fake", Image: "img@sha256:x", VRAMEstimateMiB: 1000,
+		Source:      catalog.Source{Repo: "org/gone", Revision: rev},
+		LoadTimeout: time.Second, RequestTimeout: time.Minute, MaxQueue: 4, QueueTimeout: time.Second,
+	})
+	h.restart(t)
+	if got := status(h.mgr, "gone").Mode; got != state.Disabled {
+		t.Fatalf("mode = %q after returning to the catalog, want disabled", got)
+	}
+}
