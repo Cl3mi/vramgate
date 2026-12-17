@@ -52,7 +52,11 @@ func cmdModelsPull(ctx context.Context, args []string, out io.Writer, log *slog.
 		return err
 	}
 	hub := store.NewHFClient(*hfEndpoint, token)
-	st := store.New(sf.store)
+	storeDir, err := sf.storeDir()
+	if err != nil {
+		return err
+	}
+	st := store.New(storeDir)
 	for _, id := range ids {
 		m, ok := cat.Get(id)
 		if !ok {
@@ -98,7 +102,11 @@ func cmdModelsList(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	st := store.New(sf.store)
+	storeDir, err := sf.storeDir()
+	if err != nil {
+		return err
+	}
+	st := store.New(storeDir)
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "MODEL\tMODALITY\tRUNTIME\tREVISION\tSTATUS\tSIZE")
 	for _, m := range cat.Models {

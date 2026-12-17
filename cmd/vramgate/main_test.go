@@ -164,3 +164,14 @@ func TestHelpPrintsUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreDirIsAbsolute(t *testing.T) {
+	sf := storeFlags{store: ".data/models"}
+	dir, err := sf.storeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(dir) || !strings.HasSuffix(dir, filepath.Join(".data", "models")) {
+		t.Fatalf("storeDir = %q, want absolute path ending in .data/models", dir)
+	}
+}

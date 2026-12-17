@@ -257,6 +257,18 @@ func TestStartRejectsWritableMount(t *testing.T) {
 	}
 }
 
+func TestStartRejectsRelativeMountSource(t *testing.T) {
+	e, c := newEngine(t)
+	spec := testSpec()
+	spec.Mounts[0].Source = ".data/models/m1"
+	if _, err := New(c, "").Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("Start err = %v, want absolute-path rejection", err)
+	}
+	if len(e.created) != 0 || len(e.pulled) != 0 {
+		t.Fatalf("engine was contacted: created=%d pulled=%v", len(e.created), e.pulled)
+	}
+}
+
 func TestStartFailsFastWhenNotRunning(t *testing.T) {
 	e, c := newEngine(t)
 	e.noPort = true

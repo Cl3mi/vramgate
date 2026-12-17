@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,6 +113,9 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 	for _, m := range spec.Mounts {
 		if !m.ReadOnly {
 			return backend.Instance{}, fmt.Errorf("start %s: mount %s must be read-only", spec.Name, m.Target)
+		}
+		if !filepath.IsAbs(m.Source) {
+			return backend.Instance{}, fmt.Errorf("start %s: mount source %q must be an absolute path", spec.Name, m.Source)
 		}
 	}
 	image := canonicalRef(spec.Image)

@@ -42,7 +42,11 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	st := store.New(sf.store)
+	storeDir, err := sf.storeDir()
+	if err != nil {
+		return err
+	}
+	st := store.New(storeDir)
 	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
 	if err := validateCatalog(cat, adapters); err != nil {
 		return err

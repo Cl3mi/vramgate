@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 )
 
@@ -112,4 +113,14 @@ type storeFlags struct {
 func (f *storeFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.catalog, "catalog", "catalog/dev.yaml", "model catalog file")
 	fs.StringVar(&f.store, "store", "/var/lib/vramgate/models", "model store directory")
+}
+
+// storeDir returns the model store as an absolute path: it becomes a Docker
+// bind-mount source, which Docker requires to be absolute.
+func (f *storeFlags) storeDir() (string, error) {
+	dir, err := filepath.Abs(f.store)
+	if err != nil {
+		return "", fmt.Errorf("resolve --store %q: %w", f.store, err)
+	}
+	return dir, nil
 }
