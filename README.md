@@ -1,68 +1,344 @@
+<div align="center">
+
 # vramgate
 
-Production-hardened gateway for serving local AI models (chat LLMs, embedders, speech-to-text, OCR) from one GPU server behind a single OpenAI-compatible API. Inference data never leaves the machine.
+**Run many local AI models on one GPU, behind one OpenAI-compatible API.**
 
-> **Status:** early development. Milestones M1–M2: models are pulled with verified checksums and served from hardened llama.cpp containers by a VRAM-budget scheduler (several models resident, LRU eviction, pinned models, aliases with zero-downtime swaps, adoption of running runtimes across restarts). The remaining runtimes, API keys, mTLS and observability follow. The design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
+vramgate packs several models into a fixed VRAM budget and loads them on demand. It swaps models without dropping a request and survives its own restarts without reloading a single runtime. Inference data never leaves the machine.
 
-## Quickstart (development, NVIDIA GPU)
+[![CI](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml/badge.svg)](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Milestone](https://img.shields.io/badge/milestone-M2%20of%206-orange)](#roadmap)
 
-Requirements: Go 1.27+, Docker with the NVIDIA Container Toolkit and CDI enabled (`docker info` lists `nvidia.com/gpu=all` under CDI devices).
+[Why](#why-vramgate) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Operations](#operating-the-gateway) · [Security](#security-model) · [Testing](#testing) · [Roadmap](#roadmap)
+
+</div>
+
+---
+
+> **Status: early development.** Milestones M1 and M2 are done: verified model pulls, hardened llama.cpp runtimes, and the VRAM scheduler. More runtimes, API keys, mTLS and observability follow (see the [roadmap](#roadmap)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
+
+## Why vramgate
+
+Companies that must keep prompts and documents in-house end up running local models on a single GPU server, and they hit the same problems:
+
+- **VRAM is the scarce resource.** A chat model, an embedder and a speech model each want their own slice, and nobody tracks who holds what until something runs out of memory.
+- **Switching models means downtime.** Restarting a runtime with a new model drops every request in flight.
+- **Restarts are expensive.** Restarting the gateway kills its runtimes, and every model pays a cold load again, roughly a minute per model on the development GPU.
+- **Supply chain.** Weights downloaded from a hub are rarely verified, and runtime images are rarely pinned.
+
+vramgate is a small Go orchestrator that owns these problems. Its scheduler core is pure and property-tested, the scheduler goroutine is the only one that changes state, and every load, eviction and swap follows written invariants.
+
+## Features
+
+| | Feature | What it does |
+|:-:|---|---|
+| ✅ | **VRAM-budget scheduling** | Keeps several models resident at once inside a budget (GPU total minus a safety margin). Evicts the least recently used *idle* on-demand model when room is needed. |
+| ✅ | **Pinned and on-demand models** | Pinned models are loaded first and never evicted. On-demand models load on their first request, and concurrent requests share that one load. |
+| ✅ | **Learned VRAM** | Measures each runtime's real memory use over its whole process tree with `nvidia-smi`, persists it, and reserves `max(estimate, learned)` from then on. |
+| ✅ | **Zero-downtime swaps** | `models swap chat A B` loads B beside A, flips the alias atomically and drains A, so no request is dropped. Without room it drains first and holds requests. A failed load rolls back. |
+| ✅ | **Stable aliases** | Clients call `chat`, not `qwen2.5-1.5b-instruct@91cad51`. The catalog sets the defaults, and swaps persist. |
+| ✅ | **Adoption across restarts** | A restarted gateway adopts healthy running runtimes in milliseconds. A content hash of the container spec makes sure it never adopts a runtime whose image, args or mounts changed. |
+| ✅ | **Crash recovery** | A reconciler detects runtimes that crashed or vanished. Pinned models reload with backoff, and repeated failures open a circuit breaker. |
+| ✅ | **Bounded queues, honest errors** | Per-model `max_queue` (`429`) and `queue_timeout` (`504`). A model that can never fit fails at once with `503` + `Retry-After`, never by waiting forever. Errors use the OpenAI schema. |
+| ✅ | **Unbuffered streaming** | SSE responses pass straight through. A client disconnect cancels the request upstream. |
+| ✅ | **Verified model supply chain** | Hugging Face repos pinned to a commit, images pinned by digest, every file checked against the hub's SHA-256, pickle weights refused, resumable atomic pulls. |
+| ✅ | **Hardened runtimes** | Non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pid and memory limits, read-only model mounts, loopback-only ports, `--offline`. |
+| ✅ | **Audited admin plane** | Admin commands reach the gateway only through a `0660` Unix socket. Every action is logged with the caller's uid. |
+| 🚧 | vLLM (with warm standby), TEI embed/rerank, speaches ASR, VL OCR | Milestone M3 |
+| 🚧 | API keys, budgets and rate limits (LiteLLM), TLS edge (Caddy) | Milestone M4 |
+| 🚧 | Self-rotating internal mTLS | Milestone M5 |
+| 🚧 | Prometheus metrics, Grafana dashboards, signed releases (SBOM, cosign, SLSA) | Milestone M6 |
+
+## Architecture
+
+vramgate is one static Go binary. Requests enter through an OpenAI-compatible reverse proxy. One event loop owns all scheduling state and runs it through a pure decision function, `Decide(state, now, event) → actions`. Background workers carry out the resulting actions against Docker.
+
+```mermaid
+flowchart LR
+    client(["Clients<br/>OpenAI SDKs, curl, apps"])
+    operator(["Operator<br/>vramgate models …"])
+
+    subgraph gw["vramgate serve · one Go binary"]
+        direction TB
+        proxy["Reverse proxy<br/>OpenAI API · SSE passthrough"]
+        loop["Manager event loop<br/>single owner of all state"]
+        core["Pure scheduler core<br/>Decide(state, event) → actions"]
+        recon["Reconciler<br/>adopt · detect crashes"]
+        admin["Admin API<br/>Unix socket 0660 · audit log"]
+        statefile[("state.json<br/>modes · aliases · learned VRAM")]
+        proxy -- "Ensure(model) / Release" --> loop
+        loop <--> core
+        recon --> loop
+        admin --> loop
+        loop -- "atomic write" --> statefile
+    end
+
+    subgraph host["GPU host"]
+        docker["Docker Engine"]
+        smi["nvidia-smi"]
+        rt1["llama.cpp runtime<br/>model A"]
+        rt2["llama.cpp runtime<br/>model B"]
+    end
+
+    client -- "HTTP :8090" --> proxy
+    operator --> admin
+    loop -- "start · stop · inspect" --> docker
+    loop -- "measure VRAM" --> smi
+    docker --- rt1 & rt2
+    proxy -- "127.0.0.1 only" --> rt1 & rt2
+```
+
+The design targets a larger deployment as well: Caddy at the edge, LiteLLM for API keys and quotas, mTLS between every component, and isolated Docker networks with no internet egress for runtimes. That arrives with milestones M4–M6 ([design §3](docs/design/2026-12-17-vramgate-design.md#3-architecture)).
+
+### How a request is served
+
+A request for a model that isn't loaded yet waits in that model's queue while the scheduler makes room and starts the runtime. Later requests reuse the same load.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant P as Proxy
+    participant L as Event loop
+    participant K as Core (Decide)
+    participant D as Docker
+    participant R as Runtime
+
+    C->>P: POST /v1/chat/completions (model: chat)
+    P->>L: Ensure("chat")
+    L->>K: Request event
+    K-->>L: Evict LRU idle model (if needed), Load model
+    L->>D: start container (pinned image, read-only model mount)
+    loop until healthy or load_timeout
+        L->>R: GET /health
+    end
+    L->>L: measure VRAM, persist learned figure
+    L->>K: Loaded event
+    K-->>L: admit request (in-flight +1)
+    L-->>P: endpoint
+    P->>R: proxied request
+    R-->>C: streamed tokens (SSE, unbuffered)
+    P->>L: Release (in-flight −1)
+```
+
+### Model lifecycle
+
+Each model moves through these phases. While any request is in flight, a model can't leave `ready`: eviction and swaps drain it first.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> idle
+    idle --> loading: first request · pinned · swap target
+    loading --> ready: health check passes
+    loading --> idle: load error (retry later)
+    loading --> failed: breaker opens (3 failures in 5 min)
+    ready --> draining: evict · swap away · deactivate
+    draining --> unloading: in-flight reaches 0 or drain timeout
+    unloading --> idle: container removed
+    ready --> idle: runtime crashed or vanished
+    failed --> idle: breaker window expires
+```
+
+### Zero-downtime swap
+
+`vramgate models swap chat qwen-1.5b qwen-0.5b` picks its strategy from the free VRAM. The alias moves only when the new model is ready, and a failed load leaves it on the old model.
+
+```mermaid
+sequenceDiagram
+    participant O as Operator
+    participant G as vramgate
+    participant A as Model A (old)
+    participant B as Model B (new)
+
+    O->>G: models swap chat A B
+    alt B fits next to A
+        G->>B: load
+        Note over A: keeps serving every request
+        B-->>G: ready
+        G->>G: flip alias chat → B (atomic)
+        G->>A: drain, then unload
+        Note over O,B: zero downtime
+    else not enough VRAM
+        G->>A: drain (new requests for chat are held)
+        G->>A: unload
+        G->>B: load
+        B-->>G: ready
+        G->>G: flip alias, release held requests
+    end
+    opt B fails to load
+        G->>A: reload A, alias stays on A (rollback)
+    end
+```
+
+### Scheduler invariants
+
+The core is checked with property-based tests ([rapid](https://github.com/flyingmutant/rapid)). Each run starts by adopting a random set of running runtimes. It then generates a random sequence of events (requests, cancellations, completions, load and unload results, crashes, mode changes, swaps and clock ticks), and these invariants must hold after every step:
+
+1. The sum of VRAM reservations never exceeds the budget.
+2. Pinned models are never evicted.
+3. A model with requests in flight is never evicted.
+4. Requests are admitted only to ready models, and an alias changes only at a swap flip or a rollback.
+5. Every failed load releases its reservation.
+
+## Benchmarks
+
+Every number below was measured on the development machine: a **GTX 1660 SUPER (6 GB)** with an **Intel i5-9400F** and llama.cpp `server-cuda` images, using the dev catalog's Q4_K_M models. Each row says how to reproduce it.
+
+| Measurement | Result | How |
+|---|---:|---|
+| Gateway overhead per request | **≈ 0.14 ms** (216 µs vs. 77 µs direct) | `go test -run '^$' -bench GatewayOverhead -count 6 ./test/integration` |
+| Restart `serve` → serving again | **≈ 70 ms, 0 reloads** | `make e2e-gpu`, "restart adopts the running runtime" |
+| Cold load the same model would cost instead | 50–56 s | `make e2e-gpu`, `load_seconds` in the log |
+| Alias flip to an already-resident model | **8 ms** | `make e2e-gpu`, `models swap` output |
+| Requests dropped during a swap under load | **0** of all requests from 8 concurrent streaming clients | `go test -run SwapUnderLoad ./test/integration` |
+
+**Measured VRAM footprint** (learned from the runtime's process tree, `--ctx-size 4096`):
+
+| Model | Catalog estimate | Measured | Cold load |
+|---|---:|---:|---:|
+| Qwen2.5-0.5B-Instruct Q4_K_M | 1024 MiB | 540 MiB | 55.6 s |
+| Qwen2.5-1.5B-Instruct Q4_K_M | 2048 MiB | 1198 MiB | 50.0 s |
+
+Notes:
+- **Overhead.** The gateway-overhead benchmark runs in-process against a fake runtime that answers instantly, so it isolates what vramgate adds: alias resolution, admission through the event loop, and one extra HTTP hop. Against a real model's response time of tens to thousands of milliseconds, 0.14 ms is noise.
+- **Cold loads.** The 50–56 s cold loads on this card are dominated by runtime start-up, not by reading the weights. A likely cause is CUDA's kernel cache not surviving between containers; this is being looked at in M3. That cost is exactly what adoption avoids on every gateway restart.
+- **Reservations stay conservative.** The scheduler reserves `max(estimate, learned)`, so a model that uses less than its estimate still reserves the estimate. Tighten `vram_estimate_mib` in the catalog to pack more models.
+
+## Quickstart
+
+**Requirements:** Go 1.27+, Docker with the NVIDIA Container Toolkit and CDI enabled (`docker info` lists `nvidia.com/gpu=all` under CDI devices).
 
 ```bash
 make build
 ./bin/vramgate models pull --catalog catalog/dev.yaml --store .data/models --all
 ./bin/vramgate serve --catalog catalog/dev.yaml --store .data/models \
   --state .data/state.json --admin-socket .data/admin.sock
+```
 
+Then talk to it like any OpenAI endpoint. `chat` is an alias from the catalog; concrete model ids work too:
+
+```bash
 curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"chat","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-`chat` is an alias from the catalog; concrete model ids work too. In a second terminal, manage the running gateway through its admin socket:
+```python
+from openai import OpenAI
 
-```bash
-./bin/vramgate models status --admin-socket .data/admin.sock
-./bin/vramgate models activate --admin-socket .data/admin.sock qwen2.5-0.5b-instruct   # pin: keep loaded
-./bin/vramgate models swap --admin-socket .data/admin.sock chat qwen2.5-1.5b-instruct qwen2.5-0.5b-instruct
-./bin/vramgate models deactivate --admin-socket .data/admin.sock --all                 # unload everything and disable it
+client = OpenAI(base_url="http://localhost:8090/v1", api_key="unused")
+for chunk in client.chat.completions.create(
+    model="chat", messages=[{"role": "user", "content": "Hello"}], stream=True
+):
+    print(chunk.choices[0].delta.content or "", end="")
 ```
 
-`deactivate` is persistent: a disabled model is not served, not even on demand, and stays disabled across restarts until `models activate <id>` is run (add `--admin-socket` as above).
+The first request for a model starts its runtime container. The very first request also pulls the runtime image (several GB) outside the model's load timeout, so it can take a while.
 
-Docker is reached via `DOCKER_HOST` or `--docker-host` (default `unix:///var/run/docker.sock`).
+### The catalog
 
-The first request for a model starts its runtime container. Models stay loaded while they fit into the VRAM budget (GPU total from `nvidia-smi` minus `--vram-margin-mib`, or `--vram-budget-mib`); when a new model needs room, the least recently used idle on-demand model is unloaded. Stopping `serve` leaves loaded runtimes running, and the next start adopts them. Runtimes carry a `vramgate.spec` label, a hash of the container spec (image, args, env, mounts, port); on start, a running runtime whose spec no longer matches the catalog is removed and reloaded when next needed, not adopted. Runtimes from before this check carry no label and reload once. On the very first request the runtime image (several GB) is pulled first, outside the model's load timeout, so that request can take a while.
+Everything the gateway may run is declared in a versioned catalog. Weights are pinned to a commit and images to a digest:
 
-The defaults (`/var/lib/vramgate/models`, `/var/lib/vramgate/state.json`, `/run/vramgate/admin.sock`) need root. Unprivileged users pass `--store`, `--state` and `--admin-socket`, as above. Flags must come before positional arguments (for example model names), and stray arguments are rejected.
+```yaml
+version: 1
+aliases:
+  chat: qwen2.5-1.5b-instruct          # stable role name → model id
+models:
+  - id: qwen2.5-1.5b-instruct
+    modality: chat
+    runtime: llamacpp
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:bd2da299…
+    source:
+      repo: Qwen/Qwen2.5-1.5B-Instruct-GGUF
+      revision: 91cad51170dc346986eccefdc2dd33a9da36ead9
+      include: [qwen2.5-1.5b-instruct-q4_k_m.gguf]
+    vram_estimate_mib: 2048
+    args: [--ctx-size, "4096"]
+    load_timeout: 3m                    # queue_timeout defaults to load_timeout + 1m
+```
 
-## What works so far
+See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog.
 
-- **Verified model supply chain:** catalog entries pin a Hugging Face commit and a container image digest. Every downloaded file is checked against the SHA-256 (or git blob id) the hub publishes for the pinned commit, so corruption and CDN or transport tampering are caught; the hub itself is trusted. The hub endpoint must be https. Pickle weights are refused by default. Pulls resume and appear in the store only when complete.
-- **Hardened runtimes:** runtime containers run as an unprivileged user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory (16 GiB) limits, read-only model mounts, and the GPU passed through via CDI. Ports are published on `127.0.0.1` only. Images are pinned by digest. Catalog `args` that override vramgate's flags or make llama-server fetch weights (any `--hf-*`/`-hf*` flag, `*-url` flags) are rejected, and runtimes start with `--offline`.
-- **OpenAI-compatible proxy:** streaming (SSE) responses pass through unbuffered. Authorization, Cookie and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema; runtime errors are passed through.
-- **VRAM scheduler:** a pure, property-tested core decides loads and evictions against the VRAM budget: pinned models are never evicted, models with requests in flight are never evicted, and requests that can never fit fail fast with `503` and `Retry-After`. After each load the runtime's real VRAM use is measured with `nvidia-smi` and remembered, and later loads reserve the larger of that and the catalog estimate. Per-model `max_queue` (`429` when full) and `queue_timeout` (`504`) bound waiting requests.
-- **Aliases and swaps:** `models swap <alias> <from> <to>` loads the new model beside the old one when both fit, flips the alias and drains the old one: no request is dropped. Without room it drains the old model first and holds new requests until the new one is ready. If the new model fails to load, the alias stays on (or returns to) the old model.
-- **State and recovery:** modes, aliases and learned VRAM persist in an atomically written state file. Runtimes are labelled with `--instance`, so two gateways on one Docker daemon leave each other's containers alone. A reconciler notices crashed runtimes; pinned models are reloaded with backoff, and repeated load failures open a circuit breaker.
-- **Admin plane:** admin operations go only through a Unix socket (mode `0660`); every action is logged as an audit event with the caller's uid.
-- **Corporate networks:** downloads honour `HTTPS_PROXY`/`NO_PROXY` and `SSL_CERT_FILE`. Runtime traffic never uses the proxy.
+## Operating the gateway
 
-## Limitations
+The running gateway is managed through its admin socket. Add `--admin-socket .data/admin.sock` to these commands when you run unprivileged, as in the quickstart:
 
-- One GPU per gateway. VRAM reservations are scheduling estimates: a runtime that outgrows its reservation is noticed (learned) only after it loaded, so keep a margin.
-- A forced drain (`--drain-timeout`, default 2 minutes) aborts requests still running on the model being unloaded.
-- In development mode, runtime containers sit on Docker's default bridge and have network egress. The internal no-egress network arrives with the deployment milestone.
-- Bind mounts are not SELinux-relabelled. Hosts with enforcing SELinux are not supported yet.
+| Command | Effect |
+|---|---|
+| `vramgate models status` | Per-model mode, phase, reserved/needed/learned VRAM, in-flight and queued requests; alias table; budget use. |
+| `vramgate models activate <id>…` | Pin models: load them now and never evict them. `--on-demand` makes them evictable instead. |
+| `vramgate models swap <alias> <from> <to>` | Point an alias at another model, with zero downtime when both fit, and roll back on failure. |
+| `vramgate models deactivate <id>… \| --all` | Drain, unload and disable. Persistent: a disabled model isn't served, not even on demand, until it is activated again. |
+| `vramgate models list` | Catalog models and whether they're pulled. |
 
-## Development
+Example `models status` from the smoke test:
+
+```text
+MODEL                  MODE       PHASE  RESERVED  NEED  LEARNED  IN-FLIGHT  QUEUED  REASON
+qwen2.5-0.5b-instruct  on-demand  ready  1024      1024  540      0          0
+qwen2.5-1.5b-instruct  on-demand  ready  2048      2048  1198     0          0
+
+VRAM reserved 3072 of 5632 MiB
+alias chat -> qwen2.5-1.5b-instruct
+```
+
+**Restarts and adoption.** Stopping `serve` leaves loaded runtimes running, and the next start adopts them. Runtimes carry a `vramgate.spec` label: a hash of the container spec (image, args, env, mounts, port). On start, a running runtime whose spec no longer matches the catalog is removed and reloaded when next needed, not adopted. Runtimes from before this check carry no label and reload once. Runtimes are also labelled with `--instance`, so two gateways on one Docker daemon leave each other's containers alone. `models deactivate --all` is the full stop.
+
+**Configuration notes.**
+- Docker is reached via `DOCKER_HOST` or `--docker-host` (default `unix:///var/run/docker.sock`).
+- The VRAM budget is the GPU total from `nvidia-smi` minus `--vram-margin-mib`, or set explicitly with `--vram-budget-mib`.
+- The defaults (`/var/lib/vramgate/models`, `/var/lib/vramgate/state.json`, `/run/vramgate/admin.sock`) need root. Unprivileged users pass `--store`, `--state` and `--admin-socket`.
+- Flags come before positional arguments, and stray arguments are rejected.
+- Downloads honour `HTTPS_PROXY`, `NO_PROXY` and `SSL_CERT_FILE`. Runtime traffic never uses the proxy.
+
+## Security model
+
+| Layer | Control |
+|---|---|
+| **Model supply chain** | Repos pinned to a commit. Every file checked against the SHA-256 (or git blob id) the hub publishes for that commit, so corruption and CDN or transport tampering are caught; the hub itself is trusted. https-only hub. Pickle weights refused by default. Files appear in the store only when complete and verified. |
+| **Runtime images** | Pinned by digest. Catalog `args` that override vramgate's flags or make llama-server fetch weights (`--hf-*`, `-hf*`, `*-url`) are rejected. Runtimes start with `--offline`. |
+| **Runtime containers** | Unprivileged user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory (16 GiB) limits, read-only model mounts, GPU via CDI, ports on `127.0.0.1` only. |
+| **Request path** | `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema; runtime errors pass through. |
+| **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
+
+## Testing
+
+The whole scheduler is testable without a GPU. CI runs everything except the real-GPU smoke test on every push.
+
+| Layer | What it covers | Command |
+|---|---|---|
+| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (177 test functions across all layers) | `make test` |
+| **Property-based** | Random event sequences against the pure core, checking the five invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
+| **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM | `go test -race ./test/integration` |
+| **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), full stop | `make e2e-gpu` |
 
 ```bash
 make test      # unit, property-based and integration tests (no GPU needed)
 make lint      # golangci-lint
-make e2e-gpu   # real-GPU smoke test (pulls ~1.6 GB of models)
+make e2e-gpu   # real-GPU smoke test (pulls ~1.6 GB of models; needs curl, jq, Docker)
 ```
 
-`make e2e-gpu` needs `curl`, `jq` and Docker.
+## Limitations
+
+- One GPU per gateway. VRAM reservations are scheduling estimates: a runtime that outgrows its reservation is noticed (learned) only after it has loaded, so keep a margin.
+- A forced drain (`--drain-timeout`, default 2 minutes) aborts requests still running on the model being unloaded.
+- The first request for a model whose runtime image still has to be pulled can time out for the client (`504`), while the load carries on in the background.
+- In development mode, runtime containers sit on Docker's default bridge and have network egress. The internal no-egress network arrives with the deployment milestone.
+- Bind mounts are not SELinux-relabelled, so hosts with SELinux in enforcing mode are not supported yet.
+
+## Roadmap
+
+| Milestone | Scope | Status |
+|---|---|:-:|
+| **M1 Hello GPU** | Catalog, verified `models pull`, Docker backend, llama.cpp adapter, proxy, one on-demand model end to end | ✅ |
+| **M2 Scheduler** | VRAM budget, pinned/on-demand, LRU eviction, aliases, swap with rollback, state, adoption, learned VRAM, integration harness | ✅ |
+| **M3 All runtimes** | vLLM (warm standby via sleep mode), TEI embed + rerank, speaches ASR, VL OCR | ⬜ |
+| **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ⬜ |
+| **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ⬜ |
+| **M6 Production polish** | Metrics and dashboards, `doctor`, egress-block tests, signed releases (SBOM, cosign, SLSA), threat model | ⬜ |
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)
