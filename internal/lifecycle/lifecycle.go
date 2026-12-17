@@ -1,6 +1,8 @@
 // Package lifecycle starts model runtimes on demand. This version runs at most
 // one model at a time: a request for another model replaces the running one.
-// The VRAM scheduler (milestone M2) replaces this policy.
+// Replacing the running model removes its container immediately, so in-flight
+// requests to the previous model, including streams, are aborted. Draining
+// arrives with the VRAM scheduler (milestone M2), which replaces this policy.
 package lifecycle
 
 import (
@@ -25,7 +27,12 @@ const (
 	LabelRevision = "vramgate.revision"
 )
 
-const stopGrace = 10 * time.Second
+const (
+	stopGrace = 10 * time.Second
+	// imagePullTimeout bounds the image pull, which does not count against the
+	// model's load timeout: runtime images are several GB.
+	imagePullTimeout = 30 * time.Minute
+)
 
 // Manager loads models on demand.
 type Manager struct {
@@ -41,6 +48,7 @@ type Manager struct {
 	// waiting behind a running load can give up when its client goes away.
 	lock    chan struct{}
 	current *running
+	closed  bool
 }
 
 type running struct {
@@ -110,6 +118,9 @@ func (m *Manager) Ensure(ctx context.Context, id string) (proxy.Target, error) {
 		return proxy.Target{}, err
 	}
 	defer m.release()
+	if m.closed {
+		return proxy.Target{}, fmt.Errorf("%w: shutting down", proxy.ErrUnavailable)
+	}
 	if m.current == nil || m.current.model.ID != id {
 		if err := m.replaceLocked(ctx, model); err != nil {
 			return proxy.Target{}, err
@@ -124,6 +135,9 @@ func (m *Manager) Ensure(ctx context.Context, id string) (proxy.Target, error) {
 }
 
 func (m *Manager) replaceLocked(ctx context.Context, model catalog.Model) error {
+	if err := m.pullImage(ctx, model); err != nil {
+		return err
+	}
 	// The load outlives the request that triggered it; otherwise an impatient
 	// client would abort a load that other requests are waiting for.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.LoadTimeout)
@@ -132,7 +146,7 @@ func (m *Manager) replaceLocked(ctx context.Context, model catalog.Model) error 
 		m.log.Info("unloading model", "model", m.current.model.ID, "replaced_by", model.ID)
 		if err := m.backend.Remove(ctx, m.current.inst.ID, stopGrace); err != nil {
 			m.log.Error("unload failed", "model", m.current.model.ID, "err", err)
-			return fmt.Errorf("%w: could not unload %s", proxy.ErrUnavailable, m.current.model.ID)
+			return fmt.Errorf("%w: could not free the GPU for %s", proxy.ErrUnavailable, model.ID)
 		}
 		m.current = nil
 	}
@@ -156,10 +170,18 @@ func (m *Manager) start(ctx context.Context, model catalog.Model) (backend.Insta
 	spec.Name = "vramgate-" + model.ID
 	spec.Labels = map[string]string{LabelManaged: "true", LabelModel: model.ID, LabelRevision: model.Source.Revision}
 
-	// A leftover container of the same name (crash, lost create response)
-	// would make the create fail with a name conflict. Best effort.
-	if err := m.backend.Remove(ctx, spec.Name, 0); err != nil {
-		m.log.Warn("removing stale runtime before start", "model", model.ID, "err", err)
+	// A leftover container of ours (crash, lost create response) would make the
+	// create fail with a name conflict. Remove only containers carrying our
+	// labels; a foreign container with the same name is left alone. Best effort.
+	if stale, err := m.backend.List(ctx, map[string]string{LabelManaged: "true", LabelModel: model.ID}); err != nil {
+		m.log.Warn("listing stale runtimes before start", "model", model.ID, "err", err)
+	} else {
+		for _, inst := range stale {
+			m.log.Info("removing stale runtime", "model", model.ID, "container", inst.Name)
+			if err := m.backend.Remove(ctx, inst.ID, stopGrace); err != nil {
+				m.log.Warn("removing stale runtime", "model", model.ID, "err", err)
+			}
+		}
 	}
 
 	began := time.Now()
@@ -208,10 +230,25 @@ func (m *Manager) Close(ctx context.Context) error {
 		return err
 	}
 	defer m.release()
+	m.closed = true
 	if m.current == nil {
 		return nil
 	}
 	err := m.backend.Remove(ctx, m.current.inst.ID, stopGrace)
 	m.current = nil
 	return err
+}
+
+// pullImage makes sure the runtime image is local, outside the load timeout.
+func (m *Manager) pullImage(ctx context.Context, model catalog.Model) error {
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), imagePullTimeout)
+	defer cancel()
+	began := time.Now()
+	m.log.Info("pulling runtime image", "model", model.ID, "image", model.Image)
+	if err := m.backend.Pull(pctx, model.Image); err != nil {
+		m.log.Error("pulling runtime image failed", "model", model.ID, "image", model.Image, "err", err)
+		return fmt.Errorf("%w: %s failed to start", proxy.ErrUnavailable, model.ID)
+	}
+	m.log.Info("runtime image ready", "model", model.ID, "elapsed", time.Since(began).Round(time.Millisecond).String())
+	return nil
 }

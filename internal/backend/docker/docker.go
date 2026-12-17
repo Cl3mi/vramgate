@@ -102,6 +102,11 @@ func hardenedHostConfig() hostConfig {
 	}
 }
 
+// Pull ensures the image is present locally, pulling it if needed.
+func (b *Backend) Pull(ctx context.Context, image string) error {
+	return b.ensureImage(ctx, canonicalRef(image))
+}
+
 // Start pulls the image if needed, then creates and starts the container.
 func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instance, error) {
 	for _, m := range spec.Mounts {

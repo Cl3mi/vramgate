@@ -160,6 +160,19 @@ func TestStartPullsImageAndAppliesHardening(t *testing.T) {
 	}
 }
 
+func TestPullIssuesPullRequest(t *testing.T) {
+	e, c := newEngine(t)
+	b := New(c, "")
+	for range 2 {
+		if err := b.Pull(context.Background(), "ghcr.io/org/img:tag@"+digest); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+	}
+	if want := []string{"ghcr.io/org/img@" + digest}; !reflect.DeepEqual(e.pulled, want) {
+		t.Fatalf("pulled = %v, want %v (second Pull must be a no-op)", e.pulled, want)
+	}
+}
+
 func TestStartOnNetworkUsesContainerName(t *testing.T) {
 	e, c := newEngine(t)
 	e.images["ghcr.io/org/img@"+digest] = true

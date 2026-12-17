@@ -27,18 +27,43 @@ type fakeBackend struct {
 	mu       sync.Mutex
 	started  []backend.Spec
 	removed  []string
-	prestart []string // names removed before Start
+	pulled   []string
+	events   []string // "pull", "start" in call order
+	stale    []string // IDs of stale containers removed before Start
+	staleIDs []backend.Instance
 	block    chan struct{}
+	entered  chan struct{} // closed on entering Start
+	startErr error
+	listed   []map[string]string
 	leftover []backend.Instance
 	next     int
 }
 
-func (b *fakeBackend) Start(_ context.Context, spec backend.Spec) (backend.Instance, error) {
+func (b *fakeBackend) Pull(_ context.Context, image string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.pulled = append(b.pulled, image)
+	b.events = append(b.events, "pull")
+	return nil
+}
+
+func (b *fakeBackend) Start(ctx context.Context, spec backend.Spec) (backend.Instance, error) {
+	if b.entered != nil {
+		close(b.entered)
+	}
 	if b.block != nil {
-		<-b.block
+		select {
+		case <-b.block:
+		case <-ctx.Done():
+			return backend.Instance{}, ctx.Err()
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.events = append(b.events, "start")
+	if b.startErr != nil {
+		return backend.Instance{}, b.startErr
+	}
 	b.next++
 	b.started = append(b.started, spec)
 	return backend.Instance{ID: fmt.Sprintf("c%d", b.next), Name: spec.Name, Labels: spec.Labels, Running: true, Endpoint: "http://" + spec.Name}, nil
@@ -47,15 +72,21 @@ func (b *fakeBackend) Start(_ context.Context, spec backend.Spec) (backend.Insta
 func (b *fakeBackend) Remove(_ context.Context, id string, _ time.Duration) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if strings.HasPrefix(id, "vramgate-") {
-		b.prestart = append(b.prestart, id)
+	if strings.HasPrefix(id, "stale-") {
+		b.stale = append(b.stale, id)
 		return nil
 	}
 	b.removed = append(b.removed, id)
 	return nil
 }
 
-func (b *fakeBackend) List(context.Context, map[string]string) ([]backend.Instance, error) {
+func (b *fakeBackend) List(_ context.Context, labels map[string]string) ([]backend.Instance, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if labels[LabelModel] != "" {
+		b.listed = append(b.listed, labels)
+		return b.staleIDs, nil
+	}
 	return b.leftover, nil
 }
 
@@ -66,7 +97,7 @@ func (b *fakeBackend) Logs(context.Context, string, int) (string, error) {
 type fakeAdapter struct{ notReady atomic.Bool }
 
 func (a *fakeAdapter) ContainerSpec(m catalog.Model, dir string) (backend.Spec, error) {
-	return backend.Spec{Image: m.Image, Mounts: []backend.Mount{{Source: dir, Target: "/models"}}, Port: 8080}, nil
+	return backend.Spec{Image: m.Image, Mounts: []backend.Mount{{Source: dir, Target: "/models", ReadOnly: true}}, Port: 8080}, nil
 }
 
 func (a *fakeAdapter) Ready(context.Context, *http.Client, string) bool {
@@ -191,11 +222,10 @@ func TestEnsureLoadSurvivesCancelledRequest(t *testing.T) {
 func TestEnsureWaiterCancelledWhileLoading(t *testing.T) {
 	mgr, be, _ := newManager(t, "a")
 	be.block = make(chan struct{})
+	be.entered = make(chan struct{})
 	first := make(chan error, 1)
 	go func() { _, err := mgr.Ensure(context.Background(), "a"); first <- err }()
-	for mgr.lockHeld() == false {
-		time.Sleep(time.Millisecond)
-	}
+	<-be.entered
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if _, err := mgr.Ensure(ctx, "a"); !errors.Is(err, context.DeadlineExceeded) {
@@ -210,13 +240,53 @@ func TestEnsureWaiterCancelledWhileLoading(t *testing.T) {
 	}
 }
 
-func TestEnsureRemovesStaleContainerByNameBeforeStart(t *testing.T) {
+func TestEnsureRemovesOwnStaleContainerBeforeStart(t *testing.T) {
+	mgr, be, _ := newManager(t, "a")
+	be.staleIDs = []backend.Instance{{ID: "stale-1", Name: "vramgate-a"}}
+	if _, err := mgr.Ensure(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(be.stale, []string{"stale-1"}) {
+		t.Fatalf("stale removals = %v", be.stale)
+	}
+	want := map[string]string{LabelManaged: "true", LabelModel: "a"}
+	if len(be.listed) != 1 || !reflect.DeepEqual(be.listed[0], want) {
+		t.Fatalf("stale lookup labels = %v, want %v", be.listed, want)
+	}
+}
+
+func TestEnsurePullsImageBeforeStart(t *testing.T) {
 	mgr, be, _ := newManager(t, "a")
 	if _, err := mgr.Ensure(context.Background(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(be.prestart, []string{"vramgate-a"}) {
-		t.Fatalf("pre-start removals = %v", be.prestart)
+	if !reflect.DeepEqual(be.events, []string{"pull", "start"}) || !reflect.DeepEqual(be.pulled, []string{"img@sha256:x"}) {
+		t.Fatalf("events %v pulled %v", be.events, be.pulled)
+	}
+}
+
+func TestEnsureStartErrorIsClientSafe(t *testing.T) {
+	mgr, be, _ := newManager(t, "a")
+	be.startErr = errors.New("docker: /var/lib/docker/secret: boom")
+	_, err := mgr.Ensure(context.Background(), "a")
+	if !errors.Is(err, proxy.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if strings.Contains(err.Error(), "docker") || strings.Contains(err.Error(), "/var") {
+		t.Fatalf("error leaks detail: %v", err)
+	}
+}
+
+func TestEnsureAfterCloseIsUnavailable(t *testing.T) {
+	mgr, be, _ := newManager(t, "a")
+	if err := mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Ensure(context.Background(), "a"); !errors.Is(err, proxy.ErrUnavailable) {
+		t.Fatalf("err = %v, want ErrUnavailable", err)
+	}
+	if len(be.started) != 0 {
+		t.Fatalf("started %d runtimes after Close", len(be.started))
 	}
 }
 
@@ -236,5 +306,3 @@ func TestCleanupAndClose(t *testing.T) {
 		t.Fatalf("removed = %v, want [old c1]", be.removed)
 	}
 }
-
-func (m *Manager) lockHeld() bool { return len(m.lock) == 1 }

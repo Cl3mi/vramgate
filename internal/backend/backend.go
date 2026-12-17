@@ -38,6 +38,8 @@ type Instance struct {
 
 // Backend starts and stops runtime containers.
 type Backend interface {
+	// Pull ensures the image is present locally, pulling it if needed.
+	Pull(ctx context.Context, image string) error
 	Start(ctx context.Context, spec Spec) (Instance, error)
 	// Remove stops the container (waiting up to grace) and deletes it.
 	// Removing a container that does not exist is not an error.
