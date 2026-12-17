@@ -39,7 +39,11 @@ type Instance struct {
 	Running  bool
 	Endpoint string // base URL of the runtime, e.g. http://127.0.0.1:49153; empty when the container is not running
 	// PID is the host process id of the container's main process; 0 when not
-	// running or unknown (List does not report it, Inspect does).
+	// running or unknown (List does not report it, Inspect does). The pid is
+	// in the Docker daemon's pid namespace, so it matches local /proc and
+	// nvidia-smi pids only when the daemon is local and vramgate shares the
+	// host pid namespace (not for a containerized vramgate without
+	// --pid=host, a tcp:// remote daemon, or a Docker Desktop VM).
 	PID int
 }
 

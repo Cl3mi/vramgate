@@ -78,6 +78,9 @@ func (e *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"Id":"c1","Name":"/vramgate-m1","Config":{"Labels":` + string(labels) + `},
 			"State":{"Running":true,"Pid":4242},
 			"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}}}`))
+	case r.Method == http.MethodGet && p == "/containers/c2/json":
+		_, _ = w.Write([]byte(`{"Id":"c2","Name":"/vramgate-m2","Config":{"Labels":{"vramgate.port":"8080"}},
+			"State":{"Running":false,"Pid":77},"NetworkSettings":{"Ports":{}}}`))
 	case r.Method == http.MethodPost && p == "/containers/c1/stop":
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodDelete && p == "/containers/c1":
@@ -300,5 +303,17 @@ func TestInspectReportsPIDAndNotFound(t *testing.T) {
 	}
 	if _, err := b.Inspect(context.Background(), "gone"); !errors.Is(err, backend.ErrNotFound) {
 		t.Fatalf("Inspect(gone) err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestInspectStoppedContainerReportsNoPID(t *testing.T) {
+	_, c := newEngine(t)
+	b := New(c, "")
+	inst, err := b.Inspect(context.Background(), "c2")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if inst.Running || inst.PID != 0 || inst.Endpoint != "" {
+		t.Fatalf("Inspect = %+v, want not running, PID 0, no endpoint", inst)
 	}
 }
