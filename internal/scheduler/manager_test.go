@@ -108,6 +108,13 @@ func (b *fakeBackend) add(inst backend.Instance) {
 	b.containers[inst.ID] = &inst
 }
 
+// drop deletes a container behind the manager's back.
+func (b *fakeBackend) drop(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.containers, id)
+}
+
 func (b *fakeBackend) kill(id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

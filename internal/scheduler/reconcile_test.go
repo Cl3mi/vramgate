@@ -100,8 +100,70 @@ func TestUnknownRuntimeIsRemoved(t *testing.T) {
 		return err != nil
 	})
 	h.be.add(leftover("neighbour", "other", "b", rev, true))
-	ensure(t, h.mgr, "a").Release() // let a few reconcile rounds pass
+	h.be.add(leftover("intruder2", "test", "b", rev, true))
+	waitFor(t, "second intruder removed", func() bool {
+		_, err := h.be.Inspect(context.Background(), "intruder2")
+		return err != nil
+	})
 	if _, err := h.be.Inspect(context.Background(), "neighbour"); err != nil {
 		t.Fatal("removed a runtime of another vramgate instance")
+	}
+}
+
+func TestVanishedRuntimeIsDetectedAsCrash(t *testing.T) {
+	h := newHarness(t, 4096)
+	ensure(t, h.mgr, "a").Release()
+	h.be.drop("c1") // the only container, removed outside vramgate
+	waitFor(t, "crash noticed", func() bool { return phase(h.mgr, "a") != "ready" })
+	if run := h.be.running(); len(run) != 0 {
+		t.Fatalf("running = %v", run)
+	}
+}
+
+func TestLeftoverOutsideTheStoreIsNotAdopted(t *testing.T) {
+	h := newHarness(t, 4096)
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.be.add(leftover("unpulled", "test", "c", rev, true))
+	h.start(t)
+	if _, err := h.be.Inspect(context.Background(), "unpulled"); err == nil {
+		t.Fatal("adopted a runtime of a model that is not in the store")
+	}
+	if phase(h.mgr, "c") == "ready" {
+		t.Fatal("c is ready")
+	}
+}
+
+func TestLeftoverThatIsNotReadyIsRemoved(t *testing.T) {
+	h := newHarness(t, 4096)
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.ad.notReady.Store(true)
+	h.be.add(leftover("sick", "test", "a", rev, true))
+	h.start(t)
+	if _, err := h.be.Inspect(context.Background(), "sick"); err == nil {
+		t.Fatal("adopted a runtime that failed its readiness probe")
+	}
+	if phase(h.mgr, "a") == "ready" {
+		t.Fatal("a is ready")
+	}
+}
+
+func TestPinnedModelIsAdoptedFirst(t *testing.T) {
+	h := newHarness(t, 1500) // a and b do not both fit
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(h.state, state.File{Modes: map[string]state.Mode{"b": state.Pinned}}); err != nil {
+		t.Fatal(err)
+	}
+	h.be.add(leftover("od", "test", "a", rev, true))
+	h.be.add(leftover("pin", "test", "b", rev, true))
+	h.start(t)
+	waitFor(t, "b adopted", func() bool { return phase(h.mgr, "b") == "ready" })
+	if phase(h.mgr, "a") == "ready" {
+		t.Fatal("the on-demand runtime took the budget of the pinned one")
 	}
 }

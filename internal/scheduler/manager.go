@@ -69,6 +69,7 @@ type Manager struct {
 	epoch       uint64
 	outstanding int // background goroutines that will post a result
 	reconciling bool
+	removing    map[string]bool // container IDs being removed in the background
 }
 
 var _ proxy.Resolver = (*Manager)(nil)
@@ -80,6 +81,8 @@ type msg struct {
 	ack      chan struct{}      // closed once ev is applied
 	inst     backend.Instance   // with Loaded (success) and Adopt
 	observed []backend.Instance // reconciler result (ev is nil)
+	listed   bool               // with observed: the listing succeeded
+	removed  string             // container ID whose background removal finished
 	epoch    uint64             // with observed: m.epoch when the listing began
 	bg       bool               // posted by a background goroutine
 }
@@ -192,6 +195,7 @@ func New(cfg Config) (*Manager, error) {
 		insts:   map[string]backend.Instance{},
 
 		instEpoch: map[string]uint64{},
+		removing:  map[string]bool{},
 	}
 	m.runCtx, m.cancel = context.WithCancel(context.Background())
 	m.publish()
@@ -407,7 +411,10 @@ func (m *Manager) run() {
 			if !m.reconciling && stop != nil {
 				m.reconciling = true
 				epoch := m.epoch
-				m.background(func() msg { return msg{observed: m.observe(), epoch: epoch} })
+				m.background(func() msg {
+					insts, ok := m.observe()
+					return msg{observed: insts, listed: ok, epoch: epoch}
+				})
 			}
 		case <-stop:
 			stop = nil
@@ -439,8 +446,13 @@ func (m *Manager) handle(ms msg) {
 	}
 	if ms.ev == nil {
 		m.reconciling = false
-		m.reconcile(ms.observed, ms.epoch)
+		if ms.listed {
+			m.reconcile(ms.observed, ms.epoch)
+		}
 		return
+	}
+	if ms.removed != "" {
+		delete(m.removing, ms.removed)
 	}
 	if m.closing.Load() {
 		switch ms.ev.(type) {
@@ -499,7 +511,9 @@ func (m *Manager) apply(ev Event) {
 		case Crashed:
 			if inst, ok := m.insts[ev.Model]; ok {
 				delete(m.insts, ev.Model)
-				m.background(func() msg { m.removeDead(ev.Model, inst); return msg{ev: Tick{}} })
+				delete(m.instEpoch, ev.Model)
+				m.removing[inst.ID] = true
+				m.background(func() msg { m.removeDead(ev.Model, inst); return msg{ev: Tick{}, removed: inst.ID} })
 			}
 		}
 	}

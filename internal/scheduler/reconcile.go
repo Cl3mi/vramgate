@@ -57,6 +57,8 @@ func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicat
 		return "model not in catalog"
 	case inst.Labels[LabelRevision] != model.Source.Revision:
 		return "stale revision"
+	case !m.cfg.Store.Has(model):
+		return "model not in store"
 	case duplicate:
 		return "duplicate runtime"
 	case m.core.Models[model.ID].Mode == state.Disabled:
@@ -74,26 +76,27 @@ func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicat
 	return ""
 }
 
-// observe lists this instance's runtimes for the reconciler.
-func (m *Manager) observe() []backend.Instance {
+// observe lists this instance's runtimes for the reconciler; ok is false if
+// the listing failed.
+func (m *Manager) observe() (insts []backend.Instance, ok bool) {
 	ctx, cancel := context.WithTimeout(m.runCtx, removeTimeout)
 	defer cancel()
 	insts, err := m.cfg.Backend.List(ctx, m.ourLabels())
 	if err != nil {
-		m.log.Warn("reconcile: listing runtimes", "err", err)
-		return nil
+		if m.runCtx.Err() == nil { // not a clean shutdown
+			m.log.Warn("reconcile: listing runtimes", "err", err)
+		}
+		return nil, false
 	}
-	return insts
+	return insts, true
 }
 
 // reconcile compares the observed runtimes with the scheduler's view: a
 // loaded model whose runtime is gone or stopped has crashed, and a runtime
 // the scheduler does not know about is removed. Runtimes loaded after the
-// listing began (epoch) are skipped. Runs on the loop.
+// listing began (epoch) are skipped, as are runtimes already being removed.
+// Runs on the loop.
 func (m *Manager) reconcile(observed []backend.Instance, epoch uint64) {
-	if observed == nil {
-		return // listing failed; try again next round
-	}
 	byID := map[string]backend.Instance{}
 	for _, inst := range observed {
 		byID[inst.ID] = inst
@@ -114,17 +117,18 @@ func (m *Manager) reconcile(observed []backend.Instance, epoch uint64) {
 	}
 	for _, inst := range observed {
 		mod := m.core.Models[inst.Labels[LabelModel]]
-		if known[inst.ID] || (mod != nil && mod.Phase == Loading) {
+		if known[inst.ID] || m.removing[inst.ID] || (mod != nil && mod.Phase == Loading) {
 			continue
 		}
 		m.log.Warn("removing unknown runtime", "container", inst.Name)
+		m.removing[inst.ID] = true
 		m.background(func() msg {
 			ctx, cancel := context.WithTimeout(context.Background(), removeTimeout)
 			defer cancel()
 			if err := m.cfg.Backend.Remove(ctx, inst.ID, 0); err != nil {
 				m.log.Error("removing unknown runtime", "container", inst.Name, "err", err)
 			}
-			return msg{ev: Tick{}}
+			return msg{ev: Tick{}, removed: inst.ID}
 		})
 	}
 }
