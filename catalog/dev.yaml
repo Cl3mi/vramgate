@@ -1,5 +1,7 @@
 # Development profile: GTX 1660 SUPER class GPU (6 GB VRAM).
 version: 1
+aliases:
+  chat: qwen2.5-1.5b-instruct
 models:
   - id: qwen2.5-0.5b-instruct
     modality: chat
