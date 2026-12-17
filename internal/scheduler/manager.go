@@ -85,6 +85,7 @@ type msg struct {
 	removed  string             // container ID whose background removal finished
 	epoch    uint64             // with observed: m.epoch when the listing began
 	bg       bool               // posted by a background goroutine
+	drain    bool               // fail the current waiters (Drain)
 }
 
 type result struct {
@@ -376,6 +377,23 @@ func (m *Manager) Status() Snapshot {
 	return s
 }
 
+// Drain makes new and waiting Ensure, Activate and Swap calls fail with
+// "shutting down" without unloading anything or aborting loads; Close
+// finishes the shutdown. Call it before draining the HTTP server so that
+// requests queued behind a long load do not hold the drain.
+func (m *Manager) Drain() {
+	m.closing.Store(true)
+	m.post(msg{drain: true})
+}
+
+// failWaiters answers every waiting request with errShuttingDown.
+func (m *Manager) failWaiters() {
+	for req, w := range m.waiters {
+		w <- result{err: errShuttingDown}
+		delete(m.waiters, req)
+	}
+}
+
 // Close stops the scheduler. Loaded runtimes keep running and are adopted
 // by the next Start; loads in progress are aborted and their runtimes
 // removed. Close waits for background work until ctx expires.
@@ -419,10 +437,7 @@ func (m *Manager) run() {
 		case <-stop:
 			stop = nil
 			m.cancel()
-			for req, w := range m.waiters {
-				w <- result{err: errShuttingDown}
-				delete(m.waiters, req)
-			}
+			m.failWaiters()
 		}
 		if stop == nil && m.outstanding == 0 {
 			return
@@ -441,6 +456,10 @@ func (m *Manager) background(f func() msg) {
 }
 
 func (m *Manager) handle(ms msg) {
+	if ms.drain {
+		m.failWaiters()
+		return
+	}
 	if ms.bg {
 		m.outstanding--
 	}

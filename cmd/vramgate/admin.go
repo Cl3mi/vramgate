@@ -30,6 +30,14 @@ func (f *adminFlags) registerTimeout(fs *flag.FlagSet) {
 	fs.DurationVar(&f.timeout, "timeout", 15*time.Minute, "how long to wait for the server")
 }
 
+// validate rejects a timeout that would expire immediately.
+func (f *adminFlags) validate() error {
+	if f.timeout <= 0 {
+		return fmt.Errorf("%w: --timeout must be positive", errUsage)
+	}
+	return nil
+}
+
 // modelArgs returns the positional model ids, rejecting flags placed after them.
 func modelArgs(fs *flag.FlagSet) ([]string, error) {
 	for _, a := range fs.Args() {
@@ -49,6 +57,9 @@ func cmdModelsActivate(ctx context.Context, args []string, out io.Writer) error 
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	if err := af.validate(); err != nil {
+		return err
+	}
 	ids, err := modelArgs(fs)
 	if err != nil {
 		return err
@@ -63,13 +74,15 @@ func cmdModelsActivate(ctx context.Context, args []string, out io.Writer) error 
 	ctx, cancel := context.WithTimeout(ctx, af.timeout)
 	defer cancel()
 	cl := admin.NewClient(af.socket)
+	var errs []error
 	for _, id := range ids {
 		if err := cl.Activate(ctx, id, mode); err != nil {
-			return fmt.Errorf("activate %s: %w", id, err)
+			errs = append(errs, fmt.Errorf("activate %s: %w", id, err))
+			continue
 		}
 		fmt.Fprintf(out, "%s: %s\n", id, mode)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func cmdModelsDeactivate(ctx context.Context, args []string, out io.Writer) error {
@@ -79,6 +92,9 @@ func cmdModelsDeactivate(ctx context.Context, args []string, out io.Writer) erro
 	af.registerTimeout(fs)
 	all := fs.Bool("all", false, "deactivate every model (a full stop of all runtimes)")
 	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := af.validate(); err != nil {
 		return err
 	}
 	ids, err := modelArgs(fs)
@@ -117,6 +133,9 @@ func cmdModelsSwap(ctx context.Context, args []string, out io.Writer) error {
 	af.register(fs)
 	af.registerTimeout(fs)
 	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := af.validate(); err != nil {
 		return err
 	}
 	ids, err := modelArgs(fs)

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -504,6 +505,33 @@ func TestCloseAbortsLoadInProgress(t *testing.T) {
 	}
 	if err := <-errc; !errors.Is(err, proxy.ErrUnavailable) {
 		t.Fatalf("waiting request: %v", err)
+	}
+}
+
+func TestDrainFailsWaitersWithoutUnloading(t *testing.T) {
+	h := newHarness(t, 4096)
+	ensure(t, h.mgr, "a").Release() // ready and idle
+	h.be.block = make(chan struct{})
+	errc := make(chan error, 1)
+	go func() { _, err := h.mgr.Ensure(context.Background(), "b"); errc <- err }()
+	waitFor(t, "b loading", func() bool { return phase(h.mgr, "b") == "loading" })
+	h.mgr.Drain()
+	select {
+	case err := <-errc:
+		if !errors.Is(err, proxy.ErrUnavailable) {
+			t.Fatalf("waiting request: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiting Ensure did not return after Drain")
+	}
+	if _, err := h.mgr.Ensure(context.Background(), "a"); !errors.Is(err, proxy.ErrUnavailable) {
+		t.Fatalf("Ensure after Drain: %v", err)
+	}
+	if _, removed := h.be.counts(); removed != 0 {
+		t.Fatalf("removed = %d after Drain, want 0", removed)
+	}
+	if run := h.be.running(); !slices.Contains(run, "a") {
+		t.Fatalf("running after Drain = %v, want a kept", run)
 	}
 }
 

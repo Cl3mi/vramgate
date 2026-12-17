@@ -53,6 +53,24 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	f.admin.register(fs)
 }
 
+// newGPU builds the GPU reader for --gpu nvidia-smi; tests replace it.
+var newGPU = func(index int) gpu.GPU { return gpu.NvidiaSMI{Index: index} }
+
+// validate rejects flag values that cannot work.
+func (f *serveFlags) validate() error {
+	switch {
+	case f.drainTimeout <= 0:
+		return fmt.Errorf("%w: --drain-timeout must be positive", errUsage)
+	case f.reconcile <= 0:
+		return fmt.Errorf("%w: --reconcile-interval must be positive", errUsage)
+	case f.marginMiB < 0:
+		return fmt.Errorf("%w: --vram-margin-mib must not be negative", errUsage)
+	case f.gpuIndex < 0:
+		return fmt.Errorf("%w: --gpu-index must not be negative", errUsage)
+	}
+	return nil
+}
+
 // budget returns the VRAM budget and the GPU used to measure runtimes.
 func (f *serveFlags) budget(ctx context.Context) (int, gpu.GPU, error) {
 	var g gpu.GPU
@@ -63,7 +81,7 @@ func (f *serveFlags) budget(ctx context.Context) (int, gpu.GPU, error) {
 		}
 		return f.budgetMiB, nil, nil
 	case "nvidia-smi":
-		g = gpu.NvidiaSMI{Index: f.gpuIndex}
+		g = newGPU(f.gpuIndex)
 	default:
 		return 0, nil, fmt.Errorf("%w: unknown --gpu %q", errUsage, f.gpu)
 	}
@@ -91,6 +109,9 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		return err
 	}
 	if err := noArgs(fs); err != nil {
+		return err
+	}
+	if err := f.validate(); err != nil {
 		return err
 	}
 	if !instancePattern.MatchString(f.instance) {
@@ -167,6 +188,12 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		}
 	}
 	log.Info("shutting down; loaded runtimes keep running and are adopted at the next start")
+	// No new admin commands while HTTP drains (an activate would start a load
+	// that Close then cancels); requests queued behind a load fail fast
+	// instead of holding the HTTP drain. Closing a listener twice only
+	// returns an error, which is ignored.
+	_ = adminLn.Close()
+	mgr.Drain()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("http shutdown", "err", err)
