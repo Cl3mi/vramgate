@@ -29,7 +29,7 @@ func TestContainerSpec(t *testing.T) {
 	want := backend.Spec{
 		Image: "ghcr.io/ggml-org/llama.cpp@sha256:abc",
 		Cmd: []string{"--model", "/models/qwen-q4_k_m.gguf", "--host", "0.0.0.0", "--port", "8080",
-			"--n-gpu-layers", "999", "--ctx-size", "4096"},
+			"--n-gpu-layers", "999", "--offline", "--ctx-size", "4096"},
 		Env:    []string{"HOME=/tmp"},
 		Mounts: []backend.Mount{{Source: "/store/qwen@rev", Target: "/models", ReadOnly: true}},
 		GPU:    true,
@@ -76,7 +76,8 @@ func TestReady(t *testing.T) {
 }
 
 func TestContainerSpecRejectsReservedArgs(t *testing.T) {
-	for _, arg := range []string{"--port", "--port=9000", "--hf-repo=x/y", "-hf", "--model-url=http://x", "-m"} {
+	for _, arg := range []string{"--port", "--port=9000", "--hf-repo=x/y", "-hf", "--model-url=http://x", "-m",
+		"-hfd", "-hfrd", "--hf-repo-draft=x", "--spec-draft-hf", "-hft", "--hf-token=t", "--mmproj-url=u", "--offline"} {
 		m := model("m.gguf")
 		m.Args = []string{arg, "9000"}
 		if _, err := (Adapter{}).ContainerSpec(m, "/d"); err == nil {
@@ -84,7 +85,7 @@ func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 		}
 	}
 	m := model("m.gguf")
-	m.Args = []string{"--ctx-size", "2048", "--flash-attn=on"}
+	m.Args = []string{"--ctx-size", "2048", "--flash-attn=on", "--model-draft", "/models/x.gguf", "--temp", "0.5"}
 	if _, err := (Adapter{}).ContainerSpec(m, "/d"); err != nil {
 		t.Errorf("allowed args rejected: %v", err)
 	}

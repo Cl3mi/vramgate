@@ -120,3 +120,17 @@ func TestHFClientDetectsPaginationLoop(t *testing.T) {
 		t.Fatalf("err = %v, want pagination loop", err)
 	}
 }
+
+func TestHubEndpointMustBeHTTPS(t *testing.T) {
+	for _, u := range []string{"http://huggingface.co", "http://10.0.0.5:8080", "ftp://x", "http://localhost.evil.com"} {
+		_, err := NewHFClient(u, "").ListFiles(context.Background(), "org/m", testRev)
+		if err == nil || !strings.Contains(err.Error(), "must use https") {
+			t.Errorf("%s: err = %v", u, err)
+		}
+	}
+	for _, u := range []string{"https://huggingface.co", "http://127.0.0.1:1", "http://localhost:1", "http://[::1]:1"} {
+		if c := NewHFClient(u, ""); c.baseErr != nil {
+			t.Errorf("%s rejected: %v", u, c.baseErr)
+		}
+	}
+}

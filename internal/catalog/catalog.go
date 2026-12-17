@@ -53,8 +53,9 @@ type Model struct {
 	Args            []string      `yaml:"args"`
 	LoadTimeout     time.Duration `yaml:"load_timeout"`
 	RequestTimeout  time.Duration `yaml:"request_timeout"`
-	MaxQueue        int           `yaml:"max_queue"`
-	AllowPickle     bool          `yaml:"allow_pickle"`
+	// MaxQueue is parsed and validated; enforced by the M2 scheduler.
+	MaxQueue    int  `yaml:"max_queue"`
+	AllowPickle bool `yaml:"allow_pickle"`
 }
 
 // Source pins the model weights to a Hugging Face Hub commit.

@@ -175,3 +175,37 @@ func TestStoreDirIsAbsolute(t *testing.T) {
 		t.Fatalf("storeDir = %q, want absolute path ending in .data/models", dir)
 	}
 }
+
+func TestNewMux(t *testing.T) {
+	chat := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) })
+	models := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	}
+	h := newMux(chat, models)
+	do := func(method, path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		return rec
+	}
+	if rec := do("GET", "/healthz"); rec.Code != 200 {
+		t.Errorf("healthz = %d", rec.Code)
+	}
+	if rec := do("GET", "/v1/models"); rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "json") {
+		t.Errorf("models = %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	if rec := do("POST", "/v1/chat/completions"); rec.Code != http.StatusTeapot {
+		t.Errorf("POST /v1/ = %d, want chat handler", rec.Code)
+	}
+	for _, c := range [][2]string{{"GET", "/nope"}, {"GET", "/v1/chat/completions"}} {
+		rec := do(c[0], c[1])
+		var body struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if rec.Code != 404 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body.Error.Code != "not_found" {
+			t.Errorf("%s %s = %d %s", c[0], c[1], rec.Code, rec.Body)
+		}
+	}
+}

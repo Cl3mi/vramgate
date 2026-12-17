@@ -29,7 +29,7 @@ const (
 
 const (
 	stopGrace = 10 * time.Second
-	// removeTimeout bounds the removal of the running container in Close.
+	// removeTimeout bounds container removal on cleanup and in Close.
 	removeTimeout = 30 * time.Second
 	// imagePullTimeout bounds the image pull, which does not count against the
 	// model's load timeout: runtime images are several GB.
@@ -141,7 +141,8 @@ func (m *Manager) replaceLocked(ctx context.Context, model catalog.Model) error 
 		return err
 	}
 	// The load outlives the request that triggered it; otherwise an impatient
-	// client would abort a load that other requests are waiting for.
+	// client would abort a load that other requests are waiting for. The load
+	// timeout covers unloading the previous model, start and readiness.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.LoadTimeout)
 	defer cancel()
 	if m.current != nil {
@@ -194,7 +195,7 @@ func (m *Manager) start(ctx context.Context, model catalog.Model) (backend.Insta
 		return backend.Instance{}, fmt.Errorf("%w: %s failed to start", proxy.ErrUnavailable, model.ID)
 	}
 	if err := m.waitReady(ctx, ad, inst); err != nil {
-		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
 		defer cancelCleanup()
 		logs, _ := m.backend.Logs(cleanup, inst.ID, 30)
 		m.log.Error("model did not become ready", "model", model.ID, "endpoint", inst.Endpoint,
@@ -254,7 +255,7 @@ func (m *Manager) pullImage(ctx context.Context, model catalog.Model) error {
 	m.log.Info("pulling runtime image", "model", model.ID, "image", model.Image)
 	if err := m.backend.Pull(pctx, model.Image); err != nil {
 		m.log.Error("pulling runtime image failed", "model", model.ID, "image", model.Image, "err", err)
-		return fmt.Errorf("%w: %s failed to start", proxy.ErrUnavailable, model.ID)
+		return fmt.Errorf("%w: runtime image for %s unavailable", proxy.ErrUnavailable, model.ID)
 	}
 	m.log.Info("runtime image ready", "model", model.ID, "elapsed", time.Since(began).Round(time.Millisecond).String())
 	return nil

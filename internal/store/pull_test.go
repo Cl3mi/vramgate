@@ -282,3 +282,33 @@ func TestPullResumesPartialDownload(t *testing.T) {
 		})
 	}
 }
+
+// Not parallel: syscall.Umask is process-wide.
+func TestPullModesIndependentOfUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	root := filepath.Join(t.TempDir(), "store") // created by the pull, so the root is covered too
+	s, m, hub := New(root), testModel(), newHub()
+	hub.files["sub/dir/extra.txt"] = []byte("extra")
+	if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	want := map[string]os.FileMode{
+		root:                                  0o755,
+		filepath.Join(root, partialDir):       0o755,
+		s.Dir(m):                              0o755,
+		filepath.Join(s.Dir(m), "sub"):        0o755,
+		filepath.Join(s.Dir(m), "sub", "dir"): 0o755,
+		filepath.Join(s.Dir(m), "w.gguf"):     0o644,
+		filepath.Join(s.Dir(m), "sub", "dir", "extra.txt"): 0o644,
+		filepath.Join(s.Dir(m), manifestName):              0o644,
+	}
+	for p, mode := range want {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Errorf("%s: %v", p, err)
+		} else if fi.Mode().Perm() != mode {
+			t.Errorf("%s: mode %o, want %o", p, fi.Mode().Perm(), mode)
+		}
+	}
+}

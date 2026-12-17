@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -46,7 +47,20 @@ func NewHFClient(baseURL, token string) *HFClient {
 	if err == nil && (base.Scheme == "" || base.Host == "") {
 		err = fmt.Errorf("invalid hub URL %q", baseURL)
 	}
+	if err == nil && base.Scheme != "https" && !isLoopbackHost(base.Hostname()) {
+		err = fmt.Errorf("hub endpoint %q must use https", baseURL)
+	}
 	return &HFClient{base: base, baseErr: err, token: token, http: &http.Client{Transport: tr}}
+}
+
+// isLoopbackHost reports whether host is localhost or a loopback address, the
+// only places a plain-http hub (tests, local mirrors) is acceptable.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
 }
 
 // escapeRepo escapes each segment of a repo id ("org/name").

@@ -63,13 +63,9 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		return err
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("POST /v1/", proxy.New(mgr, log))
-	mux.HandleFunc("GET /v1/models", modelsHandler(cat, st))
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           mux,
+		Handler:           newMux(proxy.New(mgr, log), modelsHandler(cat, st)),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: responses stream for as long as the model generates;
@@ -102,6 +98,20 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		return errors.Join(serveErr, err)
 	}
 	return serveErr
+}
+
+// newMux routes the API. The catch-all matches any method, so unknown paths
+// and method mismatches get an OpenAI-format JSON error instead of the mux's
+// plain-text 404/405.
+func newMux(chat http.Handler, models http.HandlerFunc) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/", chat)
+	mux.HandleFunc("GET /v1/models", models)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		proxy.WriteError(w, http.StatusNotFound, "not_found", "unknown endpoint")
+	})
+	return mux
 }
 
 // validateCatalog dry-runs every model through its adapter so that settings

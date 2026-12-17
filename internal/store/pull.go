@@ -72,6 +72,9 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 	if err := writeManifest(dir, man); err != nil {
 		return Manifest{}, fmt.Errorf("write manifest: %w", err)
 	}
+	if err := chmodTree(dir); err != nil {
+		return Manifest{}, fmt.Errorf("set store modes: %w", err)
+	}
 	// Manifest(m) failed above, so anything at the final path (left by a crash
 	// or a manual copy) holds nothing trustworthy and would block the rename.
 	if _, err := os.Stat(s.Dir(m)); err == nil {
@@ -192,10 +195,37 @@ func fetchFile(ctx context.Context, hub Hub, m catalog.Model, dir string, f HubF
 	return h.sha256Hex(), nil
 }
 
+// chmodTree makes every directory under dir (and dir itself) 0755 and every
+// file 0644, whatever the umask. Runtimes read the store as an unprivileged
+// user, so a hardened umask must not make the weights unreadable.
+func chmodTree(dir string) error {
+	return filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.Chmod(p, 0o755) //nolint:gosec // G302: world-readable by design, see above
+		}
+		return os.Chmod(p, 0o644) //nolint:gosec // G302: see above
+	})
+}
+
 // lockPull takes the exclusive per-model pull lock without blocking.
 func (s *Store) lockPull(m catalog.Model) (func(), error) {
+	_, statErr := os.Stat(s.root)
 	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o755); err != nil { //nolint:gosec // G301: see Pull
 		return nil, fmt.Errorf("create partial dir: %w", err)
+	}
+	// Directories we create must be traversable by the runtime user whatever
+	// the umask; a pre-existing root is the operator's to configure.
+	paths := []string{filepath.Join(s.root, partialDir)}
+	if errors.Is(statErr, os.ErrNotExist) {
+		paths = append(paths, s.root)
+	}
+	for _, p := range paths {
+		if err := os.Chmod(p, 0o755); err != nil { //nolint:gosec // G302: see chmodTree
+			return nil, fmt.Errorf("set store modes: %w", err)
+		}
 	}
 	f, err := os.OpenFile(s.partial(m)+".lock", os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // G302: see Pull
 	if err != nil {

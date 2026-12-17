@@ -45,7 +45,8 @@ type Store struct {
 	root string
 }
 
-// New returns the store rooted at root.
+// New returns the store rooted at root. root should be absolute; it becomes a
+// Docker bind-mount source.
 func New(root string) *Store {
 	return &Store{root: root}
 }

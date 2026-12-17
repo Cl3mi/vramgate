@@ -20,14 +20,17 @@ const (
 	modelsDir = "/models"
 )
 
-// reserved are flags the catalog must not set: llama-server is last-wins, so
-// they would override vramgate's settings, and the download flags would bypass
-// the verified model store.
-var reserved = map[string]bool{
-	"-m": true, "--model": true, "--host": true, "--port": true,
-	"-mu": true, "--model-url": true, "-hf": true, "-hfr": true, "--hf-repo": true,
-	"-hff": true, "--hf-file": true, "-mmu": true, "--mmproj-url": true,
-	"-dr": true, "--docker-repo": true,
+// reservedArg reports whether a catalog arg (compared on the part before "=")
+// overrides vramgate's settings (llama-server is last-wins) or makes
+// llama-server fetch weights itself, bypassing the verified model store.
+func reservedArg(arg string) bool {
+	name, _, _ := strings.Cut(arg, "=")
+	switch name {
+	case "-m", "--model", "--host", "--port", "--offline", "-dr", "--docker-repo",
+		"-hft", "--hf-token", "--spec-draft-hf":
+		return true
+	}
+	return strings.HasPrefix(name, "-hf") || strings.HasPrefix(name, "--hf-") || strings.HasSuffix(name, "-url")
 }
 
 // Adapter is the llama.cpp server adapter.
@@ -44,7 +47,7 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string) (backend.Spec, er
 		return backend.Spec{}, fmt.Errorf("model %s: %w", m.ID, err)
 	}
 	for _, a := range m.Args {
-		if name, _, _ := strings.Cut(a, "="); reserved[name] {
+		if reservedArg(a) {
 			return backend.Spec{}, fmt.Errorf("model %s: arg %q is set by vramgate", m.ID, a)
 		}
 	}
@@ -53,6 +56,7 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string) (backend.Spec, er
 		"--host", "0.0.0.0",
 		"--port", strconv.Itoa(port),
 		"--n-gpu-layers", "999",
+		"--offline",
 	}
 	return backend.Spec{
 		Image:  m.Image,
