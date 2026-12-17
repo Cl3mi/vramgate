@@ -22,14 +22,22 @@ func cmdModelsPull(ctx context.Context, args []string, out io.Writer, log *slog.
 	all := fs.Bool("all", false, "pull every model in the catalog")
 	hfEndpoint := fs.String("hf-endpoint", "https://huggingface.co", "Hugging Face Hub base URL (or a mirror)")
 	tokenFile := fs.String("hf-token-file", "", "file holding a Hugging Face token (default: $HF_TOKEN)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	ids := fs.Args()
+	for _, id := range ids {
+		if strings.HasPrefix(id, "-") {
+			return fmt.Errorf("%w: %q looks like a flag; flags must come before model names", errUsage, id)
+		}
+	}
+	if *all && len(ids) > 0 {
+		return fmt.Errorf("%w: --all cannot be combined with model names", errUsage)
 	}
 	cat, err := catalog.Load(sf.catalog)
 	if err != nil {
 		return err
 	}
-	ids := fs.Args()
 	if *all {
 		ids = nil
 		for _, m := range cat.Models {
@@ -51,6 +59,12 @@ func cmdModelsPull(ctx context.Context, args []string, out io.Writer, log *slog.
 			return fmt.Errorf("model %q is not in the catalog", id)
 		}
 		man, err := st.Pull(ctx, hub, m, log)
+		if errors.Is(err, context.Canceled) {
+			return errors.New("interrupted; rerun to resume")
+		}
+		if errors.Is(err, store.ErrPullInProgress) {
+			return err // already names the model
+		}
 		if err != nil {
 			return fmt.Errorf("pull %s: %w", id, err)
 		}
@@ -74,7 +88,10 @@ func cmdModelsList(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("models list", flag.ContinueOnError)
 	var sf storeFlags
 	sf.register(fs)
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := noArgs(fs); err != nil {
 		return err
 	}
 	cat, err := catalog.Load(sf.catalog)

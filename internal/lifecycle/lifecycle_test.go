@@ -306,3 +306,18 @@ func TestCleanupAndClose(t *testing.T) {
 		t.Fatalf("removed = %v, want [old c1]", be.removed)
 	}
 }
+
+func TestCloseWithCancelledContextStillRemoves(t *testing.T) {
+	mgr, be, _ := newManager(t, "a")
+	if _, err := mgr.Ensure(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := mgr.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !reflect.DeepEqual(be.removed, []string{"c1"}) {
+		t.Fatalf("removed = %v, want [c1]", be.removed)
+	}
+}

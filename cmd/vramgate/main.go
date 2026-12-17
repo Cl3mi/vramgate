@@ -29,15 +29,44 @@ Run "vramgate <command> -h" for the flags of a command.
 
 var errUsage = errors.New("usage")
 
+// errReported marks an error that was already printed (by the flag package).
+var errReported = errors.New("flag error already reported")
+
+// parseFlags parses args; any failure other than -h is reported once by the
+// flag package itself and returned as errReported.
+func parseFlags(fs *flag.FlagSet, args []string) error {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return errReported
+	}
+	return nil
+}
+
+// noArgs rejects stray positional arguments.
+func noArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%w: unexpected argument %q (flags must come before arguments)", errUsage, fs.Arg(0))
+	}
+	return nil
+}
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	err := run(ctx, os.Args[1:], os.Stdout, log)
+	err := run(ctx, stop, os.Args[1:], os.Stdout, log)
 	stop()
 	switch {
 	case err == nil, errors.Is(err, flag.ErrHelp):
+	case errors.Is(err, errReported):
+		os.Exit(2)
 	case errors.Is(err, errUsage):
-		fmt.Fprint(os.Stderr, usage)
+		if err == errUsage { //nolint:errorlint // bare sentinel: no message of its own
+			fmt.Fprint(os.Stderr, usage)
+		} else {
+			fmt.Fprintln(os.Stderr, "vramgate:", err)
+		}
 		os.Exit(2)
 	default:
 		fmt.Fprintln(os.Stderr, "vramgate:", err)
@@ -45,13 +74,18 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, args []string, out io.Writer, log *slog.Logger) error {
+// run executes one command. stop releases the signal handler so that a second
+// interrupt terminates the process instead of being swallowed.
+func run(ctx context.Context, stop func(), args []string, out io.Writer, log *slog.Logger) error {
 	if len(args) == 0 {
 		return errUsage
 	}
 	switch args[0] {
+	case "-h", "--help", "help":
+		fmt.Fprint(out, usage)
+		return nil
 	case "serve":
-		return cmdServe(ctx, args[1:], log)
+		return cmdServe(ctx, stop, args[1:], log)
 	case "models":
 		if len(args) < 2 {
 			return errUsage

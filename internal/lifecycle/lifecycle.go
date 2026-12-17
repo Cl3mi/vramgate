@@ -29,6 +29,8 @@ const (
 
 const (
 	stopGrace = 10 * time.Second
+	// removeTimeout bounds the removal of the running container in Close.
+	removeTimeout = 30 * time.Second
 	// imagePullTimeout bounds the image pull, which does not count against the
 	// model's load timeout: runtime images are several GB.
 	imagePullTimeout = 30 * time.Minute
@@ -224,7 +226,10 @@ func (m *Manager) waitReady(ctx context.Context, ad adapter.Adapter, inst backen
 	}
 }
 
-// Close unloads the running model.
+// Close unloads the running model. The removal gets its own time budget, so
+// it still happens when ctx has already expired. If a load is still in
+// progress when ctx expires, Close returns ctx.Err() and leftovers are removed
+// by Cleanup at the next start.
 func (m *Manager) Close(ctx context.Context) error {
 	if err := m.acquire(ctx); err != nil {
 		return err
@@ -234,7 +239,9 @@ func (m *Manager) Close(ctx context.Context) error {
 	if m.current == nil {
 		return nil
 	}
-	err := m.backend.Remove(ctx, m.current.inst.ID, stopGrace)
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), removeTimeout)
+	defer cancel()
+	err := m.backend.Remove(rctx, m.current.inst.ID, stopGrace)
 	m.current = nil
 	return err
 }

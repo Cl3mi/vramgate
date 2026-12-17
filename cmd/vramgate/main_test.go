@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
@@ -46,12 +47,12 @@ func writeCatalog(t *testing.T) string {
 
 func TestRunUsageAndVersion(t *testing.T) {
 	for _, args := range [][]string{nil, {"bogus"}, {"models"}, {"models", "bogus"}} {
-		if err := run(context.Background(), args, &bytes.Buffer{}, discard); !errors.Is(err, errUsage) {
+		if err := run(context.Background(), func() {}, args, &bytes.Buffer{}, discard); !errors.Is(err, errUsage) {
 			t.Errorf("run(%v) = %v, want errUsage", args, err)
 		}
 	}
 	var out bytes.Buffer
-	if err := run(context.Background(), []string{"version"}, &out, discard); err != nil || out.String() != version+"\n" {
+	if err := run(context.Background(), func() {}, []string{"version"}, &out, discard); err != nil || out.String() != version+"\n" {
 		t.Fatalf("version: %q, %v", out.String(), err)
 	}
 }
@@ -59,7 +60,7 @@ func TestRunUsageAndVersion(t *testing.T) {
 func TestModelsListShowsPullStatus(t *testing.T) {
 	var out bytes.Buffer
 	args := []string{"models", "list", "--catalog", writeCatalog(t), "--store", t.TempDir()}
-	if err := run(context.Background(), args, &out, discard); err != nil {
+	if err := run(context.Background(), func() {}, args, &out, discard); err != nil {
 		t.Fatalf("models list: %v", err)
 	}
 	if !strings.Contains(out.String(), "qwen-chat") || !strings.Contains(out.String(), "not pulled") {
@@ -69,7 +70,7 @@ func TestModelsListShowsPullStatus(t *testing.T) {
 
 func TestModelsPullNeedsTargets(t *testing.T) {
 	args := []string{"models", "pull", "--catalog", writeCatalog(t), "--store", t.TempDir()}
-	if err := run(context.Background(), args, &bytes.Buffer{}, discard); err == nil {
+	if err := run(context.Background(), func() {}, args, &bytes.Buffer{}, discard); err == nil {
 		t.Fatal("models pull without ids or --all succeeded")
 	}
 }
@@ -86,7 +87,8 @@ func TestModelsHandlerListsPulledModels(t *testing.T) {
 		var resp struct {
 			Object string `json:"object"`
 			Data   []struct {
-				ID string `json:"id"`
+				ID      string `json:"id"`
+				Created int64  `json:"created"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Object != "list" {
@@ -94,6 +96,9 @@ func TestModelsHandlerListsPulledModels(t *testing.T) {
 		}
 		var ids []string
 		for _, d := range resp.Data {
+			if d.Created != 1700000000 {
+				t.Errorf("created = %d, want 1700000000", d.Created)
+			}
 			ids = append(ids, d.ID)
 		}
 		return ids
@@ -105,7 +110,7 @@ func TestModelsHandlerListsPulledModels(t *testing.T) {
 	if err := os.MkdirAll(st.Dir(m), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	data, _ := json.Marshal(store.Manifest{ModelID: m.ID, Repo: m.Source.Repo, Revision: m.Source.Revision})
+	data, _ := json.Marshal(store.Manifest{ModelID: m.ID, Repo: m.Source.Repo, Revision: m.Source.Revision, PulledAt: time.Unix(1700000000, 0)})
 	if err := os.WriteFile(filepath.Join(st.Dir(m), "manifest.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -131,5 +136,31 @@ func TestValidateCatalogRejectsAdapterErrors(t *testing.T) {
 	cat.Models[0].Source.Include = []string{"a.gguf"}
 	if err := validateCatalog(cat, adapter.Registry{}); err == nil {
 		t.Fatal("missing adapter accepted")
+	}
+}
+
+func TestRunRejectsBadArguments(t *testing.T) {
+	cat := writeCatalog(t)
+	cases := [][]string{
+		{"serve", "extra", "--catalog", "x"},
+		{"models", "list", "--store", t.TempDir(), "extra"},
+		{"models", "pull", "qwen-chat", "--all"},
+		{"models", "pull", "--all", "qwen-chat"},
+		{"models", "pull", "--catalog", cat, "--store", t.TempDir(), "qwen-chat", "--all"},
+	}
+	for _, args := range cases {
+		err := run(context.Background(), func() {}, args, &bytes.Buffer{}, discard)
+		if !errors.Is(err, errUsage) {
+			t.Errorf("run(%v) = %v, want errUsage", args, err)
+		}
+	}
+}
+
+func TestHelpPrintsUsage(t *testing.T) {
+	for _, a := range []string{"-h", "--help", "help"} {
+		var out bytes.Buffer
+		if err := run(context.Background(), func() {}, []string{a}, &out, discard); err != nil || out.String() != usage {
+			t.Errorf("%s: %q, %v", a, out.String(), err)
+		}
 	}
 }
