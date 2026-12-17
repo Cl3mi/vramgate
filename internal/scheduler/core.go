@@ -34,8 +34,8 @@ func (p Phase) String() string {
 
 // Breaker and retry settings.
 const (
-	maxFailures   = 3               // consecutive load failures that open the breaker
-	breakerWindow = 5 * time.Minute // how long an open breaker rejects requests
+	maxFailures   = 3               // load failures or crashes that open the breaker
+	breakerWindow = 5 * time.Minute // open breaker rejects this long; ready this long clears failures
 	retryBase     = 5 * time.Second // first reload delay of a crashed pinned model
 	unloadRetry   = 10 * time.Second
 )
@@ -70,8 +70,10 @@ type Model struct {
 	LastUsed    uint64
 	Failures    int
 	RetryAt     time.Time
-	Reason      string // last failure
-	hold        bool   // loading for a swap: never evicted, loads without requests
+	ReadySince  time.Time // when the last load finished; failures clear after breakerWindow
+	Reason      string    // last failure
+	hold        bool      // loading for a swap: never evicted, loads without requests
+	drainGen    uint64    // bumped by every drain; matches the live drain timer
 }
 
 // NeedMiB is the VRAM a load reserves: the larger of the catalog estimate and
@@ -91,6 +93,7 @@ type swap struct {
 	req              ReqID
 	alias, from, to  string
 	fits, rolledBack bool
+	keepFrom         bool // another alias still points at from: never drain it
 	fromMode, toMode state.Mode
 }
 
@@ -112,7 +115,7 @@ func NewState(budgetMiB int, models []ModelConfig, aliases map[string]string) *S
 		if mode == "" {
 			mode = state.OnDemand
 		}
-		s.Models[c.ID] = &Model{ID: c.ID, Mode: mode, EstimateMiB: c.EstimateMiB, LearnedMiB: c.LearnedMiB, MaxQueue: c.MaxQueue}
+		s.Models[c.ID] = &Model{ID: c.ID, Mode: mode, EstimateMiB: c.EstimateMiB, LearnedMiB: c.LearnedMiB, MaxQueue: max(1, c.MaxQueue)}
 	}
 	for a, id := range aliases {
 		s.Aliases[a] = id
@@ -167,8 +170,13 @@ type (
 		Req             ReqID
 		Alias, From, To string
 	}
-	// DrainTimeout forces the unload of a model that is still draining.
-	DrainTimeout struct{ Model string }
+	// DrainTimeout forces the unload of a model that is still draining. Gen
+	// is the drain generation of the StartDrainTimer that set the timer; a
+	// timeout from an earlier drain is ignored.
+	DrainTimeout struct {
+		Model string
+		Gen   uint64
+	}
 	// Tick drives retries and the circuit breaker.
 	Tick struct{}
 )
@@ -200,8 +208,11 @@ type (
 	Load struct{ Model string }
 	// Unload removes the model's runtime.
 	Unload struct{ Model string }
-	// StartDrainTimer schedules a DrainTimeout for the model.
-	StartDrainTimer struct{ Model string }
+	// StartDrainTimer schedules a DrainTimeout with the same fields.
+	StartDrainTimer struct {
+		Model string
+		Gen   uint64
+	}
 	// Save persists modes, aliases and learned VRAM.
 	Save struct{}
 )
@@ -244,7 +255,7 @@ func Decide(s *State, now time.Time, ev Event) []Action {
 	case Swap:
 		d.startSwap(ev)
 	case DrainTimeout:
-		if m := s.Models[ev.Model]; m != nil && m.Phase == Draining {
+		if m := s.Models[ev.Model]; m != nil && m.Phase == Draining && ev.Gen == m.drainGen {
 			d.unload(m)
 		}
 	case Tick:
@@ -365,7 +376,7 @@ func (d *decider) loaded(ev Loaded) {
 		return
 	}
 	m.Phase = Ready
-	m.Failures, m.Reason, m.RetryAt = 0, "", time.Time{}
+	m.ReadySince, m.RetryAt = d.now, time.Time{}
 	if ev.MeasuredMiB > 0 && ev.MeasuredMiB != m.LearnedMiB {
 		m.LearnedMiB = ev.MeasuredMiB
 		d.emit(Save{})
@@ -436,6 +447,7 @@ func (d *decider) adopt(ev Adopt) {
 		return
 	}
 	m.Phase = Ready
+	m.ReadySince = d.now
 	m.ReservedMiB = m.NeedMiB()
 	d.s.clock++
 	m.LastUsed = d.s.clock
@@ -503,7 +515,15 @@ func (d *decider) startSwap(ev Swap) {
 		return
 	}
 	from, to := d.s.Models[ev.From], d.s.Models[ev.To]
+	shared := d.otherAlias(ev.Alias, ev.From)
+	except := ev.From
+	if shared != "" {
+		except = "" // the old model stays loaded beside the target
+	}
 	switch {
+	case from == nil:
+		fail(fmt.Errorf("%w: alias %s points to %q", ErrUnknown, ev.Alias, ev.From))
+		return
 	case to == nil:
 		fail(fmt.Errorf("%w: %q", ErrUnknown, ev.To))
 		return
@@ -513,7 +533,7 @@ func (d *decider) startSwap(ev Swap) {
 	case to.Mode == state.Disabled:
 		fail(fmt.Errorf("%w: %s", ErrDisabled, to.ID))
 		return
-	case to.NeedMiB() > d.capacity(to, from.ID):
+	case to.NeedMiB() > d.capacity(to, except):
 		fail(fmt.Errorf("%w: %s needs %d MiB", ErrNoFit, to.ID, to.NeedMiB()))
 		return
 	case from.Phase != Ready && from.Phase != Idle && from.Phase != Failed:
@@ -523,14 +543,20 @@ func (d *decider) startSwap(ev Swap) {
 		fail(fmt.Errorf("%w: %s is %s", ErrBusy, to.ID, to.Phase))
 		return
 	}
-	d.s.swap = &swap{req: ev.Req, alias: ev.Alias, from: from.ID, to: to.ID, fromMode: from.Mode, toMode: to.Mode}
-	if from.Phase != Ready || to.Phase == Ready {
+	flipNow := from.Phase != Ready || to.Phase == Ready
+	fits := to.Phase == Loading || to.NeedMiB() <= d.free()+d.evictable(from.ID)
+	if !flipNow && !fits && shared != "" {
+		fail(fmt.Errorf("%w: %s does not fit beside %s, which alias %s still uses", ErrBusy, to.ID, from.ID, shared))
+		return
+	}
+	d.s.swap = &swap{req: ev.Req, alias: ev.Alias, from: from.ID, to: to.ID, keepFrom: shared != "", fromMode: from.Mode, toMode: to.Mode}
+	if flipNow {
 		// Nothing to drain, or the target is already serving: flip now.
 		d.completeSwap()
 		return
 	}
 	to.hold = true
-	if to.Phase == Loading || to.NeedMiB() <= d.free()+d.evictable(from.ID) {
+	if fits {
 		// Zero downtime: load the target beside the old model, flip, drain.
 		d.s.swap.fits = true
 		if to.Phase == Idle {
@@ -547,9 +573,26 @@ func (d *decider) startSwap(ev Swap) {
 	d.drain(from)
 }
 
+// otherAlias returns an alias other than alias that points at id, or "".
+func (d *decider) otherAlias(alias, id string) string {
+	var names []string
+	for a, target := range d.s.Aliases {
+		if a != alias && target == id {
+			names = append(names, a)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	slices.Sort(names)
+	return names[0]
+}
+
+// transferMode hands a pinned old model's mode to the target, unless another
+// alias keeps using the old model.
 func (d *decider) transferMode() {
 	sw := d.s.swap
-	if sw.fromMode == state.Pinned {
+	if sw.fromMode == state.Pinned && !sw.keepFrom {
 		d.s.Models[sw.to].Mode = state.Pinned
 		d.s.Models[sw.from].Mode = state.OnDemand
 	}
@@ -564,7 +607,7 @@ func (d *decider) completeSwap() {
 	if to.Mode == state.Pinned && to.Phase == Idle {
 		d.addPending(to)
 	}
-	if from.Phase == Ready {
+	if from.Phase == Ready && !sw.keepFrom {
 		d.drain(from)
 	}
 	d.endSwap(nil)
@@ -585,7 +628,8 @@ func (d *decider) rollback(to *Model) {
 	case from.Phase == Draining: // still serving: keep it
 		from.Phase = Ready
 		d.endSwap(kept)
-	case from.Phase == Unloading: // reload once the unload finishes
+	case from.Phase == Unloading || from.Phase == Loading:
+		// Reload once the unload finishes, or wait for the reload under way.
 		sw.rolledBack = true
 		from.hold = true
 	case from.Phase == Idle || (from.Phase == Failed && from.ReservedMiB == 0):
@@ -614,6 +658,9 @@ func (d *decider) endSwap(err error) {
 func (d *decider) tick() {
 	for _, id := range d.sortedIDs() {
 		m := d.s.Models[id]
+		if m.Phase == Ready && m.Failures > 0 && !d.now.Before(m.ReadySince.Add(breakerWindow)) {
+			m.Failures, m.Reason = 0, ""
+		}
 		switch {
 		case m.Phase == Failed && m.ReservedMiB > 0 && !d.now.Before(m.RetryAt):
 			m.Phase = Unloading // retry the failed unload
@@ -636,7 +683,8 @@ func (d *decider) drain(m *Model) {
 		return
 	}
 	m.Phase = Draining
-	d.emit(StartDrainTimer{Model: m.ID})
+	m.drainGen++
+	d.emit(StartDrainTimer{Model: m.ID, Gen: m.drainGen})
 }
 
 func (d *decider) unload(m *Model) {
@@ -655,13 +703,14 @@ func (d *decider) reserved() int {
 func (d *decider) free() int { return d.s.BudgetMiB - d.reserved() }
 
 // capacity is the VRAM m could get after evicting everything evictable:
-// the budget minus what pinned and swap-held models reserve. except is a
-// model to leave out of the sum (the old model of a swap).
+// the budget minus what pinned and swap-held models hold or will need once
+// loaded, whatever their phase. except is a model to leave out of the sum
+// (the old model of a swap).
 func (d *decider) capacity(m *Model, except string) int {
 	c := d.s.BudgetMiB
 	for _, o := range d.s.Models {
 		if o != m && o.ID != except && (o.Mode == state.Pinned || o.hold) {
-			c -= o.ReservedMiB
+			c -= max(o.ReservedMiB, o.NeedMiB())
 		}
 	}
 	return c
@@ -684,13 +733,13 @@ func (d *decider) evictable(except string) int {
 }
 
 func (d *decider) addPending(m *Model) {
-	if slices.Contains(d.s.pending, m.ID) {
-		return
-	}
 	if m.Mode != state.Pinned && !m.hold {
-		d.s.pending = append(d.s.pending, m.ID)
+		if !slices.Contains(d.s.pending, m.ID) {
+			d.s.pending = append(d.s.pending, m.ID)
+		}
 		return
 	}
+	d.dropPending(m) // an entry that became pinned or held moves ahead
 	// Pinned and swap targets go ahead of on-demand loads.
 	i := 0
 	for i < len(d.s.pending) {
@@ -726,12 +775,18 @@ func (d *decider) schedule() {
 		}
 		need := m.NeedMiB()
 		except := ""
-		if sw := d.s.swap; sw != nil && sw.to == m.ID {
+		if sw := d.s.swap; sw != nil && sw.to == m.ID && !sw.keepFrom {
 			except = sw.from
 		}
 		if need > d.capacity(m, except) {
 			d.s.pending = d.s.pending[1:]
 			d.rejectQueue(m, fmt.Errorf("%w: %s needs %d MiB", ErrNoFit, m.ID, need))
+			switch sw := d.s.swap; {
+			case sw != nil && !sw.rolledBack && sw.to == m.ID:
+				d.rollback(m)
+			case sw != nil && sw.rolledBack && sw.from == m.ID:
+				d.endSwap(fmt.Errorf("%w: %s did not load and %s no longer fits to be restored", ErrSwapFailed, sw.to, sw.from))
+			}
 			continue
 		}
 		if need <= d.free() {
@@ -773,7 +828,12 @@ func (d *decider) victims() []*Model {
 			vs = append(vs, m)
 		}
 	}
-	sort.Slice(vs, func(i, j int) bool { return vs[i].LastUsed < vs[j].LastUsed })
+	sort.Slice(vs, func(i, j int) bool {
+		if vs[i].LastUsed != vs[j].LastUsed {
+			return vs[i].LastUsed < vs[j].LastUsed
+		}
+		return vs[i].ID < vs[j].ID
+	})
 	return vs
 }
 

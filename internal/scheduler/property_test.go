@@ -20,13 +20,13 @@ type world struct {
 	now      time.Time
 	ids      []string
 	nextReq  ReqID
-	waiting  []ReqID          // requests not answered yet
-	inFlight map[string]int   // admitted requests not yet Done
-	loads    map[string]bool  // Load issued, Loaded not yet sent
-	unloads  map[string]bool  // Unload issued, Unloaded not yet sent
-	drains   map[string]bool  // drain timer running
-	swapReq  ReqID            // pending swap reply, 0 if none
-	admitted map[ReqID]string // for duplicate-answer detection
+	waiting  []ReqID           // requests not answered yet
+	inFlight map[string]int    // admitted requests not yet Done
+	loads    map[string]bool   // Load issued, Loaded not yet sent
+	unloads  map[string]bool   // Unload issued, Unloaded not yet sent
+	timers   []StartDrainTimer // drain timers set and not fired yet
+	swapReq  ReqID             // pending swap reply, 0 if none
+	admitted map[ReqID]string  // for duplicate-answer detection
 }
 
 func newWorld(t *rapid.T) *world {
@@ -47,7 +47,7 @@ func newWorld(t *rapid.T) *world {
 		s:   NewState(budget, cfg, map[string]string{"alias": ids[0]}),
 		now: t0, ids: ids,
 		inFlight: map[string]int{}, loads: map[string]bool{}, unloads: map[string]bool{},
-		drains: map[string]bool{}, admitted: map[ReqID]string{},
+		admitted: map[ReqID]string{},
 	}
 }
 
@@ -98,7 +98,10 @@ func (w *world) apply(t *rapid.T, ev Event) {
 			}
 			w.unloads[a.Model] = true
 		case StartDrainTimer:
-			w.drains[a.Model] = true
+			if m := w.s.Models[a.Model]; a.Gen != m.drainGen || m.Phase != Draining {
+				t.Fatalf("StartDrainTimer %+v for %s in phase %v gen %d (%v)", a, a.Model, m.Phase, m.drainGen, ev)
+			}
+			w.timers = append(w.timers, a)
 		}
 	}
 	w.check(t, ev)
@@ -127,6 +130,57 @@ func (w *world) check(t *rapid.T, ev Event) {
 		if w.s.Models[id] == nil {
 			t.Fatalf("alias %s points to unknown %s", a, id)
 		}
+	}
+	w.checkSwapProgress(t, ev)
+}
+
+// checkSwapProgress asserts that a swap in progress always waits on
+// something that is guaranteed to report back: before a rollback the target
+// is held and loading or queued for a load; after it the old model is held
+// and loading, queued for a load, or being unloaded (an unload that failed
+// is retried by Tick).
+func (w *world) checkSwapProgress(t *rapid.T, ev Event) {
+	sw := w.s.swap
+	if sw == nil {
+		if w.swapReq != 0 {
+			t.Fatalf("swap %d not answered but no swap in progress (%v)", w.swapReq, ev)
+		}
+		return
+	}
+	if w.swapReq != sw.req {
+		t.Fatalf("swap state %+v, world waits for %d (%v)", *sw, w.swapReq, ev)
+	}
+	pending := func(m *Model) bool { return m.Phase == Idle && slices.Contains(w.s.pending, m.ID) }
+	if !sw.rolledBack {
+		to := w.s.Models[sw.to]
+		if !to.hold || (to.Phase != Loading && !pending(to)) {
+			t.Fatalf("swap %+v stalled: target %s %v hold=%v pending=%v (%v)", *sw, to.ID, to.Phase, to.hold, w.s.pending, ev)
+		}
+		if w.s.Aliases[sw.alias] != sw.from && w.s.Aliases[sw.alias] != sw.to {
+			t.Fatalf("swap %+v: alias points to %s (%v)", *sw, w.s.Aliases[sw.alias], ev)
+		}
+		return
+	}
+	from := w.s.Models[sw.from]
+	unloading := from.Phase == Unloading || (from.Phase == Failed && from.ReservedMiB > 0)
+	if !from.hold || (from.Phase != Loading && !unloading && !pending(from)) {
+		t.Fatalf("rolled-back swap %+v stalled: %s %v hold=%v pending=%v (%v)", *sw, from.ID, from.Phase, from.hold, w.s.pending, ev)
+	}
+	if w.s.Aliases[sw.alias] != sw.from {
+		t.Fatalf("rolled-back swap %+v: alias points to %s (%v)", *sw, w.s.Aliases[sw.alias], ev)
+	}
+}
+
+// fireDrainTimer sends a drain timeout. One from an earlier drain than the
+// model's current one must change nothing.
+func (w *world) fireDrainTimer(t *rapid.T, ev DrainTimeout) {
+	m := w.s.Models[ev.Model]
+	stale := ev.Gen != m.drainGen
+	before := *m
+	unloads := len(keys(w.unloads))
+	w.apply(t, ev)
+	if stale && (m.Phase != before.Phase || len(keys(w.unloads)) != unloads) {
+		t.Fatalf("stale %+v (current gen %d) moved %s from %v to %v", ev, m.drainGen, m.ID, before.Phase, m.Phase)
 	}
 }
 
@@ -237,13 +291,21 @@ func TestCoreInvariants(t *testing.T) {
 				w.apply(t, Swap{Req: w.nextReq, Alias: "alias", From: w.s.Aliases["alias"], To: rapid.SampledFrom(w.ids).Draw(t, "to")})
 			},
 			"drain-timeout": func(t *rapid.T) {
-				ds := keys(w.drains)
-				if len(ds) == 0 {
+				if len(w.timers) == 0 {
 					t.Skip("no drain timer")
 				}
-				id := rapid.SampledFrom(ds).Draw(t, "model")
-				w.drains[id] = false
-				w.apply(t, DrainTimeout{Model: id})
+				i := rapid.IntRange(0, len(w.timers)-1).Draw(t, "timer")
+				timer := w.timers[i]
+				w.timers = slices.Delete(w.timers, i, i+1)
+				w.fireDrainTimer(t, DrainTimeout(timer))
+			},
+			"stale-drain-timeout": func(t *rapid.T) {
+				id := rapid.SampledFrom(w.ids).Draw(t, "model")
+				gen := w.s.Models[id].drainGen
+				if gen == 0 {
+					t.Skip("never drained")
+				}
+				w.fireDrainTimer(t, DrainTimeout{Model: id, Gen: rapid.Uint64Range(0, gen-1).Draw(t, "gen")})
 			},
 			"tick": func(t *rapid.T) {
 				w.now = w.now.Add(time.Duration(rapid.IntRange(1, 600).Draw(t, "seconds")) * time.Second)
