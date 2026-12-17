@@ -102,13 +102,13 @@ outer:
 func (b *fakeBackend) Logs(context.Context, string, int) (string, error) { return "log line", nil }
 
 // add puts a container in place, as if left by a previous run.
-func (b *fakeBackend) add(inst backend.Instance) {
+func (b *fakeBackend) add(inst backend.Instance) { //nolint:unused // used by the reconcile tests (Task 9)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.containers[inst.ID] = &inst
 }
 
-func (b *fakeBackend) kill(id string) {
+func (b *fakeBackend) kill(id string) { //nolint:unused // used by the reconcile tests (Task 9)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.containers[id].Running = false
@@ -204,7 +204,7 @@ func (h *harness) start(t *testing.T) {
 	t.Cleanup(func() { _ = mgr.Close(context.Background()) })
 }
 
-func (h *harness) restart(t *testing.T) {
+func (h *harness) restart(t *testing.T) { //nolint:unused // used by the reconcile tests (Task 9)
 	t.Helper()
 	if err := h.mgr.Close(context.Background()); err != nil {
 		t.Fatal(err)
