@@ -77,7 +77,8 @@ func TestReady(t *testing.T) {
 
 func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 	for _, arg := range []string{"--port", "--port=9000", "--hf-repo=x/y", "-hf", "--model-url=http://x", "-m",
-		"-hfd", "-hfrd", "--hf-repo-draft=x", "--spec-draft-hf", "-hft", "--hf-token=t", "--mmproj-url=u", "--offline"} {
+		"-hfd", "-hfrd", "--hf-repo-draft=x", "--spec-draft-hf", "-hft", "--hf-token=t", "--mmproj-url=u", "--offline",
+		"-mu", "-mmu", "--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls"} {
 		m := model("m.gguf")
 		m.Args = []string{arg, "9000"}
 		if _, err := (Adapter{}).ContainerSpec(m, "/d"); err == nil {

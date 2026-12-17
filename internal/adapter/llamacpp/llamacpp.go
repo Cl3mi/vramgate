@@ -22,12 +22,14 @@ const (
 
 // reservedArg reports whether a catalog arg (compared on the part before "=")
 // overrides vramgate's settings (llama-server is last-wins) or makes
-// llama-server fetch weights itself, bypassing the verified model store.
+// llama-server fetch weights itself, bypassing the verified model store, or
+// loosen its network restrictions (private-URL toggles).
 func reservedArg(arg string) bool {
 	name, _, _ := strings.Cut(arg, "=")
 	switch name {
 	case "-m", "--model", "--host", "--port", "--offline", "-dr", "--docker-repo",
-		"-hft", "--hf-token", "--spec-draft-hf":
+		"-hft", "--hf-token", "--spec-draft-hf", "-mu", "-mmu",
+		"--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls":
 		return true
 	}
 	return strings.HasPrefix(name, "-hf") || strings.HasPrefix(name, "--hf-") || strings.HasSuffix(name, "-url")
