@@ -68,6 +68,8 @@ type hostConfig struct {
 	Tmpfs          map[string]string        `json:"Tmpfs"`
 	PidsLimit      int64                    `json:"PidsLimit"`
 	Init           bool                     `json:"Init"`
+	Memory         int64                    `json:"Memory"`
+	MemorySwap     int64                    `json:"MemorySwap"`
 }
 
 type createRequest struct {
@@ -80,8 +82,13 @@ type createRequest struct {
 	HostConfig   hostConfig          `json:"HostConfig"`
 }
 
+// runtimeMemoryLimit caps container memory; MemorySwap == Memory disables
+// swap beyond the limit.
+const runtimeMemoryLimit = 16 << 30
+
 // hardenedHostConfig is the security baseline of every runtime container.
-// Neither catalog entries nor adapters can loosen it.
+// Spec cannot loosen it: the only spec-controlled additions are read-only
+// mounts (enforced in Start), the GPU device and the network settings.
 func hardenedHostConfig() hostConfig {
 	return hostConfig{
 		ReadonlyRootfs: true,
@@ -90,11 +97,18 @@ func hardenedHostConfig() hostConfig {
 		Tmpfs:          map[string]string{"/tmp": "rw,nosuid,nodev,size=1g"},
 		PidsLimit:      4096,
 		Init:           true,
+		Memory:         runtimeMemoryLimit,
+		MemorySwap:     runtimeMemoryLimit,
 	}
 }
 
 // Start pulls the image if needed, then creates and starts the container.
 func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instance, error) {
+	for _, m := range spec.Mounts {
+		if !m.ReadOnly {
+			return backend.Instance{}, fmt.Errorf("start %s: mount %s must be read-only", spec.Name, m.Target)
+		}
+	}
 	image := canonicalRef(spec.Image)
 	if err := b.ensureImage(ctx, image); err != nil {
 		return backend.Instance{}, err
@@ -133,10 +147,35 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		return backend.Instance{}, fmt.Errorf("create %s: %w", spec.Name, err)
 	}
 	if err := b.c.do(ctx, http.MethodPost, "/containers/"+created.ID+"/start", nil, nil, nil); err != nil && !isStatus(err, http.StatusNotModified) {
-		_ = b.Remove(context.WithoutCancel(ctx), created.ID, 0)
+		b.cleanup(ctx, created.ID)
 		return backend.Instance{}, fmt.Errorf("start %s: %w", spec.Name, err)
 	}
-	return b.inspect(ctx, created.ID)
+	inst, err := b.inspect(ctx, created.ID)
+	if err != nil {
+		b.cleanup(ctx, created.ID)
+		return backend.Instance{}, fmt.Errorf("start %s: %w", spec.Name, err)
+	}
+	if !inst.Running || inst.Endpoint == "" {
+		cctx, cancel := cleanupCtx(ctx)
+		defer cancel()
+		logs, _ := b.Logs(cctx, created.ID, 50)
+		_ = b.Remove(cctx, created.ID, 0)
+		return backend.Instance{}, fmt.Errorf("start %s: container not running or port not published: %s", spec.Name, strings.TrimSpace(logs))
+	}
+	return inst, nil
+}
+
+// cleanupCtx returns a context that survives cancellation of ctx but cannot
+// hang forever.
+func cleanupCtx(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+}
+
+// cleanup force-removes a container after a failed start, best effort.
+func (b *Backend) cleanup(ctx context.Context, id string) {
+	cctx, cancel := cleanupCtx(ctx)
+	defer cancel()
+	_ = b.Remove(cctx, id, 0)
 }
 
 type containerJSON struct {

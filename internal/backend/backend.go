@@ -6,7 +6,9 @@ import (
 	"time"
 )
 
-// Mount is a host directory mounted into a runtime container.
+// Mount is a host directory mounted into a runtime container. The Docker
+// backend accepts only read-only mounts; callers must confine Source to the
+// model store.
 type Mount struct {
 	Source   string
 	Target   string
@@ -31,7 +33,7 @@ type Instance struct {
 	Name     string
 	Labels   map[string]string
 	Running  bool
-	Endpoint string // base URL of the runtime, e.g. http://127.0.0.1:49153
+	Endpoint string // base URL of the runtime, e.g. http://127.0.0.1:49153; empty when the container is not running
 }
 
 // Backend starts and stops runtime containers.

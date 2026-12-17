@@ -24,6 +24,8 @@ type fakeEngine struct {
 	pulled  []string
 	created []createRequest
 	filters string
+	noPort  bool
+	deleted []string
 }
 
 func newEngine(t *testing.T) (*fakeEngine, *Client) {
@@ -67,9 +69,19 @@ func (e *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodGet && p == "/containers/c1/json":
 		labels, _ := json.Marshal(e.created[len(e.created)-1].Labels)
+		if e.noPort {
+			_, _ = w.Write([]byte(`{"Id":"c1","Name":"/vramgate-m1","Config":{"Labels":` + string(labels) + `},
+				"State":{"Running":false},"NetworkSettings":{"Ports":{}}}`))
+			break
+		}
 		_, _ = w.Write([]byte(`{"Id":"c1","Name":"/vramgate-m1","Config":{"Labels":` + string(labels) + `},
 			"State":{"Running":true},
 			"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}}}`))
+	case r.Method == http.MethodPost && p == "/containers/c1/stop":
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodDelete && p == "/containers/c1":
+		e.deleted = append(e.deleted, p)
+		w.WriteHeader(http.StatusNoContent)
 	case p == "/containers/gone/stop" || p == "/containers/gone":
 		notFound(w)
 	case r.Method == http.MethodGet && p == "/containers/json":
@@ -132,6 +144,8 @@ func TestStartPullsImageAndAppliesHardening(t *testing.T) {
 		t.Error("no tmpfs on /tmp")
 	case hc.PidsLimit <= 0:
 		t.Error("no pids limit")
+	case hc.Memory != runtimeMemoryLimit || hc.MemorySwap != runtimeMemoryLimit:
+		t.Errorf("Memory = %d, MemorySwap = %d", hc.Memory, hc.MemorySwap)
 	case !reflect.DeepEqual(hc.DeviceRequests, []deviceRequest{{Driver: "cdi", DeviceIDs: []string{"nvidia.com/gpu=all"}}}):
 		t.Errorf("DeviceRequests = %+v", hc.DeviceRequests)
 	case !reflect.DeepEqual(hc.PortBindings["8080/tcp"], []portBinding{{HostIP: "127.0.0.1"}}):
@@ -215,5 +229,32 @@ func TestNewClientRejectsUnknownScheme(t *testing.T) {
 	}
 	if _, err := NewClient("unix:///var/run/docker.sock"); err != nil {
 		t.Fatalf("NewClient(unix): %v", err)
+	}
+}
+
+func TestStartRejectsWritableMount(t *testing.T) {
+	e, c := newEngine(t)
+	spec := testSpec()
+	spec.Mounts[0].ReadOnly = false
+	if _, err := New(c, "").Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "read-only") {
+		t.Fatalf("Start err = %v, want read-only rejection", err)
+	}
+	if len(e.created) != 0 || len(e.pulled) != 0 {
+		t.Fatalf("engine was contacted: created=%d pulled=%v", len(e.created), e.pulled)
+	}
+}
+
+func TestStartFailsFastWhenNotRunning(t *testing.T) {
+	e, c := newEngine(t)
+	e.noPort = true
+	_, err := New(c, "").Start(context.Background(), testSpec())
+	if err == nil || !strings.Contains(err.Error(), "container not running or port not published") {
+		t.Fatalf("Start err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "hello") {
+		t.Errorf("error lacks container logs: %v", err)
+	}
+	if !reflect.DeepEqual(e.deleted, []string{"/containers/c1"}) {
+		t.Errorf("deleted = %v, want container removed", e.deleted)
 	}
 }
