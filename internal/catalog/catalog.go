@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"regexp"
@@ -67,7 +68,7 @@ var (
 	idPattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 	repoPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	revisionPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	digestPattern   = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
+	digestPattern   = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 )
 
 // Load reads and validates the catalog file at path.
@@ -86,7 +87,13 @@ func Parse(data []byte) (*Catalog, error) {
 	dec.KnownFields(true)
 	var c Catalog
 	if err := dec.Decode(&c); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("parse catalog: catalog is empty")
+		}
 		return nil, fmt.Errorf("parse catalog: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return nil, errors.New("parse catalog: multiple YAML documents")
 	}
 	c.applyDefaults()
 	if err := c.Validate(); err != nil {
@@ -153,10 +160,10 @@ func (c *Catalog) Validate() error {
 		if m.VRAMEstimateMiB <= 0 {
 			bad("vram_estimate_mib must be positive")
 		}
-		if m.LoadTimeout < 0 || m.RequestTimeout < 0 {
+		if m.LoadTimeout <= 0 || m.RequestTimeout <= 0 {
 			bad("timeouts must be positive")
 		}
-		if m.MaxQueue < 0 {
+		if m.MaxQueue <= 0 {
 			bad("max_queue must be positive")
 		}
 	}

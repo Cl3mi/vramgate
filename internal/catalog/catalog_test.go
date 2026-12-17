@@ -54,6 +54,17 @@ func TestParseRejectsUnknownFields(t *testing.T) {
 	}
 }
 
+func TestParseRejectsTrailingDocumentsAndEmpty(t *testing.T) {
+	_, err := Parse([]byte(validYAML + "---\nversion: 1\n"))
+	if err == nil || !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Fatalf("err = %v, want multiple-documents error", err)
+	}
+	_, err = Parse([]byte(""))
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("err = %v, want empty error", err)
+	}
+}
+
 func validModel() Model {
 	return Model{
 		ID:              "qwen-chat",
@@ -85,6 +96,9 @@ func TestValidate(t *testing.T) {
 		{"branch revision", func(c *Catalog) { c.Models[0].Source.Revision = "main" }, "commit SHA"},
 		{"zero vram", func(c *Catalog) { c.Models[0].VRAMEstimateMiB = 0 }, "vram_estimate_mib"},
 		{"bad include", func(c *Catalog) { c.Models[0].Source.Include = []string{"[a-"} }, "include pattern"},
+		{"digest without name", func(c *Catalog) { c.Models[0].Image = "@sha256:" + strings.Repeat("a", 64) }, "pinned by digest"},
+		{"zero timeout", func(c *Catalog) { c.Models[0].LoadTimeout = 0 }, "timeouts must be positive"},
+		{"zero queue", func(c *Catalog) { c.Models[0].MaxQueue = 0 }, "max_queue"},
 		{"negative queue", func(c *Catalog) { c.Models[0].MaxQueue = -1 }, "max_queue"},
 	}
 	for _, tt := range tests {
