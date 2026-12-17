@@ -263,7 +263,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 
 - Resolves the pinned revision via the Hugging Face API and downloads the included files with resume support.
 - **Checks every file** against the SHA-256 that Hugging Face publishes for it (LFS metadata). Non-LFS small files are checked against the git blob hash.
-- Downloads to `<id>@<rev>.partial/`, verifies, writes `manifest.json`, then **renames atomically**.
+- Downloads to `<root>/.partial/<id>@<rev>/`, verifies, writes `manifest.json`, then **renames atomically**.
 - **Refuses** `*.bin`/`*.pt`/`*.pkl` pickle weights unless `allow_pickle: true`.
 - Supports HF tokens for gated models (Docker secret).
 - `models gc` removes store entries that no catalog entry references.

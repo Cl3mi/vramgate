@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/catalog"
@@ -19,14 +20,28 @@ import (
 // code when loaded, unless the catalog entry sets allow_pickle.
 var ErrPickleRefused = errors.New("refusing pickle-format weights (set allow_pickle: true to override)")
 
+// ErrPullInProgress is returned when another pull of the same model holds the lock.
+var ErrPullInProgress = errors.New("a pull of this model is already in progress")
+
 var pickleExts = map[string]bool{".bin": true, ".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
 
 // Pull downloads and verifies the files of m into the store. Files land in a
 // partial directory first; the model appears in the store only once every file
 // is verified, so a failed pull never leaves a usable but incomplete model.
-// An interrupted pull resumes where it stopped.
+// An interrupted pull resumes where it stopped. Pull holds an exclusive lock
+// (flock on <root>/.partial/<id>@<rev>.lock) for its whole duration; a
+// concurrent pull of the same model fails with ErrPullInProgress. Files in the
+// partial directory that this pull did not select are removed before finalize.
 func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Logger) (Manifest, error) {
 	if man, err := s.Manifest(m); err == nil {
+		return man, nil
+	}
+	unlock, err := s.lockPull(m)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer unlock()
+	if man, err := s.Manifest(m); err == nil { // another pull finished while we waited
 		return man, nil
 	}
 	all, err := hub.ListFiles(ctx, m.Source.Repo, m.Source.Revision)
@@ -49,6 +64,9 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 			return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
 		}
 		man.Files = append(man.Files, FileEntry{Path: f.Path, Size: f.Size, SHA256: sum})
+	}
+	if err := pruneStale(dir, files); err != nil {
+		return Manifest{}, fmt.Errorf("remove stale files: %w", err)
 	}
 	man.PulledAt = time.Now().UTC()
 	if err := writeManifest(dir, man); err != nil {
@@ -74,13 +92,16 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 // selectFiles applies the include patterns and the safety rules.
 func selectFiles(all []HubFile, m catalog.Model) ([]HubFile, error) {
 	var out []HubFile
+	seen := make(map[string]bool, len(all))
 	for _, f := range all {
 		if !matchesAny(f.Path, m.Source.Include) {
 			continue
 		}
-		if !filepath.IsLocal(filepath.FromSlash(f.Path)) || f.Path == manifestName {
+		if !filepath.IsLocal(filepath.FromSlash(f.Path)) || path.Clean(f.Path) != f.Path ||
+			strings.HasPrefix(path.Base(f.Path), manifestName) || seen[f.Path] {
 			return nil, fmt.Errorf("hub returned unsafe file path %q", f.Path)
 		}
+		seen[f.Path] = true
 		if !m.AllowPickle && pickleExts[strings.ToLower(path.Ext(f.Path))] {
 			return nil, fmt.Errorf("%w: %s", ErrPickleRefused, f.Path)
 		}
@@ -169,4 +190,65 @@ func fetchFile(ctx context.Context, hub Hub, m catalog.Model, dir string, f HubF
 		return "", err
 	}
 	return h.sha256Hex(), nil
+}
+
+// lockPull takes the exclusive per-model pull lock without blocking.
+func (s *Store) lockPull(m catalog.Model) (func(), error) {
+	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o755); err != nil { //nolint:gosec // G301: see Pull
+		return nil, fmt.Errorf("create partial dir: %w", err)
+	}
+	f, err := os.OpenFile(s.partial(m)+".lock", os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // G302: see Pull
+	if err != nil {
+		return nil, fmt.Errorf("open pull lock: %w", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { //nolint:gosec // G115: fds fit in int
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%s: %w", m.ID, ErrPullInProgress)
+		}
+		return nil, fmt.Errorf("lock pull: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:gosec // G115: fds fit in int
+		_ = f.Close()
+	}, nil
+}
+
+// pruneStale removes everything under dir that is not a selected file or an
+// ancestor directory of one, so unverified leftovers are never finalized.
+func pruneStale(dir string, files []HubFile) error {
+	keep := map[string]bool{".": true}
+	for _, f := range files {
+		for p := filepath.FromSlash(f.Path); p != "."; p = filepath.Dir(p) {
+			keep[p] = true
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	var walk func(rel string, entries []os.DirEntry) error
+	walk = func(rel string, entries []os.DirEntry) error {
+		for _, e := range entries {
+			r := filepath.Join(rel, e.Name())
+			full := filepath.Join(dir, r)
+			if !keep[r] {
+				if err := os.RemoveAll(full); err != nil {
+					return err
+				}
+				continue
+			}
+			if e.IsDir() {
+				sub, err := os.ReadDir(full)
+				if err != nil {
+					return err
+				}
+				if err := walk(r, sub); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return walk(".", entries)
 }

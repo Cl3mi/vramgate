@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -170,11 +171,72 @@ func TestPullRefusesPickleUnlessAllowed(t *testing.T) {
 }
 
 func TestPullRejectsUnsafePaths(t *testing.T) {
+	for _, p := range []string{"../evil.gguf", "./manifest.json", "a//b.gguf", "manifest.json.tmp", "d/manifest.json"} {
+		t.Run(p, func(t *testing.T) {
+			s, m := New(t.TempDir()), testModel()
+			hub := &fakeHub{files: map[string][]byte{p: []byte("x")}}
+			_, err := s.Pull(context.Background(), hub, m, discard)
+			if err == nil || !strings.Contains(err.Error(), "unsafe") {
+				t.Fatalf("err = %v, want unsafe path error", err)
+			}
+		})
+	}
+}
+
+type dupHub struct{ *fakeHub }
+
+func (h dupHub) ListFiles(ctx context.Context, r, v string) ([]HubFile, error) {
+	fs, err := h.fakeHub.ListFiles(ctx, r, v)
+	return append(fs, fs...), err
+}
+
+func TestPullRejectsDuplicatePaths(t *testing.T) {
 	s, m := New(t.TempDir()), testModel()
-	hub := &fakeHub{files: map[string][]byte{"../evil.gguf": []byte("x")}}
-	_, err := s.Pull(context.Background(), hub, m, discard)
+	_, err := s.Pull(context.Background(), dupHub{newHub()}, m, discard)
 	if err == nil || !strings.Contains(err.Error(), "unsafe") {
 		t.Fatalf("err = %v, want unsafe path error", err)
+	}
+}
+
+func TestPullRemovesStaleFilesFromPartial(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	m.Source.Include = []string{"w.gguf"}
+	if err := os.MkdirAll(filepath.Join(s.partial(m), "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"stale.bin", "sub/stale2.bin"} {
+		if err := os.WriteFile(filepath.Join(s.partial(m), f), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	for _, f := range []string{"stale.bin", "sub/stale2.bin", "sub"} {
+		if _, err := os.Lstat(filepath.Join(s.Dir(m), f)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s survived finalize (err %v)", f, err)
+		}
+	}
+	if !s.Has(m) {
+		t.Fatal("Has = false after Pull")
+	}
+}
+
+func TestPullRefusesConcurrentPull(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(s.partial(m)+".lock", os.O_RDWR|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pull(context.Background(), hub, m, discard); !errors.Is(err, ErrPullInProgress) {
+		t.Fatalf("err = %v, want ErrPullInProgress", err)
 	}
 }
 
