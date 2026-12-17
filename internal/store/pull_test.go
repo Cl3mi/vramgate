@@ -1,0 +1,222 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1" //nolint:gosec // test computes git blob ids
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+)
+
+type openCall struct {
+	path   string
+	offset int64
+}
+
+// fakeHub serves files from memory. Paths in lfs are reported with a SHA-256,
+// the rest with a git blob id, as the Hugging Face Hub does.
+type fakeHub struct {
+	files       map[string][]byte
+	lfs         map[string]bool
+	corrupt     map[string]bool
+	ignoreRange bool
+	lists       int
+	opens       []openCall
+}
+
+func gitBlobID(c []byte) string {
+	h := sha1.New() //nolint:gosec // git object ids are SHA-1
+	fmt.Fprintf(h, "blob %d\x00", len(c))
+	h.Write(c)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (h *fakeHub) ListFiles(context.Context, string, string) ([]HubFile, error) {
+	h.lists++
+	var out []HubFile
+	for p, c := range h.files {
+		f := HubFile{Path: p, Size: int64(len(c))}
+		if h.lfs[p] {
+			sum := sha256.Sum256(c)
+			f.SHA256 = hex.EncodeToString(sum[:])
+			if h.corrupt[p] {
+				f.SHA256 = strings.Repeat("0", 64)
+			}
+		} else {
+			f.BlobID = gitBlobID(c)
+			if h.corrupt[p] {
+				f.BlobID = strings.Repeat("0", 40)
+			}
+		}
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func (h *fakeHub) Open(_ context.Context, _, _, p string, offset int64) (io.ReadCloser, int64, error) {
+	h.opens = append(h.opens, openCall{p, offset})
+	if h.ignoreRange {
+		offset = 0
+	}
+	return io.NopCloser(bytes.NewReader(h.files[p][offset:])), offset, nil
+}
+
+var discard = slog.New(slog.DiscardHandler)
+
+func newHub() *fakeHub {
+	return &fakeHub{
+		files: map[string][]byte{"w.gguf": []byte("weights-weights-weights"), "README.md": []byte("readme")},
+		lfs:   map[string]bool{"w.gguf": true},
+	}
+}
+
+func TestPullVerifiesAndFinalizes(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	man, err := s.Pull(context.Background(), hub, m, discard)
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if len(man.Files) != 2 || man.Revision != m.Source.Revision {
+		t.Fatalf("manifest = %+v", man)
+	}
+	for _, f := range man.Files {
+		got, err := os.ReadFile(filepath.Join(s.Dir(m), f.Path))
+		if err != nil || !bytes.Equal(got, hub.files[f.Path]) {
+			t.Fatalf("%s: content %q, err %v", f.Path, got, err)
+		}
+		sum := sha256.Sum256(got)
+		if f.SHA256 != hex.EncodeToString(sum[:]) {
+			t.Fatalf("%s: manifest sha256 %s is wrong", f.Path, f.SHA256)
+		}
+	}
+	if _, err := os.Stat(s.partial(m)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial dir still exists (err %v)", err)
+	}
+	if !s.Has(m) {
+		t.Fatal("Has = false after Pull")
+	}
+}
+
+func TestPullIsIdempotent(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	for range 2 {
+		if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+			t.Fatalf("Pull: %v", err)
+		}
+	}
+	if hub.lists != 1 {
+		t.Fatalf("hub listed %d times, want 1", hub.lists)
+	}
+}
+
+func TestPullRejectsChecksumMismatch(t *testing.T) {
+	for _, path := range []string{"w.gguf", "README.md"} { // LFS and git-blob verification
+		t.Run(path, func(t *testing.T) {
+			s, m, hub := New(t.TempDir()), testModel(), newHub()
+			hub.corrupt = map[string]bool{path: true}
+			_, err := s.Pull(context.Background(), hub, m, discard)
+			if err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+				t.Fatalf("err = %v, want checksum mismatch", err)
+			}
+			if s.Has(m) {
+				t.Fatal("model is in the store after a failed pull")
+			}
+			if _, err := os.Stat(filepath.Join(s.partial(m), path)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("corrupt file kept in partial dir (err %v)", err)
+			}
+		})
+	}
+}
+
+func TestPullReplacesInvalidStoreEntry(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	if err := os.MkdirAll(s.Dir(m), 0o755); err != nil { // e.g. left by a crash: no manifest
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir(m), "junk"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+		t.Fatalf("Pull over an invalid entry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir(m), "junk")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale file survived (err %v)", err)
+	}
+	if !s.Has(m) {
+		t.Fatal("Has = false after Pull")
+	}
+}
+
+func TestPullRefusesPickleUnlessAllowed(t *testing.T) {
+	s, m := New(t.TempDir()), testModel()
+	hub := &fakeHub{files: map[string][]byte{"pytorch_model.bin": []byte("pickle")}}
+	if _, err := s.Pull(context.Background(), hub, m, discard); !errors.Is(err, ErrPickleRefused) {
+		t.Fatalf("err = %v, want ErrPickleRefused", err)
+	}
+	m.AllowPickle = true
+	if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+		t.Fatalf("Pull with allow_pickle: %v", err)
+	}
+}
+
+func TestPullRejectsUnsafePaths(t *testing.T) {
+	s, m := New(t.TempDir()), testModel()
+	hub := &fakeHub{files: map[string][]byte{"../evil.gguf": []byte("x")}}
+	_, err := s.Pull(context.Background(), hub, m, discard)
+	if err == nil || !strings.Contains(err.Error(), "unsafe") {
+		t.Fatalf("err = %v, want unsafe path error", err)
+	}
+}
+
+func TestPullHonoursInclude(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	m.Source.Include = []string{"*.gguf"}
+	man, err := s.Pull(context.Background(), hub, m, discard)
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if len(man.Files) != 1 || man.Files[0].Path != "w.gguf" {
+		t.Fatalf("files = %+v, want only w.gguf", man.Files)
+	}
+	m.Source.Include = []string{"*.safetensors"}
+	m.ID = "m2"
+	if _, err := s.Pull(context.Background(), hub, m, discard); err == nil {
+		t.Fatal("Pull with no matching files succeeded")
+	}
+}
+
+func TestPullResumesPartialDownload(t *testing.T) {
+	for _, ignoreRange := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ignoreRange=%v", ignoreRange), func(t *testing.T) {
+			s, m, hub := New(t.TempDir()), testModel(), newHub()
+			m.Source.Include = []string{"w.gguf"}
+			hub.ignoreRange = ignoreRange
+			if err := os.MkdirAll(s.partial(m), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(s.partial(m), "w.gguf"), hub.files["w.gguf"][:4], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+				t.Fatalf("Pull: %v", err)
+			}
+			if len(hub.opens) != 1 || hub.opens[0].offset != 4 {
+				t.Fatalf("opens = %+v, want one open at offset 4", hub.opens)
+			}
+			got, _ := os.ReadFile(filepath.Join(s.Dir(m), "w.gguf"))
+			if !bytes.Equal(got, hub.files["w.gguf"]) {
+				t.Fatalf("content = %q", got)
+			}
+		})
+	}
+}

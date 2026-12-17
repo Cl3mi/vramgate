@@ -1,0 +1,172 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/catalog"
+)
+
+// ErrPickleRefused is returned for pickle-format weights, which can execute
+// code when loaded, unless the catalog entry sets allow_pickle.
+var ErrPickleRefused = errors.New("refusing pickle-format weights (set allow_pickle: true to override)")
+
+var pickleExts = map[string]bool{".bin": true, ".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
+
+// Pull downloads and verifies the files of m into the store. Files land in a
+// partial directory first; the model appears in the store only once every file
+// is verified, so a failed pull never leaves a usable but incomplete model.
+// An interrupted pull resumes where it stopped.
+func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Logger) (Manifest, error) {
+	if man, err := s.Manifest(m); err == nil {
+		return man, nil
+	}
+	all, err := hub.ListFiles(ctx, m.Source.Repo, m.Source.Revision)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("list %s@%s: %w", m.Source.Repo, m.Source.Revision, err)
+	}
+	files, err := selectFiles(all, m)
+	if err != nil {
+		return Manifest{}, err
+	}
+	dir := s.partial(m)
+	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G301: runtimes read the store as an unprivileged user
+		return Manifest{}, fmt.Errorf("create partial dir: %w", err)
+	}
+	man := Manifest{ModelID: m.ID, Repo: m.Source.Repo, Revision: m.Source.Revision}
+	for _, f := range files {
+		log.Info("pulling file", "model", m.ID, "file", f.Path, "bytes", f.Size)
+		sum, err := fetchFile(ctx, hub, m, dir, f)
+		if err != nil {
+			return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
+		}
+		man.Files = append(man.Files, FileEntry{Path: f.Path, Size: f.Size, SHA256: sum})
+	}
+	man.PulledAt = time.Now().UTC()
+	if err := writeManifest(dir, man); err != nil {
+		return Manifest{}, fmt.Errorf("write manifest: %w", err)
+	}
+	// Manifest(m) failed above, so anything at the final path (left by a crash
+	// or a manual copy) holds nothing trustworthy and would block the rename.
+	if _, err := os.Stat(s.Dir(m)); err == nil {
+		log.Warn("replacing invalid store entry", "model", m.ID, "dir", s.Dir(m))
+		if err := os.RemoveAll(s.Dir(m)); err != nil {
+			return Manifest{}, fmt.Errorf("remove invalid store entry: %w", err)
+		}
+	}
+	if err := os.Rename(dir, s.Dir(m)); err != nil {
+		return Manifest{}, fmt.Errorf("finalize pull: %w", err)
+	}
+	if err := syncDir(s.root); err != nil {
+		return Manifest{}, fmt.Errorf("sync store: %w", err)
+	}
+	return man, nil
+}
+
+// selectFiles applies the include patterns and the safety rules.
+func selectFiles(all []HubFile, m catalog.Model) ([]HubFile, error) {
+	var out []HubFile
+	for _, f := range all {
+		if !matchesAny(f.Path, m.Source.Include) {
+			continue
+		}
+		if !filepath.IsLocal(filepath.FromSlash(f.Path)) || f.Path == manifestName {
+			return nil, fmt.Errorf("hub returned unsafe file path %q", f.Path)
+		}
+		if !m.AllowPickle && pickleExts[strings.ToLower(path.Ext(f.Path))] {
+			return nil, fmt.Errorf("%w: %s", ErrPickleRefused, f.Path)
+		}
+		out = append(out, f)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no file of %s@%s matches the include patterns", m.Source.Repo, m.Source.Revision)
+	}
+	return out, nil
+}
+
+func matchesAny(name string, patterns []string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		if ok, _ := path.Match(p, name); ok { // patterns are validated by the catalog
+			return true
+		}
+	}
+	return false
+}
+
+// fetchFile downloads one file into dir, resuming a previous partial download,
+// and verifies it. It returns the file's SHA-256.
+func fetchFile(ctx context.Context, hub Hub, m catalog.Model, dir string, f HubFile) (string, error) {
+	target := filepath.Join(dir, filepath.FromSlash(f.Path))
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil { //nolint:gosec // G301: see Pull
+		return "", err
+	}
+	file, err := os.OpenFile(target, os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // G302: runtimes read the store as an unprivileged user
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	have := info.Size()
+	if have > f.Size {
+		if err := file.Truncate(0); err != nil {
+			return "", err
+		}
+		have = 0
+	}
+	h := newFileHasher(f)
+	if have > 0 {
+		if _, err := io.CopyN(h, file, have); err != nil {
+			return "", fmt.Errorf("hash partial file: %w", err)
+		}
+	}
+	if have < f.Size {
+		rc, start, err := hub.Open(ctx, m.Source.Repo, m.Source.Revision, f.Path, have)
+		if err != nil {
+			return "", err
+		}
+		defer rc.Close()
+		if start != have { // the server ignored the range request: start over
+			h = newFileHasher(f)
+			have = 0
+		}
+		if err := file.Truncate(have); err != nil {
+			return "", err
+		}
+		if _, err := file.Seek(have, io.SeekStart); err != nil {
+			return "", err
+		}
+		n, err := io.Copy(io.MultiWriter(file, h), io.LimitReader(rc, f.Size-have+1))
+		if err != nil {
+			return "", fmt.Errorf("download interrupted (re-run pull to resume): %w", err)
+		}
+		if have+n != f.Size {
+			if have+n > f.Size {
+				_ = os.Remove(target)
+			}
+			return "", fmt.Errorf("size mismatch: got %d bytes, want %d", have+n, f.Size)
+		}
+	}
+	if err := file.Sync(); err != nil {
+		return "", err
+	}
+	if err := h.verify(); err != nil {
+		_ = os.Remove(target)
+		return "", err
+	}
+	return h.sha256Hex(), nil
+}
