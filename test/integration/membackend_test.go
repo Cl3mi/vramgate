@@ -1,0 +1,158 @@
+package integration
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/backend"
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/gpu"
+	"github.com/Cl3mi/vramgate/test/fakeruntime"
+)
+
+// memBackend runs each "container" as an in-process fakeruntime HTTP
+// server. It outlives scheduler restarts, so adoption can be tested.
+type memBackend struct {
+	gpu *gpu.Fake
+
+	mu      sync.Mutex
+	next    int
+	started int
+	byID    map[string]*memContainer
+}
+
+type memContainer struct {
+	inst backend.Instance
+	srv  *httptest.Server
+}
+
+func newMemBackend(g *gpu.Fake) *memBackend {
+	return &memBackend{gpu: g, byID: map[string]*memContainer{}}
+}
+
+func (b *memBackend) Pull(context.Context, string) error { return nil }
+
+func (b *memBackend) Start(_ context.Context, spec backend.Spec) (backend.Instance, error) {
+	cfg, err := fakeruntime.ParseEnv(spec.Env)
+	if err != nil {
+		return backend.Instance{}, err
+	}
+	cfg.Name = spec.Labels["vramgate.model"]
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, c := range b.byID {
+		if c.inst.Name == spec.Name {
+			return backend.Instance{}, fmt.Errorf("name %s in use", spec.Name)
+		}
+	}
+	b.next++
+	b.started++
+	srv := httptest.NewServer(fakeruntime.New(cfg))
+	inst := backend.Instance{
+		ID: fmt.Sprintf("mem%d", b.next), Name: spec.Name, Labels: spec.Labels,
+		Running: true, Endpoint: srv.URL, PID: 5000 + b.next,
+	}
+	b.gpu.SetProcess(inst.PID, cfg.VRAMMiB)
+	b.byID[inst.ID] = &memContainer{inst: inst, srv: srv}
+	return inst, nil
+}
+
+func stopServer(srv *httptest.Server) {
+	srv.CloseClientConnections() // Close alone waits for open streams
+	srv.Close()
+}
+
+func (b *memBackend) Remove(_ context.Context, id string, _ time.Duration) error {
+	b.mu.Lock()
+	c, ok := b.byID[id]
+	delete(b.byID, id)
+	b.mu.Unlock()
+	if ok {
+		b.gpu.SetProcess(c.inst.PID, 0)
+		if c.inst.Running {
+			stopServer(c.srv)
+		}
+	}
+	return nil
+}
+
+// kill simulates a runtime crash: the server stops, the container stays.
+func (b *memBackend) kill(model string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, c := range b.byID {
+		if c.inst.Labels["vramgate.model"] == model && c.inst.Running {
+			c.inst.Running = false
+			c.inst.Endpoint = ""
+			b.gpu.SetProcess(c.inst.PID, 0)
+			stopServer(c.srv)
+		}
+	}
+}
+
+func (b *memBackend) Inspect(_ context.Context, id string) (backend.Instance, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c, ok := b.byID[id]
+	if !ok {
+		return backend.Instance{}, backend.ErrNotFound
+	}
+	return c.inst, nil
+}
+
+func (b *memBackend) List(_ context.Context, labels map[string]string) ([]backend.Instance, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []backend.Instance
+next:
+	for _, c := range b.byID {
+		for k, v := range labels {
+			if c.inst.Labels[k] != v {
+				continue next
+			}
+		}
+		out = append(out, c.inst)
+	}
+	return out, nil
+}
+
+func (b *memBackend) Logs(context.Context, string, int) (string, error) { return "", nil }
+
+func (b *memBackend) startCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.started
+}
+
+func (b *memBackend) closeAll() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, c := range b.byID {
+		if c.inst.Running {
+			stopServer(c.srv)
+		}
+	}
+}
+
+// fakeAdapter passes the catalog args (KEY=VALUE) to the fake as its
+// environment and probes its /health.
+type fakeAdapter struct{}
+
+func (fakeAdapter) ContainerSpec(m catalog.Model, dir string) (backend.Spec, error) {
+	for _, a := range m.Args {
+		if !strings.HasPrefix(a, "FAKE_") {
+			return backend.Spec{}, fmt.Errorf("unexpected arg %q", a)
+		}
+	}
+	return backend.Spec{Image: m.Image, Env: m.Args, Mounts: []backend.Mount{{Source: dir, Target: "/models", ReadOnly: true}}}, nil
+}
+
+func (fakeAdapter) Ready(ctx context.Context, hc *http.Client, endpoint string) bool {
+	return adapter.HealthOK(ctx, hc, endpoint+"/health")
+}
