@@ -1,0 +1,112 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/store"
+)
+
+func cmdModelsPull(ctx context.Context, args []string, out io.Writer, log *slog.Logger) error {
+	fs := flag.NewFlagSet("models pull", flag.ContinueOnError)
+	var sf storeFlags
+	sf.register(fs)
+	all := fs.Bool("all", false, "pull every model in the catalog")
+	hfEndpoint := fs.String("hf-endpoint", "https://huggingface.co", "Hugging Face Hub base URL (or a mirror)")
+	tokenFile := fs.String("hf-token-file", "", "file holding a Hugging Face token (default: $HF_TOKEN)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cat, err := catalog.Load(sf.catalog)
+	if err != nil {
+		return err
+	}
+	ids := fs.Args()
+	if *all {
+		ids = nil
+		for _, m := range cat.Models {
+			ids = append(ids, m.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return errors.New("name the models to pull, or pass --all")
+	}
+	token, err := hfToken(*tokenFile)
+	if err != nil {
+		return err
+	}
+	hub := store.NewHFClient(*hfEndpoint, token)
+	st := store.New(sf.store)
+	for _, id := range ids {
+		m, ok := cat.Get(id)
+		if !ok {
+			return fmt.Errorf("model %q is not in the catalog", id)
+		}
+		man, err := st.Pull(ctx, hub, m, log)
+		if err != nil {
+			return fmt.Errorf("pull %s: %w", id, err)
+		}
+		fmt.Fprintf(out, "%s@%s: %d files verified\n", id, man.Revision[:12], len(man.Files))
+	}
+	return nil
+}
+
+func hfToken(file string) (string, error) {
+	if file == "" {
+		return os.Getenv("HF_TOKEN"), nil
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("read token file: %w", err)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func cmdModelsList(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("models list", flag.ContinueOnError)
+	var sf storeFlags
+	sf.register(fs)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cat, err := catalog.Load(sf.catalog)
+	if err != nil {
+		return err
+	}
+	st := store.New(sf.store)
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "MODEL\tMODALITY\tRUNTIME\tREVISION\tSTATUS\tSIZE")
+	for _, m := range cat.Models {
+		status, size := "not pulled", "-"
+		if man, err := st.Manifest(m); err == nil {
+			var total int64
+			for _, f := range man.Files {
+				total += f.Size
+			}
+			status, size = "pulled", humanBytes(total)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.Modality, m.Runtime, m.Source.Revision[:12], status, size)
+	}
+	return tw.Flush()
+}
+
+func humanBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}

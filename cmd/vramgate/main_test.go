@@ -1,0 +1,135 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/store"
+)
+
+const testCatalog = `
+version: 1
+models:
+  - id: qwen-chat
+    modality: chat
+    runtime: llamacpp
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:bd2da299042a1d169a7ca237a2a87b99473ee18829c44900518c62cdcde19772
+    source:
+      repo: Qwen/Qwen2.5-0.5B-Instruct-GGUF
+      revision: 9217f5db79a29953eb74d5343926648285ec7e67
+      include: [qwen2.5-0.5b-instruct-q4_k_m.gguf]
+    vram_estimate_mib: 1024
+`
+
+var discard = slog.New(slog.DiscardHandler)
+
+func writeCatalog(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "catalog.yaml")
+	if err := os.WriteFile(p, []byte(testCatalog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRunUsageAndVersion(t *testing.T) {
+	for _, args := range [][]string{nil, {"bogus"}, {"models"}, {"models", "bogus"}} {
+		if err := run(context.Background(), args, &bytes.Buffer{}, discard); !errors.Is(err, errUsage) {
+			t.Errorf("run(%v) = %v, want errUsage", args, err)
+		}
+	}
+	var out bytes.Buffer
+	if err := run(context.Background(), []string{"version"}, &out, discard); err != nil || out.String() != version+"\n" {
+		t.Fatalf("version: %q, %v", out.String(), err)
+	}
+}
+
+func TestModelsListShowsPullStatus(t *testing.T) {
+	var out bytes.Buffer
+	args := []string{"models", "list", "--catalog", writeCatalog(t), "--store", t.TempDir()}
+	if err := run(context.Background(), args, &out, discard); err != nil {
+		t.Fatalf("models list: %v", err)
+	}
+	if !strings.Contains(out.String(), "qwen-chat") || !strings.Contains(out.String(), "not pulled") {
+		t.Fatalf("output:\n%s", out.String())
+	}
+}
+
+func TestModelsPullNeedsTargets(t *testing.T) {
+	args := []string{"models", "pull", "--catalog", writeCatalog(t), "--store", t.TempDir()}
+	if err := run(context.Background(), args, &bytes.Buffer{}, discard); err == nil {
+		t.Fatal("models pull without ids or --all succeeded")
+	}
+}
+
+func TestModelsHandlerListsPulledModels(t *testing.T) {
+	cat, err := catalog.Load(writeCatalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.New(t.TempDir())
+	get := func() []string {
+		rec := httptest.NewRecorder()
+		modelsHandler(cat, st)(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		var resp struct {
+			Object string `json:"object"`
+			Data   []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Object != "list" {
+			t.Fatalf("body %q: %v", rec.Body.String(), err)
+		}
+		var ids []string
+		for _, d := range resp.Data {
+			ids = append(ids, d.ID)
+		}
+		return ids
+	}
+	if ids := get(); len(ids) != 0 {
+		t.Fatalf("unpulled model listed: %v", ids)
+	}
+	m, _ := cat.Get("qwen-chat")
+	if err := os.MkdirAll(st.Dir(m), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(store.Manifest{ModelID: m.ID, Repo: m.Source.Repo, Revision: m.Source.Revision})
+	if err := os.WriteFile(filepath.Join(st.Dir(m), "manifest.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ids := get(); len(ids) != 1 || ids[0] != "qwen-chat" {
+		t.Fatalf("ids = %v, want [qwen-chat]", ids)
+	}
+}
+
+func TestValidateCatalogRejectsAdapterErrors(t *testing.T) {
+	reg := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
+	cat, err := catalog.Load(writeCatalog(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCatalog(cat, reg); err != nil {
+		t.Fatalf("valid catalog: %v", err)
+	}
+	// Two include entries: catalog validation accepts it, the adapter does not.
+	cat.Models[0].Source.Include = []string{"a.gguf", "b.gguf"}
+	if err := validateCatalog(cat, reg); err == nil || !strings.Contains(err.Error(), "qwen-chat") {
+		t.Fatalf("err = %v, want one naming qwen-chat", err)
+	}
+	cat.Models[0].Source.Include = []string{"a.gguf"}
+	if err := validateCatalog(cat, adapter.Registry{}); err == nil {
+		t.Fatal("missing adapter accepted")
+	}
+}
