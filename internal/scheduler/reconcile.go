@@ -49,7 +49,10 @@ func (m *Manager) discover(ctx context.Context) ([]backend.Instance, error) {
 	return adopt, errors.Join(errs...)
 }
 
-// adoptable returns why inst cannot be adopted, or "" if it can.
+// adoptable returns why inst cannot be adopted, or "" if it can. A runtime
+// whose container spec (image, args, env, mounts, port) differs from what the
+// catalog now yields is not adopted; neither is one without a spec label
+// (started before the label existed), which is removed and reloaded once.
 func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicate bool) string {
 	model, ok := m.cfg.Catalog.Get(inst.Labels[LabelModel])
 	switch {
@@ -69,6 +72,13 @@ func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicat
 	ad, err := m.cfg.Adapters.For(model)
 	if err != nil {
 		return err.Error()
+	}
+	spec, err := ad.ContainerSpec(model, m.cfg.Store.Dir(model))
+	if err != nil {
+		return err.Error()
+	}
+	if inst.Labels[LabelSpec] != specHash(spec) {
+		return "spec changed"
 	}
 	if !ad.Ready(ctx, m.health, inst.Endpoint) {
 		return "not ready"

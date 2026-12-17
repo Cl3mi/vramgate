@@ -2,6 +2,9 @@ package scheduler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -17,6 +20,7 @@ const (
 	LabelInstance = "vramgate.instance"
 	LabelModel    = "vramgate.model"
 	LabelRevision = "vramgate.revision"
+	LabelSpec     = "vramgate.spec"
 )
 
 const (
@@ -27,6 +31,19 @@ const (
 	// model's load timeout: runtime images are several GB.
 	imagePullTimeout = 30 * time.Minute
 )
+
+// specHash identifies the container a spec describes, so a runtime started
+// from an older catalog entry is not adopted. Name and Labels are left out:
+// they identify the container, not its configuration. The JSON encoding is
+// deterministic: struct fields are in declaration order, the remaining
+// fields are slices whose order the adapter fixes (and which is significant
+// to the container), and the only map, Labels, is zeroed.
+func specHash(spec backend.Spec) string {
+	spec.Name, spec.Labels = "", nil
+	data, _ := json.Marshal(spec) // plain strings, ints and bools: cannot fail
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])[:16]
+}
 
 func (m *Manager) ourLabels() map[string]string {
 	return map[string]string{LabelManaged: "true", LabelInstance: m.cfg.Instance}
@@ -52,8 +69,10 @@ func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instan
 	if err != nil {
 		return backend.Instance{}, 0, err
 	}
+	specID := specHash(spec)
 	spec.Name = m.containerName(model.ID)
 	spec.Labels = m.ourLabels()
+	spec.Labels[LabelSpec] = specID
 	spec.Labels[LabelModel] = model.ID
 	spec.Labels[LabelRevision] = model.Source.Revision
 

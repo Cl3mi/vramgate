@@ -291,7 +291,7 @@ func TestEnsureLoadsOnceForConcurrentRequests(t *testing.T) {
 		t.Fatalf("started %d runtimes, want 1", started)
 	}
 	spec := h.be.started[0]
-	if spec.Labels[LabelInstance] != "test" || spec.Labels[LabelModel] != "a" || spec.Labels[LabelRevision] != rev {
+	if spec.Labels[LabelInstance] != "test" || spec.Labels[LabelModel] != "a" || spec.Labels[LabelRevision] != rev || spec.Labels[LabelSpec] != specHash(spec) {
 		t.Fatalf("labels = %v", spec.Labels)
 	}
 }

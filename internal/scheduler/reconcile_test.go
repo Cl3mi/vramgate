@@ -9,11 +9,21 @@ import (
 	"github.com/Cl3mi/vramgate/internal/state"
 )
 
-func leftover(id, instance, model, revision string, running bool) backend.Instance {
-	return backend.Instance{
+// leftover builds a container as an earlier run would have left it, with the
+// spec label the current catalog entry yields (none for unknown models).
+func (h *harness) leftover(id, instance, model, revision string, running bool) backend.Instance {
+	inst := backend.Instance{
 		ID: id, Name: "old-" + id, Running: running, Endpoint: "http://" + id,
 		Labels: map[string]string{LabelManaged: "true", LabelInstance: instance, LabelModel: model, LabelRevision: revision},
 	}
+	if m, ok := h.cat.Get(model); ok {
+		spec, err := h.ad.ContainerSpec(m, h.cfg.Store.Dir(m))
+		if err != nil {
+			panic(err)
+		}
+		inst.Labels[LabelSpec] = specHash(spec)
+	}
+	return inst
 }
 
 func TestRestartAdoptsRunningRuntimes(t *testing.T) {
@@ -39,12 +49,12 @@ func TestStartupSortsOutLeftovers(t *testing.T) {
 	if err := h.mgr.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	h.be.add(leftover("good", "test", "a", rev, true))
-	h.be.add(leftover("dup", "test", "a", rev, true))
-	h.be.add(leftover("stale", "test", "b", "ffffffffffffffffffffffffffffffffffffffff", true))
-	h.be.add(leftover("dead", "test", "b", rev, false))
-	h.be.add(leftover("gone", "test", "zzz", rev, true))
-	h.be.add(leftover("foreign", "other", "a", rev, true))
+	h.be.add(h.leftover("good", "test", "a", rev, true))
+	h.be.add(h.leftover("dup", "test", "a", rev, true))
+	h.be.add(h.leftover("stale", "test", "b", "ffffffffffffffffffffffffffffffffffffffff", true))
+	h.be.add(h.leftover("dead", "test", "b", rev, false))
+	h.be.add(h.leftover("gone", "test", "zzz", rev, true))
+	h.be.add(h.leftover("foreign", "other", "a", rev, true))
 	h.start(t)
 	waitFor(t, "a adopted", func() bool { return phase(h.mgr, "a") == "ready" })
 	h.be.mu.Lock()
@@ -66,7 +76,7 @@ func TestDisabledModelIsNotAdopted(t *testing.T) {
 	if err := state.Save(h.state, state.File{Modes: map[string]state.Mode{"a": state.Disabled}}); err != nil {
 		t.Fatal(err)
 	}
-	h.be.add(leftover("old", "test", "a", rev, true))
+	h.be.add(h.leftover("old", "test", "a", rev, true))
 	h.start(t)
 	if run := h.be.running(); len(run) != 0 {
 		t.Fatalf("running = %v, want the disabled model's runtime removed", run)
@@ -94,13 +104,13 @@ func TestCrashedPinnedModelIsReloaded(t *testing.T) {
 
 func TestUnknownRuntimeIsRemoved(t *testing.T) {
 	h := newHarness(t, 4096)
-	h.be.add(leftover("intruder", "test", "b", rev, true))
+	h.be.add(h.leftover("intruder", "test", "b", rev, true))
 	waitFor(t, "intruder removed", func() bool {
 		_, err := h.be.Inspect(context.Background(), "intruder")
 		return err != nil
 	})
-	h.be.add(leftover("neighbour", "other", "b", rev, true))
-	h.be.add(leftover("intruder2", "test", "b", rev, true))
+	h.be.add(h.leftover("neighbour", "other", "b", rev, true))
+	h.be.add(h.leftover("intruder2", "test", "b", rev, true))
 	waitFor(t, "second intruder removed", func() bool {
 		_, err := h.be.Inspect(context.Background(), "intruder2")
 		return err != nil
@@ -125,7 +135,7 @@ func TestLeftoverOutsideTheStoreIsNotAdopted(t *testing.T) {
 	if err := h.mgr.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	h.be.add(leftover("unpulled", "test", "c", rev, true))
+	h.be.add(h.leftover("unpulled", "test", "c", rev, true))
 	h.start(t)
 	if _, err := h.be.Inspect(context.Background(), "unpulled"); err == nil {
 		t.Fatal("adopted a runtime of a model that is not in the store")
@@ -141,7 +151,7 @@ func TestLeftoverThatIsNotReadyIsRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.ad.notReady.Store(true)
-	h.be.add(leftover("sick", "test", "a", rev, true))
+	h.be.add(h.leftover("sick", "test", "a", rev, true))
 	h.start(t)
 	if _, err := h.be.Inspect(context.Background(), "sick"); err == nil {
 		t.Fatal("adopted a runtime that failed its readiness probe")
@@ -159,11 +169,54 @@ func TestPinnedModelIsAdoptedFirst(t *testing.T) {
 	if err := state.Save(h.state, state.File{Modes: map[string]state.Mode{"b": state.Pinned}}); err != nil {
 		t.Fatal(err)
 	}
-	h.be.add(leftover("od", "test", "a", rev, true))
-	h.be.add(leftover("pin", "test", "b", rev, true))
+	h.be.add(h.leftover("od", "test", "a", rev, true))
+	h.be.add(h.leftover("pin", "test", "b", rev, true))
 	h.start(t)
 	waitFor(t, "b adopted", func() bool { return phase(h.mgr, "b") == "ready" })
 	if phase(h.mgr, "a") == "ready" {
 		t.Fatal("the on-demand runtime took the budget of the pinned one")
+	}
+}
+
+func TestLeftoverWithMatchingSpecIsAdopted(t *testing.T) {
+	h := newHarness(t, 4096)
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.be.add(h.leftover("fit", "test", "a", rev, true))
+	h.start(t)
+	waitFor(t, "a adopted", func() bool { return phase(h.mgr, "a") == "ready" })
+	if _, err := h.be.Inspect(context.Background(), "fit"); err != nil {
+		t.Fatal("removed a runtime whose spec matches")
+	}
+}
+
+func TestLeftoverWithChangedOrMissingSpecIsReplaced(t *testing.T) {
+	for name, mutate := range map[string]func(h *harness, inst *backend.Instance){
+		"image changed": func(h *harness, _ *backend.Instance) { h.cat.Models[0].Image = "img@sha256:new" },
+		"label missing": func(_ *harness, inst *backend.Instance) { delete(inst.Labels, LabelSpec) },
+		"label wrong":   func(_ *harness, inst *backend.Instance) { inst.Labels[LabelSpec] = "0000000000000000" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t, 4096)
+			if err := h.mgr.Close(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			inst := h.leftover("old", "test", "a", rev, true)
+			mutate(h, &inst)
+			h.be.add(inst)
+			h.start(t)
+			waitFor(t, "old removed", func() bool {
+				_, err := h.be.Inspect(context.Background(), "old")
+				return err != nil
+			})
+			if phase(h.mgr, "a") == "ready" {
+				t.Fatal("adopted a runtime with a different spec")
+			}
+			ensure(t, h.mgr, "a").Release()
+			if started, _ := h.be.counts(); started != 1 {
+				t.Fatalf("started %d, want a fresh runtime", started)
+			}
+		})
 	}
 }
