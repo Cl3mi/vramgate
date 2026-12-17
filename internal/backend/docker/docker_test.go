@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -75,14 +76,14 @@ func (e *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		_, _ = w.Write([]byte(`{"Id":"c1","Name":"/vramgate-m1","Config":{"Labels":` + string(labels) + `},
-			"State":{"Running":true},
+			"State":{"Running":true,"Pid":4242},
 			"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}}}`))
 	case r.Method == http.MethodPost && p == "/containers/c1/stop":
 		w.WriteHeader(http.StatusNoContent)
 	case r.Method == http.MethodDelete && p == "/containers/c1":
 		e.deleted = append(e.deleted, p)
 		w.WriteHeader(http.StatusNoContent)
-	case p == "/containers/gone/stop" || p == "/containers/gone":
+	case p == "/containers/gone/stop" || p == "/containers/gone" || p == "/containers/gone/json":
 		notFound(w)
 	case r.Method == http.MethodGet && p == "/containers/json":
 		e.filters = r.URL.Query().Get("filters")
@@ -281,5 +282,23 @@ func TestStartFailsFastWhenNotRunning(t *testing.T) {
 	}
 	if !reflect.DeepEqual(e.deleted, []string{"/containers/c1"}) {
 		t.Errorf("deleted = %v, want container removed", e.deleted)
+	}
+}
+
+func TestInspectReportsPIDAndNotFound(t *testing.T) {
+	_, c := newEngine(t)
+	b := New(c, "")
+	if _, err := b.Start(context.Background(), testSpec()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	inst, err := b.Inspect(context.Background(), "c1")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if inst.PID != 4242 || !inst.Running || inst.Endpoint != "http://127.0.0.1:49153" {
+		t.Fatalf("Inspect = %+v", inst)
+	}
+	if _, err := b.Inspect(context.Background(), "gone"); !errors.Is(err, backend.ErrNotFound) {
+		t.Fatalf("Inspect(gone) err = %v, want ErrNotFound", err)
 	}
 }

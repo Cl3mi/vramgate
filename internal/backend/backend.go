@@ -3,8 +3,12 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrNotFound means the container does not exist.
+var ErrNotFound = errors.New("container not found")
 
 // Mount is a host directory mounted into a runtime container. The Docker
 // backend accepts only read-only mounts; callers must confine Source to the
@@ -34,6 +38,9 @@ type Instance struct {
 	Labels   map[string]string
 	Running  bool
 	Endpoint string // base URL of the runtime, e.g. http://127.0.0.1:49153; empty when the container is not running
+	// PID is the host process id of the container's main process; 0 when not
+	// running or unknown (List does not report it, Inspect does).
+	PID int
 }
 
 // Backend starts and stops runtime containers.
@@ -44,6 +51,9 @@ type Backend interface {
 	// Remove stops the container (waiting up to grace) and deletes it.
 	// Removing a container that does not exist is not an error.
 	Remove(ctx context.Context, id string, grace time.Duration) error
+	// Inspect returns the current state of a container, or an error wrapping
+	// ErrNotFound if it does not exist.
+	Inspect(ctx context.Context, id string) (Instance, error)
 	// List returns the containers carrying all the given labels.
 	List(ctx context.Context, labels map[string]string) ([]Instance, error)
 	// Logs returns the last tail lines of the container's output.

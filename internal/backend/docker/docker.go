@@ -159,7 +159,7 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		b.cleanup(ctx, created.ID)
 		return backend.Instance{}, fmt.Errorf("start %s: %w", spec.Name, err)
 	}
-	inst, err := b.inspect(ctx, created.ID)
+	inst, err := b.Inspect(ctx, created.ID)
 	if err != nil {
 		b.cleanup(ctx, created.ID)
 		return backend.Instance{}, fmt.Errorf("start %s: %w", spec.Name, err)
@@ -195,18 +195,26 @@ type containerJSON struct {
 	} `json:"Config"`
 	State struct {
 		Running bool `json:"Running"`
+		Pid     int  `json:"Pid"`
 	} `json:"State"`
 	NetworkSettings struct {
 		Ports map[string][]portBinding `json:"Ports"`
 	} `json:"NetworkSettings"`
 }
 
-func (b *Backend) inspect(ctx context.Context, id string) (backend.Instance, error) {
+// Inspect returns the state of one container.
+func (b *Backend) Inspect(ctx context.Context, id string) (backend.Instance, error) {
 	var cj containerJSON
 	if err := b.c.do(ctx, http.MethodGet, "/containers/"+id+"/json", nil, nil, &cj); err != nil {
+		if isStatus(err, http.StatusNotFound) {
+			return backend.Instance{}, fmt.Errorf("inspect %s: %w", id, backend.ErrNotFound)
+		}
 		return backend.Instance{}, fmt.Errorf("inspect %s: %w", id, err)
 	}
 	inst := backend.Instance{ID: cj.ID, Name: strings.TrimPrefix(cj.Name, "/"), Labels: cj.Config.Labels, Running: cj.State.Running}
+	if cj.State.Running {
+		inst.PID = cj.State.Pid
+	}
 	port := cj.Config.Labels[portLabel]
 	hostPort := ""
 	for _, pb := range cj.NetworkSettings.Ports[port+"/tcp"] {

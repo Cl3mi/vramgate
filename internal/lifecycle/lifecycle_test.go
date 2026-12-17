@@ -90,6 +90,10 @@ func (b *fakeBackend) List(_ context.Context, labels map[string]string) ([]backe
 	return b.leftover, nil
 }
 
+func (b *fakeBackend) Inspect(_ context.Context, id string) (backend.Instance, error) {
+	return backend.Instance{ID: id, Running: true}, nil
+}
+
 func (b *fakeBackend) Logs(context.Context, string, int) (string, error) {
 	return "runtime log line", nil
 }
