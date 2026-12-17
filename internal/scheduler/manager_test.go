@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -491,5 +492,47 @@ func TestCloseAbortsLoadInProgress(t *testing.T) {
 	}
 	if err := <-errc; !errors.Is(err, proxy.ErrUnavailable) {
 		t.Fatalf("waiting request: %v", err)
+	}
+}
+
+func modalities(m *catalog.Model) {
+	if m.ID == "b" {
+		m.Modality = catalog.ModalityEmbed
+		return
+	}
+	m.Modality = catalog.ModalityChat
+}
+
+func TestSwapRejectsDifferentModality(t *testing.T) {
+	h := newHarness(t, 4096, modalities)
+	ensure(t, h.mgr, "chat").Release()
+	err := h.mgr.Swap(context.Background(), "chat", "a", "b")
+	if err == nil || !strings.Contains(err.Error(), "modalities") {
+		t.Fatalf("swap across modalities: %v", err)
+	}
+	if got := h.mgr.Status().Aliases["chat"]; got != "a" {
+		t.Fatalf("chat -> %s after a rejected swap, want a", got)
+	}
+	if phase(h.mgr, "b") != "idle" {
+		t.Fatalf("b phase = %s after a rejected swap", phase(h.mgr, "b"))
+	}
+}
+
+func TestStateAliasWithDifferentModalityIsIgnored(t *testing.T) {
+	h := newHarness(t, 4096, modalities)
+	if err := state.Save(h.state, state.File{Aliases: map[string]string{"chat": "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	var logs strings.Builder
+	h.cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	mgr, err := New(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.Status().Aliases["chat"]; got != "a" {
+		t.Fatalf("chat -> %s, want the catalog default a", got)
+	}
+	if !strings.Contains(logs.String(), "modality differs") {
+		t.Fatalf("no warning logged: %s", logs.String())
 	}
 }

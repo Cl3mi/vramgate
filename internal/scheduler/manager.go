@@ -160,9 +160,14 @@ func New(cfg Config) (*Manager, error) {
 		aliases[a] = id
 	}
 	for a, id := range st.Aliases {
-		_, known := cfg.Catalog.Aliases[a]
+		def, known := cfg.Catalog.Aliases[a]
 		if _, ok := cfg.Catalog.Get(id); !known || !ok {
 			cfg.Log.Warn("ignoring alias from state file", "alias", a, "model", id)
+			continue
+		}
+		if modalityDiffers(cfg.Catalog, def, id) {
+			cfg.Log.Warn("ignoring alias from state file: modality differs from the catalog default",
+				"alias", a, "model", id, "default", def)
 			continue
 		}
 		aliases[a] = id
@@ -345,7 +350,18 @@ func (m *Manager) Swap(ctx context.Context, alias, from, to string) error {
 	if !m.cfg.Store.Has(model) {
 		return fmt.Errorf("%s is not pulled: run `vramgate models pull %s`", to, to)
 	}
+	if modalityDiffers(m.cfg.Catalog, from, to) {
+		return fmt.Errorf("cannot swap %s to %s: they serve different modalities", from, to)
+	}
 	return m.call(ctx, Swap{Req: m.reqID(), Alias: alias, From: from, To: to})
+}
+
+// modalityDiffers reports whether models a and b are both in the catalog and
+// serve different modalities.
+func modalityDiffers(cat *catalog.Catalog, a, b string) bool {
+	ma, okA := cat.Get(a)
+	mb, okB := cat.Get(b)
+	return okA && okB && ma.Modality != mb.Modality
 }
 
 // Status returns the current snapshot.
