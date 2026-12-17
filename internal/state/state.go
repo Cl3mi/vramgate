@@ -108,10 +108,15 @@ func Save(path string, f File) error {
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("write state: %w", err)
 	}
+	// The rename has already taken effect: if the directory sync fails, the
+	// new state is in place but may not survive a power loss.
 	d, err := os.Open(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("sync state dir: %w", err)
 	}
 	defer d.Close()
-	return d.Sync()
+	if err := d.Sync(); err != nil {
+		return fmt.Errorf("sync state dir: %w", err)
+	}
+	return nil
 }
