@@ -1,0 +1,47 @@
+// Package backend abstracts the container platform that runs model runtimes.
+package backend
+
+import (
+	"context"
+	"time"
+)
+
+// Mount is a host directory mounted into a runtime container.
+type Mount struct {
+	Source   string
+	Target   string
+	ReadOnly bool
+}
+
+// Spec describes a runtime container to start.
+type Spec struct {
+	Name   string
+	Image  string
+	Cmd    []string
+	Env    []string
+	Labels map[string]string
+	Mounts []Mount
+	GPU    bool
+	Port   int // container port the runtime listens on
+}
+
+// Instance is a runtime container known to the backend.
+type Instance struct {
+	ID       string
+	Name     string
+	Labels   map[string]string
+	Running  bool
+	Endpoint string // base URL of the runtime, e.g. http://127.0.0.1:49153
+}
+
+// Backend starts and stops runtime containers.
+type Backend interface {
+	Start(ctx context.Context, spec Spec) (Instance, error)
+	// Remove stops the container (waiting up to grace) and deletes it.
+	// Removing a container that does not exist is not an error.
+	Remove(ctx context.Context, id string, grace time.Duration) error
+	// List returns the containers carrying all the given labels.
+	List(ctx context.Context, labels map[string]string) ([]Instance, error)
+	// Logs returns the last tail lines of the container's output.
+	Logs(ctx context.Context, id string, tail int) (string, error)
+}

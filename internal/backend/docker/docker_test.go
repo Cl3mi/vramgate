@@ -1,0 +1,219 @@
+package docker
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Cl3mi/vramgate/internal/backend"
+)
+
+var digest = "sha256:" + strings.Repeat("d", 64)
+
+// fakeEngine is a minimal Docker Engine API.
+type fakeEngine struct {
+	t       *testing.T
+	mu      sync.Mutex
+	images  map[string]bool
+	pulled  []string
+	created []createRequest
+	filters string
+}
+
+func newEngine(t *testing.T) (*fakeEngine, *Client) {
+	e := &fakeEngine{t: t, images: map[string]bool{}}
+	srv := httptest.NewServer(e)
+	t.Cleanup(srv.Close)
+	c, err := NewClient("tcp://" + strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, c
+}
+
+func notFound(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = w.Write([]byte(`{"message":"not found"}`))
+}
+
+func (e *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := strings.TrimPrefix(r.URL.Path, "/"+apiVersion)
+	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(p, "/images/") && strings.HasSuffix(p, "/json"):
+		if !e.images[strings.TrimSuffix(strings.TrimPrefix(p, "/images/"), "/json")] {
+			notFound(w)
+		}
+	case r.Method == http.MethodPost && p == "/images/create":
+		ref := r.URL.Query().Get("fromImage") + "@" + r.URL.Query().Get("tag")
+		e.pulled = append(e.pulled, ref)
+		e.images[ref] = true
+		_, _ = w.Write([]byte("{\"status\":\"Pulling\"}\n{\"status\":\"Done\"}\n"))
+	case r.Method == http.MethodPost && p == "/containers/create":
+		var req createRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			e.t.Errorf("decode create: %v", err)
+		}
+		e.created = append(e.created, req)
+		_, _ = w.Write([]byte(`{"Id":"c1"}`))
+	case r.Method == http.MethodPost && p == "/containers/c1/start":
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodGet && p == "/containers/c1/json":
+		labels, _ := json.Marshal(e.created[len(e.created)-1].Labels)
+		_, _ = w.Write([]byte(`{"Id":"c1","Name":"/vramgate-m1","Config":{"Labels":` + string(labels) + `},
+			"State":{"Running":true},
+			"NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"49153"}]}}}`))
+	case p == "/containers/gone/stop" || p == "/containers/gone":
+		notFound(w)
+	case r.Method == http.MethodGet && p == "/containers/json":
+		e.filters = r.URL.Query().Get("filters")
+		_, _ = w.Write([]byte(`[{"Id":"c1","Names":["/vramgate-m1"],"State":"running",
+			"Labels":{"vramgate.managed":"true","vramgate.port":"8080"},
+			"Ports":[{"IP":"127.0.0.1","PrivatePort":8080,"PublicPort":49153,"Type":"tcp"}]}]`))
+	case r.Method == http.MethodGet && p == "/containers/c1/logs":
+		for _, frame := range []struct {
+			stream byte
+			data   string
+		}{{1, "hello\n"}, {2, "oops\n"}} {
+			hdr := make([]byte, 8)
+			hdr[0] = frame.stream
+			binary.BigEndian.PutUint32(hdr[4:], uint32(len(frame.data)))
+			_, _ = w.Write(append(hdr, frame.data...))
+		}
+	default:
+		e.t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		notFound(w)
+	}
+}
+
+func testSpec() backend.Spec {
+	return backend.Spec{
+		Name:   "vramgate-m1",
+		Image:  "ghcr.io/org/img:tag@" + digest,
+		Cmd:    []string{"--model", "/models/w.gguf"},
+		Env:    []string{"HOME=/tmp"},
+		Labels: map[string]string{"vramgate.managed": "true"},
+		Mounts: []backend.Mount{{Source: "/store/m1", Target: "/models", ReadOnly: true}},
+		GPU:    true,
+		Port:   8080,
+	}
+}
+
+func TestStartPullsImageAndAppliesHardening(t *testing.T) {
+	e, c := newEngine(t)
+	inst, err := New(c, "").Start(context.Background(), testSpec())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if want := []string{"ghcr.io/org/img@" + digest}; !reflect.DeepEqual(e.pulled, want) {
+		t.Fatalf("pulled = %v, want %v", e.pulled, want)
+	}
+	req := e.created[0]
+	hc := req.HostConfig
+	switch {
+	case req.Image != "ghcr.io/org/img@"+digest:
+		t.Errorf("Image = %q, want canonical digest ref", req.Image)
+	case req.User != "65534:65534":
+		t.Errorf("User = %q", req.User)
+	case !hc.ReadonlyRootfs:
+		t.Error("root filesystem is writable")
+	case !reflect.DeepEqual(hc.CapDrop, []string{"ALL"}):
+		t.Errorf("CapDrop = %v", hc.CapDrop)
+	case !reflect.DeepEqual(hc.SecurityOpt, []string{"no-new-privileges:true"}):
+		t.Errorf("SecurityOpt = %v", hc.SecurityOpt)
+	case hc.Tmpfs["/tmp"] == "":
+		t.Error("no tmpfs on /tmp")
+	case hc.PidsLimit <= 0:
+		t.Error("no pids limit")
+	case !reflect.DeepEqual(hc.DeviceRequests, []deviceRequest{{Driver: "cdi", DeviceIDs: []string{"nvidia.com/gpu=all"}}}):
+		t.Errorf("DeviceRequests = %+v", hc.DeviceRequests)
+	case !reflect.DeepEqual(hc.PortBindings["8080/tcp"], []portBinding{{HostIP: "127.0.0.1"}}):
+		t.Errorf("PortBindings = %+v, want loopback only", hc.PortBindings)
+	case !reflect.DeepEqual(hc.Mounts, []mount{{Type: "bind", Source: "/store/m1", Target: "/models", ReadOnly: true}}):
+		t.Errorf("Mounts = %+v", hc.Mounts)
+	case req.Labels["vramgate.port"] != "8080" || req.Labels["vramgate.managed"] != "true":
+		t.Errorf("Labels = %v", req.Labels)
+	}
+	if inst.Endpoint != "http://127.0.0.1:49153" || inst.Name != "vramgate-m1" || !inst.Running {
+		t.Fatalf("instance = %+v", inst)
+	}
+}
+
+func TestStartOnNetworkUsesContainerName(t *testing.T) {
+	e, c := newEngine(t)
+	e.images["ghcr.io/org/img@"+digest] = true
+	inst, err := New(c, "vramgate_runtime").Start(context.Background(), testSpec())
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if len(e.pulled) != 0 {
+		t.Errorf("pulled %v although the image was present", e.pulled)
+	}
+	hc := e.created[0].HostConfig
+	if hc.NetworkMode != "vramgate_runtime" || hc.PortBindings != nil {
+		t.Errorf("NetworkMode = %q, PortBindings = %v", hc.NetworkMode, hc.PortBindings)
+	}
+	if inst.Endpoint != "http://vramgate-m1:8080" {
+		t.Errorf("Endpoint = %q", inst.Endpoint)
+	}
+}
+
+func TestRemoveIgnoresMissingContainer(t *testing.T) {
+	_, c := newEngine(t)
+	if err := New(c, "").Remove(context.Background(), "gone", 0); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+}
+
+func TestListFiltersByLabel(t *testing.T) {
+	e, c := newEngine(t)
+	insts, err := New(c, "").List(context.Background(), map[string]string{"vramgate.managed": "true"})
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	var f map[string][]string
+	if err := json.Unmarshal([]byte(e.filters), &f); err != nil || !reflect.DeepEqual(f["label"], []string{"vramgate.managed=true"}) {
+		t.Fatalf("filters = %q (%v)", e.filters, err)
+	}
+	if len(insts) != 1 || insts[0].Endpoint != "http://127.0.0.1:49153" || insts[0].Name != "vramgate-m1" || !insts[0].Running {
+		t.Fatalf("List = %+v", insts)
+	}
+}
+
+func TestLogsDemultiplexes(t *testing.T) {
+	_, c := newEngine(t)
+	logs, err := New(c, "").Logs(context.Background(), "c1", 10)
+	if err != nil || logs != "hello\noops\n" {
+		t.Fatalf("Logs = %q, %v", logs, err)
+	}
+}
+
+func TestSplitRef(t *testing.T) {
+	for ref, want := range map[string][2]string{
+		"ghcr.io/org/img:tag@" + digest: {"ghcr.io/org/img", digest},
+		"ghcr.io/org/img@" + digest:     {"ghcr.io/org/img", digest},
+		"localhost:5000/img:1.2":        {"localhost:5000/img", "1.2"},
+		"img":                           {"img", "latest"},
+	} {
+		repo, tag := splitRef(ref)
+		if repo != want[0] || tag != want[1] {
+			t.Errorf("splitRef(%q) = %q, %q; want %q, %q", ref, repo, tag, want[0], want[1])
+		}
+	}
+}
+
+func TestNewClientRejectsUnknownScheme(t *testing.T) {
+	if _, err := NewClient("ssh://host"); err == nil {
+		t.Fatal("NewClient accepted ssh://")
+	}
+	if _, err := NewClient("unix:///var/run/docker.sock"); err != nil {
+		t.Fatalf("NewClient(unix): %v", err)
+	}
+}
