@@ -8,12 +8,15 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/state"
 )
@@ -114,9 +117,13 @@ func TestAdminRoundTripAndAudit(t *testing.T) {
 	if len(events) != 3 {
 		t.Fatalf("audit events = %v", events)
 	}
+	wantUID := float64(os.Getuid())
+	if runtime.GOOS != "linux" {
+		wantUID = -1 // no SO_PEERCRED
+	}
 	for _, ev := range events {
-		if ev["actor_uid"] != float64(os.Getuid()) {
-			t.Errorf("actor_uid = %v, want %d", ev["actor_uid"], os.Getuid())
+		if ev["actor_uid"] != wantUID {
+			t.Errorf("actor_uid = %v, want %v", ev["actor_uid"], wantUID)
 		}
 	}
 
@@ -170,5 +177,78 @@ func TestClientReportsMissingServer(t *testing.T) {
 	cl := NewClient(filepath.Join(t.TempDir(), "none.sock"))
 	if _, err := cl.Status(context.Background()); err == nil || !strings.Contains(err.Error(), "vramgate serve") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestListenRefusesLiveSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "admin.sock")
+	live, err := Listen(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if _, err := Listen(context.Background(), path); err == nil || !strings.Contains(err.Error(), "another vramgate is running") {
+		t.Fatalf("err = %v", err)
+	}
+	// the first instance's socket must still be there and usable
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("live socket was removed: %v", err)
+	}
+	_ = conn.Close()
+}
+
+func TestAdminStatusCodes(t *testing.T) {
+	fc := &fakeController{}
+	cl, _, _ := serve(t, fc)
+	cases := []struct {
+		err  error
+		want int
+	}{
+		{fmt.Errorf("%w: zzz", scheduler.ErrUnknown), http.StatusNotFound},
+		{scheduler.ErrBusy, http.StatusConflict},
+		{errors.New("does not fit"), http.StatusConflict},
+		{fmt.Errorf("%w: a", scheduler.ErrFailed), http.StatusBadGateway},
+		{fmt.Errorf("%w: chat", scheduler.ErrSwapFailed), http.StatusBadGateway},
+		{proxy.ErrUnavailable, http.StatusServiceUnavailable},
+		{scheduler.ErrQueueFull, http.StatusServiceUnavailable},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout},
+	}
+	for _, tc := range cases {
+		fc.err = tc.err
+		err := cl.Deactivate(context.Background(), "a")
+		var ae *APIError
+		if !errors.As(err, &ae) || ae.Status != tc.want {
+			t.Errorf("%v: err = %v, want status %d", tc.err, err, tc.want)
+		}
+	}
+}
+
+func TestAdminBadBodyIsAudited(t *testing.T) {
+	fc := &fakeController{}
+	cl, logs, _ := serve(t, fc)
+	err := cl.do(context.Background(), http.MethodPost, "/v1/models/a/activate", map[string]string{"mode": "bogus"}, nil)
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest || !strings.Contains(ae.Message, "body must be") {
+		t.Fatalf("err = %v", err)
+	}
+	err = cl.do(context.Background(), http.MethodPost, "/v1/aliases/chat/swap", map[string]string{"from": "a"}, nil)
+	if !errors.As(err, &ae) || ae.Status != http.StatusBadRequest {
+		t.Fatalf("swap err = %v", err)
+	}
+	if len(fc.calls) != 0 {
+		t.Fatalf("controller called: %v", fc.calls)
+	}
+	if n := strings.Count(logs.String(), `"result":"error"`); n != 2 {
+		t.Fatalf("audit error events = %d, logs: %s", n, logs.String())
+	}
+}
+
+func TestAdminCancelledCallAuditedAsPending(t *testing.T) {
+	fc := &fakeController{err: context.DeadlineExceeded}
+	cl, logs, _ := serve(t, fc)
+	_ = cl.Swap(context.Background(), "chat", "a", "b")
+	if !strings.Contains(logs.String(), `"result":"pending"`) || strings.Contains(logs.String(), `"result":"error"`) {
+		t.Fatalf("logs: %s", logs.String())
 	}
 }

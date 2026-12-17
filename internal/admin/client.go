@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/url"
+	"syscall"
 
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/state"
@@ -18,7 +20,16 @@ import (
 // Client talks to the admin socket of a running vramgate.
 type Client struct {
 	http *http.Client
+	path string
 }
+
+// APIError is an error answer from the admin API.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string { return e.Message }
 
 // NewClient returns a client for the admin socket at path.
 func NewClient(path string) *Client {
@@ -28,7 +39,7 @@ func NewClient(path string) *Client {
 			return (&net.Dialer{}).DialContext(ctx, "unix", path)
 		},
 	}
-	return &Client{http: &http.Client{Transport: tr}}
+	return &Client{http: &http.Client{Transport: tr}, path: path}
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
@@ -46,7 +57,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("admin socket: %w (is `vramgate serve` running?)", err)
+		return c.dialError(err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -56,14 +67,30 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if resp.StatusCode != http.StatusOK {
 		var e errorBody
 		if json.Unmarshal(data, &e) == nil && e.Error != "" {
-			return errors.New(e.Error)
+			return &APIError{Status: resp.StatusCode, Message: e.Error}
 		}
-		return fmt.Errorf("admin API: %s", resp.Status)
+		return &APIError{Status: resp.StatusCode, Message: "admin API: " + resp.Status}
 	}
 	if out != nil {
 		return json.Unmarshal(data, out)
 	}
 	return nil
+}
+
+// dialError drops the url.Error wrapper (its URL is made up) and explains the
+// common socket failures.
+func (c *Client) dialError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return fmt.Errorf("permission denied on admin socket %s: add your user to group vramgate-admin", c.path)
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ECONNREFUSED):
+		return fmt.Errorf("admin socket: %w (is `vramgate serve` running?)", err)
+	}
+	return fmt.Errorf("admin socket: %w", err)
 }
 
 // Status returns the scheduler snapshot.

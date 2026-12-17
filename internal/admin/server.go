@@ -14,9 +14,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/audit"
+	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/state"
 )
@@ -39,6 +41,15 @@ func Listen(ctx context.Context, path string) (net.Listener, error) {
 		if fi.Mode().Type() != fs.ModeSocket {
 			return nil, fmt.Errorf("admin socket %s: exists and is not a socket", path)
 		}
+		// Only a stale socket (nobody listening) may be replaced.
+		conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
+		if err == nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("admin socket %s: another vramgate is running", path)
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, fmt.Errorf("admin socket %s: %w", path, err)
+		}
 		if err := os.Remove(path); err != nil {
 			return nil, fmt.Errorf("admin socket %s: %w", path, err)
 		}
@@ -54,6 +65,9 @@ func Listen(ctx context.Context, path string) (net.Listener, error) {
 	return ln, nil
 }
 
+// maxBody caps admin request bodies; they are a few bytes of JSON.
+const maxBody = 4 << 10
+
 type uidKey struct{}
 
 // NewServer returns the HTTP server for the admin socket.
@@ -61,6 +75,9 @@ func NewServer(c Controller, log *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           newHandler(c, log),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		// No WriteTimeout: Activate blocks for the whole model load.
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			return context.WithValue(ctx, uidKey{}, peerUID(conn))
 		},
@@ -95,8 +112,10 @@ func newHandler(c Controller, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/models/{id}/activate", func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("id")
 		var body activateBody
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || (body.Mode != state.Pinned && body.Mode != state.OnDemand) {
-			writeJSON(w, http.StatusBadRequest, errorBody{Error: `body must be {"mode": "pinned"|"on-demand"}`})
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&body); err != nil || (body.Mode != state.Pinned && body.Mode != state.OnDemand) {
+			bad := errors.New(`body must be {"mode": "pinned"|"on-demand"}`)
+			audit.Record(log, uid(r), "activate", id, bad)
+			writeJSON(w, http.StatusBadRequest, errorBody{Error: bad.Error()})
 			return
 		}
 		err := c.Activate(r.Context(), id, body.Mode)
@@ -112,8 +131,10 @@ func newHandler(c Controller, log *slog.Logger) http.Handler {
 	mux.HandleFunc("POST /v1/aliases/{alias}/swap", func(w http.ResponseWriter, r *http.Request) {
 		alias := r.PathValue("alias")
 		var body swapBody
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.From == "" || body.To == "" {
-			writeJSON(w, http.StatusBadRequest, errorBody{Error: `body must be {"from": "<id>", "to": "<id>"}`})
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&body); err != nil || body.From == "" || body.To == "" {
+			bad := errors.New(`body must be {"from": "<id>", "to": "<id>"}`)
+			audit.Record(log, uid(r), "swap", alias, bad)
+			writeJSON(w, http.StatusBadRequest, errorBody{Error: bad.Error()})
 			return
 		}
 		err := c.Swap(r.Context(), alias, body.From, body.To)
@@ -134,6 +155,10 @@ func writeResult(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusNotFound, errorBody{Error: err.Error()})
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		writeJSON(w, http.StatusGatewayTimeout, errorBody{Error: err.Error()})
+	case errors.Is(err, scheduler.ErrFailed), errors.Is(err, scheduler.ErrSwapFailed):
+		writeJSON(w, http.StatusBadGateway, errorBody{Error: err.Error()})
+	case errors.Is(err, proxy.ErrUnavailable), errors.Is(err, scheduler.ErrQueueFull):
+		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: err.Error()})
 	default:
 		writeJSON(w, http.StatusConflict, errorBody{Error: err.Error()})
 	}
