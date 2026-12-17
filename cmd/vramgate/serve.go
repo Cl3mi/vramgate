@@ -7,38 +7,100 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
+	"regexp"
+	"slices"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
+	"github.com/Cl3mi/vramgate/internal/admin"
 	"github.com/Cl3mi/vramgate/internal/backend/docker"
 	"github.com/Cl3mi/vramgate/internal/catalog"
-	"github.com/Cl3mi/vramgate/internal/lifecycle"
+	"github.com/Cl3mi/vramgate/internal/gpu"
 	"github.com/Cl3mi/vramgate/internal/proxy"
+	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/store"
 )
+
+var instancePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
+
+type serveFlags struct {
+	listen, dockerHost, network string
+	statePath, instance         string
+	gpu                         string
+	gpuIndex                    int
+	budgetMiB, marginMiB        int
+	drainTimeout, reconcile     time.Duration
+	admin                       adminFlags
+}
+
+func (f *serveFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&f.listen, "listen", "127.0.0.1:8090", "address of the OpenAI-compatible API")
+	fs.StringVar(&f.dockerHost, "docker-host", envOr("DOCKER_HOST", "unix:///var/run/docker.sock"), "Docker Engine API (unix:// or tcp://)")
+	fs.StringVar(&f.network, "runtime-network", "", "Docker network for runtimes; empty publishes runtime ports on 127.0.0.1 (development)")
+	fs.StringVar(&f.statePath, "state", "/var/lib/vramgate/state.json", "state file (model modes, aliases, learned VRAM)")
+	fs.StringVar(&f.instance, "instance", "default", "name of this vramgate; runtimes of other instances on the same Docker daemon are left alone")
+	fs.StringVar(&f.gpu, "gpu", "nvidia-smi", `how to read GPU memory: "nvidia-smi" or "none" (needs --vram-budget-mib)`)
+	fs.IntVar(&f.gpuIndex, "gpu-index", 0, "GPU to read with nvidia-smi")
+	fs.IntVar(&f.budgetMiB, "vram-budget-mib", 0, "VRAM the scheduler may reserve; 0 means GPU total minus --vram-margin-mib")
+	fs.IntVar(&f.marginMiB, "vram-margin-mib", 512, "VRAM kept free when the budget is derived from the GPU total")
+	fs.DurationVar(&f.drainTimeout, "drain-timeout", 2*time.Minute, "how long an unload waits for in-flight requests")
+	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
+	f.admin.register(fs)
+}
+
+// budget returns the VRAM budget and the GPU used to measure runtimes.
+func (f *serveFlags) budget(ctx context.Context) (int, gpu.GPU, error) {
+	var g gpu.GPU
+	switch f.gpu {
+	case "none":
+		if f.budgetMiB <= 0 {
+			return 0, nil, fmt.Errorf("%w: --gpu none needs --vram-budget-mib", errUsage)
+		}
+		return f.budgetMiB, nil, nil
+	case "nvidia-smi":
+		g = gpu.NvidiaSMI{Index: f.gpuIndex}
+	default:
+		return 0, nil, fmt.Errorf("%w: unknown --gpu %q", errUsage, f.gpu)
+	}
+	total, err := g.TotalMiB(ctx)
+	if err != nil {
+		return 0, nil, err
+	}
+	budget := f.budgetMiB
+	if budget <= 0 {
+		budget = total - f.marginMiB
+	}
+	if budget <= 0 || budget > total {
+		return 0, nil, fmt.Errorf("VRAM budget %d MiB is outside the GPU's %d MiB", budget, total)
+	}
+	return budget, g, nil
+}
 
 func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	var sf storeFlags
 	sf.register(fs)
-	listen := fs.String("listen", "127.0.0.1:8090", "address of the OpenAI-compatible API")
-	dockerHost := fs.String("docker-host", envOr("DOCKER_HOST", "unix:///var/run/docker.sock"), "Docker Engine API (unix:// or tcp://)")
-	network := fs.String("runtime-network", "", "Docker network for runtimes; empty publishes runtime ports on 127.0.0.1 (development)")
+	var f serveFlags
+	f.register(fs)
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if err := noArgs(fs); err != nil {
 		return err
 	}
+	if !instancePattern.MatchString(f.instance) {
+		return fmt.Errorf("%w: --instance must match %s", errUsage, instancePattern)
+	}
 	cat, err := catalog.Load(sf.catalog)
 	if err != nil {
 		return err
 	}
-	dc, err := docker.NewClient(*dockerHost)
+	dc, err := docker.NewClient(f.dockerHost)
 	if err != nil {
 		return err
 	}
@@ -46,34 +108,53 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	st := store.New(storeDir)
 	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
 	if err := validateCatalog(cat, adapters); err != nil {
 		return err
 	}
-	// Bind first: a second instance on the same port must fail before it
-	// touches the first instance's containers in Cleanup.
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", *listen)
+	budget, g, err := f.budget(ctx)
 	if err != nil {
 		return err
 	}
-	mgr := lifecycle.New(cat, st, docker.New(dc, *network), adapters, log)
-	if err := mgr.Cleanup(ctx); err != nil {
+	// Bind first: a second instance on the same port must fail before it
+	// touches the runtimes of the first.
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", f.listen)
+	if err != nil {
+		return err
+	}
+	adminLn, err := admin.Listen(ctx, f.admin.socket)
+	if err != nil {
 		_ = ln.Close()
+		return err
+	}
+	mgr, err := scheduler.New(scheduler.Config{
+		Catalog: cat, Store: store.New(storeDir), Backend: docker.New(dc, f.network), Adapters: adapters,
+		GPU: g, BudgetMiB: budget, StatePath: f.statePath, Instance: f.instance,
+		DrainTimeout: f.drainTimeout, ReconcileInterval: f.reconcile, Log: log,
+	})
+	if err == nil {
+		err = mgr.Start(ctx)
+	}
+	if err != nil {
+		_ = ln.Close()
+		_ = adminLn.Close()
 		return err
 	}
 
 	srv := &http.Server{
-		Addr:              *listen,
-		Handler:           newMux(proxy.New(mgr, log), modelsHandler(cat, st)),
+		Addr:              f.listen,
+		Handler:           newMux(proxy.New(mgr, log), modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: responses stream for as long as the model generates;
 		// per-model request timeouts bound them instead.
 	}
-	errc := make(chan error, 1)
+	adminSrv := admin.NewServer(mgr, log)
+	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ln) }()
-	log.Info("serving", "addr", ln.Addr().String(), "models", len(cat.Models))
+	go func() { errc <- adminSrv.Serve(adminLn) }()
+	log.Info("serving", "addr", ln.Addr().String(), "admin_socket", f.admin.socket, "models", len(cat.Models),
+		"vram_budget_mib", budget, "instance", f.instance)
 
 	var serveErr error
 	select {
@@ -85,13 +166,15 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 			serveErr = err
 		}
 	}
-	log.Info("shutting down")
+	log.Info("shutting down; loaded runtimes keep running and are adopted at the next start")
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("http shutdown", "err", err)
 	}
 	cancel()
-	// Separate budget: a slow HTTP drain must not starve the container removal.
+	// Admin calls such as a swap can take minutes; do not wait for them.
+	_ = adminSrv.Close()
+	// Separate budget: a slow HTTP drain must not starve the scheduler stop.
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelClose()
 	if err := mgr.Close(closeCtx); err != nil {
@@ -130,8 +213,9 @@ func validateCatalog(cat *catalog.Catalog, reg adapter.Registry) error {
 	return nil
 }
 
-// modelsHandler answers GET /v1/models with the models that are pulled.
-func modelsHandler(cat *catalog.Catalog, st *store.Store) http.HandlerFunc {
+// modelsHandler answers GET /v1/models with the pulled models and the
+// aliases that point at them.
+func modelsHandler(cat *catalog.Catalog, st *store.Store, aliases func() map[string]string) http.HandlerFunc {
 	type model struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
@@ -143,16 +227,23 @@ func modelsHandler(cat *catalog.Catalog, st *store.Store) http.HandlerFunc {
 			Object string  `json:"object"`
 			Data   []model `json:"data"`
 		}{Object: "list", Data: []model{}}
+		created := map[string]int64{}
 		for _, m := range cat.Models {
 			man, err := st.Manifest(m)
 			if err != nil {
 				continue
 			}
-			var created int64
+			created[m.ID] = 0
 			if !man.PulledAt.IsZero() {
-				created = man.PulledAt.Unix()
+				created[m.ID] = man.PulledAt.Unix()
 			}
-			resp.Data = append(resp.Data, model{ID: m.ID, Object: "model", Created: created, OwnedBy: "vramgate"})
+			resp.Data = append(resp.Data, model{ID: m.ID, Object: "model", Created: created[m.ID], OwnedBy: "vramgate"})
+		}
+		al := aliases()
+		for _, a := range slices.Sorted(maps.Keys(al)) {
+			if c, ok := created[al[a]]; ok {
+				resp.Data = append(resp.Data, model{ID: a, Object: "model", Created: c, OwnedBy: "vramgate"})
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)

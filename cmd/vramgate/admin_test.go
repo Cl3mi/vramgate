@@ -1,0 +1,99 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Cl3mi/vramgate/internal/admin"
+	"github.com/Cl3mi/vramgate/internal/scheduler"
+	"github.com/Cl3mi/vramgate/internal/state"
+)
+
+type fakeController struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (f *fakeController) add(s string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, s)
+	return nil
+}
+
+func (f *fakeController) Status() scheduler.Snapshot {
+	return scheduler.Snapshot{BudgetMiB: 5632, Aliases: map[string]string{"chat": "a"}, Models: []scheduler.ModelStatus{
+		{ID: "a", Mode: state.Pinned, Phase: "ready", ReservedMiB: 1024, NeedMiB: 1024, LearnedMiB: 900},
+		{ID: "b", Mode: state.OnDemand, Phase: "idle", NeedMiB: 2048},
+	}}
+}
+
+func (f *fakeController) Activate(_ context.Context, id string, mode state.Mode) error {
+	return f.add("activate " + id + " " + string(mode))
+}
+func (f *fakeController) Deactivate(_ context.Context, id string) error {
+	return f.add("deactivate " + id)
+}
+func (f *fakeController) Swap(_ context.Context, alias, from, to string) error {
+	return f.add("swap " + alias + " " + from + " " + to)
+}
+
+func adminServer(t *testing.T) (*fakeController, string) {
+	t.Helper()
+	sock := filepath.Join(t.TempDir(), "admin.sock")
+	ln, err := admin.Listen(context.Background(), sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeController{}
+	srv := admin.NewServer(fc, discard)
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return fc, sock
+}
+
+func TestAdminCommands(t *testing.T) {
+	fc, sock := adminServer(t)
+	runOK := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := run(context.Background(), func() {}, args, &out, discard); err != nil {
+			t.Fatalf("run(%v): %v", args, err)
+		}
+		return out.String()
+	}
+	out := runOK("models", "status", "--admin-socket", sock)
+	for _, want := range []string{"MODEL", "pinned", "ready", "VRAM reserved 1024 of 5632 MiB", "alias chat -> a"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+	runOK("models", "activate", "--admin-socket", sock, "a")
+	runOK("models", "activate", "--admin-socket", sock, "--on-demand", "b")
+	runOK("models", "swap", "--admin-socket", sock, "chat", "a", "b")
+	runOK("models", "deactivate", "--admin-socket", sock, "--all")
+	want := "activate a pinned|activate b on-demand|swap chat a b|deactivate a|deactivate b"
+	if got := strings.Join(fc.calls, "|"); got != want {
+		t.Fatalf("calls = %s, want %s", got, want)
+	}
+}
+
+func TestServeBudget(t *testing.T) {
+	f := serveFlags{gpu: "none", budgetMiB: 4096}
+	if b, g, err := f.budget(context.Background()); err != nil || b != 4096 || g != nil {
+		t.Fatalf("budget = %d, %v, %v", b, g, err)
+	}
+	f.budgetMiB = 0
+	if _, _, err := f.budget(context.Background()); !errors.Is(err, errUsage) {
+		t.Fatalf("--gpu none without budget: %v", err)
+	}
+	f.gpu = "nvml"
+	if _, _, err := f.budget(context.Background()); !errors.Is(err, errUsage) {
+		t.Fatalf("unknown --gpu: %v", err)
+	}
+}

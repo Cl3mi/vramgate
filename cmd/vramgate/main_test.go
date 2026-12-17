@@ -83,7 +83,7 @@ func TestModelsHandlerListsPulledModels(t *testing.T) {
 	st := store.New(t.TempDir())
 	get := func() []string {
 		rec := httptest.NewRecorder()
-		modelsHandler(cat, st)(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+		modelsHandler(cat, st, func() map[string]string { return map[string]string{"chat": "qwen-chat"} })(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
 		var resp struct {
 			Object string `json:"object"`
 			Data   []struct {
@@ -114,8 +114,8 @@ func TestModelsHandlerListsPulledModels(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(st.Dir(m), "manifest.json"), data, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if ids := get(); len(ids) != 1 || ids[0] != "qwen-chat" {
-		t.Fatalf("ids = %v, want [qwen-chat]", ids)
+	if ids := get(); len(ids) != 2 || ids[0] != "qwen-chat" || ids[1] != "chat" {
+		t.Fatalf("ids = %v, want [qwen-chat chat]", ids)
 	}
 }
 
@@ -147,6 +147,13 @@ func TestRunRejectsBadArguments(t *testing.T) {
 		{"models", "pull", "qwen-chat", "--all"},
 		{"models", "pull", "--all", "qwen-chat"},
 		{"models", "pull", "--catalog", cat, "--store", t.TempDir(), "qwen-chat", "--all"},
+		{"models", "swap", "chat", "a"},
+		{"models", "activate"},
+		{"models", "activate", "a", "--on-demand"},
+		{"models", "deactivate"},
+		{"models", "deactivate", "--all", "a"},
+		{"models", "status", "extra"},
+		{"serve", "--instance", "Bad_Name", "--catalog", cat},
 	}
 	for _, args := range cases {
 		err := run(context.Background(), func() {}, args, &bytes.Buffer{}, discard)

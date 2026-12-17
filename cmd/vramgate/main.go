@@ -20,10 +20,14 @@ var version = "dev"
 const usage = `usage: vramgate <command> [flags]
 
 commands:
-  serve          run the gateway
-  models pull    download and verify model weights into the local store
-  models list    show catalog models and whether they are pulled
-  version        print the version
+  serve              run the gateway
+  models pull        download and verify model weights into the local store
+  models list        show catalog models and whether they are pulled
+  models status      show what the running gateway has loaded (admin socket)
+  models activate    pin models, or make them on-demand with --on-demand
+  models deactivate  stop serving models and unload them (--all: every model)
+  models swap        point an alias at another model: swap <alias> <from> <to>
+  version            print the version
 
 Run "vramgate <command> -h" for the flags of a command.
 `
@@ -96,6 +100,14 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 			return cmdModelsPull(ctx, args[2:], out, log)
 		case "list":
 			return cmdModelsList(args[2:], out)
+		case "status":
+			return cmdModelsStatus(ctx, args[2:], out)
+		case "activate":
+			return cmdModelsActivate(ctx, args[2:], out)
+		case "deactivate":
+			return cmdModelsDeactivate(ctx, args[2:], out)
+		case "swap":
+			return cmdModelsSwap(ctx, args[2:], out)
 		}
 	case "version":
 		fmt.Fprintln(out, version)
