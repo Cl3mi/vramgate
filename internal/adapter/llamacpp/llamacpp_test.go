@@ -74,3 +74,33 @@ func TestReady(t *testing.T) {
 		t.Fatal("Ready = false after loading")
 	}
 }
+
+func TestContainerSpecRejectsReservedArgs(t *testing.T) {
+	for _, arg := range []string{"--port", "--port=9000", "--hf-repo=x/y", "-hf", "--model-url=http://x", "-m"} {
+		m := model("m.gguf")
+		m.Args = []string{arg, "9000"}
+		if _, err := (Adapter{}).ContainerSpec(m, "/d"); err == nil {
+			t.Errorf("arg %q: no error", arg)
+		}
+	}
+	m := model("m.gguf")
+	m.Args = []string{"--ctx-size", "2048", "--flash-attn=on"}
+	if _, err := (Adapter{}).ContainerSpec(m, "/d"); err != nil {
+		t.Errorf("allowed args rejected: %v", err)
+	}
+}
+
+func TestContainerSpecModelPath(t *testing.T) {
+	for _, bad := range []string{"../x.gguf", "/abs.gguf", "a/../b.gguf", `a\b.gguf`} {
+		if _, err := (Adapter{}).ContainerSpec(model(bad), "/d"); err == nil {
+			t.Errorf("path %q: no error", bad)
+		}
+	}
+	spec, err := Adapter{}.ContainerSpec(model("Q4_K_M/model.gguf"), "/d")
+	if err != nil {
+		t.Fatalf("subdirectory: %v", err)
+	}
+	if spec.Cmd[1] != "/models/Q4_K_M/model.gguf" {
+		t.Errorf("model arg = %q", spec.Cmd[1])
+	}
+}

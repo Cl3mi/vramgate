@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,17 +20,33 @@ const (
 	modelsDir = "/models"
 )
 
+// reserved are flags the catalog must not set: llama-server is last-wins, so
+// they would override vramgate's settings, and the download flags would bypass
+// the verified model store.
+var reserved = map[string]bool{
+	"-m": true, "--model": true, "--host": true, "--port": true,
+	"-mu": true, "--model-url": true, "-hf": true, "-hfr": true, "--hf-repo": true,
+	"-hff": true, "--hf-file": true, "-mmu": true, "--mmproj-url": true,
+	"-dr": true, "--docker-repo": true,
+}
+
 // Adapter is the llama.cpp server adapter.
 type Adapter struct{}
 
 var _ adapter.Adapter = Adapter{}
 
 // ContainerSpec starts llama-server with every layer offloaded to the GPU.
-// Catalog args are appended, so they can override the defaults.
+// Catalog args are appended, but flags that vramgate sets or that make
+// llama-server fetch weights itself are rejected.
 func (Adapter) ContainerSpec(m catalog.Model, modelDir string) (backend.Spec, error) {
 	gguf, err := modelFile(m.Source.Include)
 	if err != nil {
 		return backend.Spec{}, fmt.Errorf("model %s: %w", m.ID, err)
+	}
+	for _, a := range m.Args {
+		if name, _, _ := strings.Cut(a, "="); reserved[name] {
+			return backend.Spec{}, fmt.Errorf("model %s: arg %q is set by vramgate", m.ID, a)
+		}
 	}
 	cmd := []string{
 		"--model", path.Join(modelsDir, gguf),
@@ -64,6 +81,9 @@ func modelFile(include []string) (string, error) {
 	}
 	if len(found) != 1 || strings.ContainsAny(found[0], "*?[") {
 		return "", fmt.Errorf("llamacpp needs exactly one literal .gguf file in source.include, got %v", found)
+	}
+	if f := found[0]; strings.HasPrefix(f, "/") || strings.Contains(f, `\`) || slices.Contains(strings.Split(f, "/"), "..") {
+		return "", fmt.Errorf("unsafe model path %q", f)
 	}
 	return found[0], nil
 }
