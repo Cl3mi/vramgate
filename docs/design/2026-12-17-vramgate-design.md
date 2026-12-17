@@ -117,8 +117,9 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
    - `id`, `modality` (`chat | embed | rerank | asr | ocr`), `runtime` (`vllm | llamacpp | tei | speaches`)
    - runtime image **pinned by digest**
    - Hugging Face repo **pinned to a commit SHA**, plus an optional file include list
-   - `vram_estimate_mib`, runtime args, per-model `load_timeout`, `request_timeout`, `max_queue`
+   - `vram_estimate_mib`, runtime args, per-model `load_timeout`, `request_timeout`, `max_queue`, `queue_timeout` (default `load_timeout` + 1m, must be >= `load_timeout`)
    - `allow_pickle` (default `false`)
+   - top-level `aliases`: role name to model id (for example `chat`), the defaults for the alias mapping (§4.3). An alias name must be a valid id, must not shadow a model id and must name a catalog model.
 2. **Model store** (`/var/lib/vramgate/models/<id>@<revision>/`, on local NVMe). Verified weights plus a `manifest.json` (file list, SHA-256, size, pull time). Runtimes mount their model directory **read-only**.
 3. **Active set** (`/var/lib/vramgate/state.json`, written atomically: temp file + fsync + rename). Holds the desired state of each model and the alias mapping. A restart restores it.
 
@@ -279,7 +280,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 
 ## 8. Reliability
 
-- **Reconciler:** a control loop compares the desired state (`state.json`) with the actual state (Docker containers labelled `vramgate.managed=true`, `vramgate.model=<id>`, `vramgate.revision=<rev>`). On startup it **adopts** healthy running runtimes rather than restarting them, so an orchestrator restart does not interrupt inference.
+- **Reconciler:** a control loop compares the desired state (`state.json`) with the actual state (Docker containers labelled `vramgate.managed=true`, `vramgate.model=<id>`, `vramgate.revision=<rev>`, `vramgate.spec=<hash>`). On startup it **adopts** healthy running runtimes rather than restarting them, so an orchestrator restart does not interrupt inference. The `spec` label is a hash of the container spec (image, args, env, mounts, port); a runtime whose spec no longer matches the catalog is removed and reloaded when next needed, not adopted.
 - **Runtime crash:** the reconciler restarts the runtime with exponential backoff, and only that model returns `503`. The circuit breaker opens after N failures in a window, and the model moves to `failed`.
 - **Load failure / OOM:** the reservation is released, the model is marked `failed(reason)`, and stderr from the container's last lines goes into the audit or log event.
 - **Health:**
