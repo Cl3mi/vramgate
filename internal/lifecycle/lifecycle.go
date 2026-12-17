@@ -1,0 +1,217 @@
+// Package lifecycle starts model runtimes on demand. This version runs at most
+// one model at a time: a request for another model replaces the running one.
+// The VRAM scheduler (milestone M2) replaces this policy.
+package lifecycle
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/backend"
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/proxy"
+	"github.com/Cl3mi/vramgate/internal/store"
+)
+
+// Labels on every runtime container vramgate manages.
+const (
+	LabelManaged  = "vramgate.managed"
+	LabelModel    = "vramgate.model"
+	LabelRevision = "vramgate.revision"
+)
+
+const stopGrace = 10 * time.Second
+
+// Manager loads models on demand.
+type Manager struct {
+	cat      *catalog.Catalog
+	store    *store.Store
+	backend  backend.Backend
+	adapters adapter.Registry
+	log      *slog.Logger
+	health   *http.Client
+	poll     time.Duration
+
+	// lock is a one-slot semaphore instead of a sync.Mutex so that a request
+	// waiting behind a running load can give up when its client goes away.
+	lock    chan struct{}
+	current *running
+}
+
+type running struct {
+	model catalog.Model
+	inst  backend.Instance
+}
+
+var _ proxy.Resolver = (*Manager)(nil)
+
+// New returns a Manager.
+func New(cat *catalog.Catalog, st *store.Store, be backend.Backend, adapters adapter.Registry, log *slog.Logger) *Manager {
+	return &Manager{
+		cat:      cat,
+		store:    st,
+		backend:  be,
+		adapters: adapters,
+		log:      log,
+		health:   &http.Client{Timeout: 2 * time.Second, Transport: proxy.DirectTransport()},
+		poll:     500 * time.Millisecond,
+		lock:     make(chan struct{}, 1),
+	}
+}
+
+func (m *Manager) acquire(ctx context.Context) error {
+	// Prefer a free lock even if ctx is already done: the load then still
+	// happens and the next request finds the model ready.
+	select {
+	case m.lock <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case m.lock <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) release() { <-m.lock }
+
+// Cleanup removes runtime containers left behind by a previous run.
+func (m *Manager) Cleanup(ctx context.Context) error {
+	insts, err := m.backend.List(ctx, map[string]string{LabelManaged: "true"})
+	if err != nil {
+		return fmt.Errorf("list leftover runtimes: %w", err)
+	}
+	for _, inst := range insts {
+		m.log.Info("removing leftover runtime", "container", inst.Name)
+		if err := m.backend.Remove(ctx, inst.ID, stopGrace); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Ensure makes the model ready and returns where it is served.
+func (m *Manager) Ensure(ctx context.Context, id string) (proxy.Target, error) {
+	model, ok := m.cat.Get(id)
+	if !ok {
+		return proxy.Target{}, fmt.Errorf("%w: %q", proxy.ErrUnknownModel, id)
+	}
+	if !m.store.Has(model) {
+		return proxy.Target{}, fmt.Errorf("%w: run `vramgate models pull %s`", proxy.ErrModelNotPulled, id)
+	}
+	if err := m.acquire(ctx); err != nil {
+		return proxy.Target{}, err
+	}
+	defer m.release()
+	if m.current == nil || m.current.model.ID != id {
+		if err := m.replaceLocked(ctx, model); err != nil {
+			return proxy.Target{}, err
+		}
+	}
+	// The load above is not aborted by a departed client, so the model stays
+	// loaded for the next request, but this caller gets no target.
+	if err := ctx.Err(); err != nil {
+		return proxy.Target{}, err
+	}
+	return proxy.Target{Endpoint: m.current.inst.Endpoint, Timeout: model.RequestTimeout}, nil
+}
+
+func (m *Manager) replaceLocked(ctx context.Context, model catalog.Model) error {
+	// The load outlives the request that triggered it; otherwise an impatient
+	// client would abort a load that other requests are waiting for.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), model.LoadTimeout)
+	defer cancel()
+	if m.current != nil {
+		m.log.Info("unloading model", "model", m.current.model.ID, "replaced_by", model.ID)
+		if err := m.backend.Remove(ctx, m.current.inst.ID, stopGrace); err != nil {
+			m.log.Error("unload failed", "model", m.current.model.ID, "err", err)
+			return fmt.Errorf("%w: could not unload %s", proxy.ErrUnavailable, m.current.model.ID)
+		}
+		m.current = nil
+	}
+	inst, err := m.start(ctx, model)
+	if err != nil {
+		return err
+	}
+	m.current = &running{model: model, inst: inst}
+	return nil
+}
+
+func (m *Manager) start(ctx context.Context, model catalog.Model) (backend.Instance, error) {
+	ad, err := m.adapters.For(model)
+	if err != nil {
+		return backend.Instance{}, err
+	}
+	spec, err := ad.ContainerSpec(model, m.store.Dir(model))
+	if err != nil {
+		return backend.Instance{}, err
+	}
+	spec.Name = "vramgate-" + model.ID
+	spec.Labels = map[string]string{LabelManaged: "true", LabelModel: model.ID, LabelRevision: model.Source.Revision}
+
+	// A leftover container of the same name (crash, lost create response)
+	// would make the create fail with a name conflict. Best effort.
+	if err := m.backend.Remove(ctx, spec.Name, 0); err != nil {
+		m.log.Warn("removing stale runtime before start", "model", model.ID, "err", err)
+	}
+
+	began := time.Now()
+	m.log.Info("loading model", "model", model.ID, "image", model.Image)
+	inst, err := m.backend.Start(ctx, spec)
+	if err != nil {
+		m.log.Error("runtime failed to start", "model", model.ID, "err", err)
+		return backend.Instance{}, fmt.Errorf("%w: %s failed to start", proxy.ErrUnavailable, model.ID)
+	}
+	if err := m.waitReady(ctx, ad, inst); err != nil {
+		cleanup, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancelCleanup()
+		logs, _ := m.backend.Logs(cleanup, inst.ID, 30)
+		m.log.Error("model did not become ready", "model", model.ID, "endpoint", inst.Endpoint,
+			"elapsed", time.Since(began).Round(time.Millisecond).String(), "err", err, "runtime_logs", logs)
+		if rmErr := m.backend.Remove(cleanup, inst.ID, 0); rmErr != nil {
+			m.log.Error("removing failed runtime", "model", model.ID, "err", rmErr)
+		}
+		return backend.Instance{}, fmt.Errorf("%w: %s did not become ready", proxy.ErrUnavailable, model.ID)
+	}
+	m.log.Info("model ready", "model", model.ID, "load_seconds", time.Since(began).Seconds())
+	return inst, nil
+}
+
+func (m *Manager) waitReady(ctx context.Context, ad adapter.Adapter, inst backend.Instance) error {
+	if inst.Endpoint == "" {
+		return errors.New("runtime has no reachable endpoint")
+	}
+	tick := time.NewTicker(m.poll)
+	defer tick.Stop()
+	for {
+		if ad.Ready(ctx, m.health, inst.Endpoint) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+// Close unloads the running model.
+func (m *Manager) Close(ctx context.Context) error {
+	if err := m.acquire(ctx); err != nil {
+		return err
+	}
+	defer m.release()
+	if m.current == nil {
+		return nil
+	}
+	err := m.backend.Remove(ctx, m.current.inst.ID, stopGrace)
+	m.current = nil
+	return err
+}
