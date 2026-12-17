@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"sync"
@@ -244,7 +245,7 @@ func (m *Manager) Ensure(ctx context.Context, name string) (proxy.Target, error)
 	if !m.cfg.Store.Has(model) {
 		return proxy.Target{}, fmt.Errorf("%w: run `vramgate models pull %s`", proxy.ErrModelNotPulled, id)
 	}
-	req := ReqID(m.nextReq.Add(1))
+	req := m.reqID()
 	reply := make(chan result, 1)
 	if !m.post(msg{ev: Request{Req: req, Name: name}, reply: reply}) {
 		return proxy.Target{}, errShuttingDown
@@ -365,7 +366,11 @@ func modalityDiffers(cat *catalog.Catalog, a, b string) bool {
 }
 
 // Status returns the current snapshot.
-func (m *Manager) Status() Snapshot { return *m.snap.Load() }
+func (m *Manager) Status() Snapshot {
+	s := *m.snap.Load()
+	s.Aliases = maps.Clone(s.Aliases)
+	return s
+}
 
 // Close stops the scheduler. Loaded runtimes keep running and are adopted
 // by the next Start; loads in progress are aborted and their runtimes
@@ -466,14 +471,15 @@ func (m *Manager) handle(ms msg) {
 	}
 }
 
-// apply runs ev through the core and carries out the resulting actions.
-// Actions can produce follow-up events, which are applied in turn.
+// setInst records the runtime instance of a model.
 func (m *Manager) setInst(id string, inst backend.Instance) {
 	m.epoch++
 	m.insts[id] = inst
 	m.instEpoch[id] = m.epoch
 }
 
+// apply runs ev through the core and carries out the resulting actions.
+// Actions can produce follow-up events, which are applied in turn.
 func (m *Manager) apply(ev Event) {
 	queue := []Event{ev}
 	for len(queue) > 0 {
@@ -523,6 +529,10 @@ func (m *Manager) execute(a Action) Event {
 			return msg{ev: Loaded{Model: a.Model, Err: err, MeasuredMiB: measured}, inst: inst}
 		})
 	case Unload:
+		if m.closing.Load() {
+			// Runtimes outlive Close; the next Start adopts them.
+			return Unloaded{Model: a.Model, Err: errShuttingDown}
+		}
 		inst, ok := m.insts[a.Model]
 		m.background(func() msg {
 			var err error

@@ -183,7 +183,7 @@ func newHarness(t *testing.T, budget int, opts ...func(*catalog.Model)) *harness
 	h.cfg = Config{
 		Catalog: cat, Store: st, Backend: h.be, Adapters: adapter.Registry{"fake": h.ad}, GPU: h.gpu,
 		BudgetMiB: budget, StatePath: h.state, Instance: "test",
-		DrainTimeout: time.Second, ReconcileInterval: 20 * time.Millisecond,
+		DrainTimeout: 100 * time.Millisecond, ReconcileInterval: 20 * time.Millisecond,
 	}
 	h.start(t)
 	return h
@@ -230,6 +230,15 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+func status(mgr *Manager, id string) ModelStatus {
+	for _, m := range mgr.Status().Models {
+		if m.ID == id {
+			return m
+		}
+	}
+	return ModelStatus{}
 }
 
 func phase(mgr *Manager, id string) string {
@@ -300,7 +309,7 @@ func TestBusyModelIsEvictedOnlyAfterRelease(t *testing.T) {
 		}
 		got <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
+	waitFor(t, "b queued", func() bool { return status(h.mgr, "b").Queued == 1 })
 	if _, removed := h.be.counts(); removed != 0 {
 		t.Fatal("a was removed while a request was in flight")
 	}
@@ -313,14 +322,13 @@ func TestBusyModelIsEvictedOnlyAfterRelease(t *testing.T) {
 	}
 }
 
-func TestCancelledRequestDoesNotTriggerLoad(t *testing.T) {
+func TestEnsureWithCancelledContextReturnsEarly(t *testing.T) {
 	h := newHarness(t, 4096)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := h.mgr.Ensure(ctx, "a"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
-	time.Sleep(30 * time.Millisecond)
 	if started, _ := h.be.counts(); started != 0 {
 		t.Fatalf("started %d runtimes for a cancelled request", started)
 	}
@@ -347,27 +355,24 @@ func TestLoadContinuesWhenWaiterLeaves(t *testing.T) {
 func TestQueueFullAndQueueTimeout(t *testing.T) {
 	h := newHarness(t, 4096, func(m *catalog.Model) {
 		m.LoadTimeout = 5 * time.Second
-		m.QueueTimeout = 200 * time.Millisecond
+		m.QueueTimeout = time.Second
 	})
 	h.be.block = make(chan struct{})
 	defer close(h.be.block)
 	errs := make(chan error, 5)
-	for range 5 {
-		go func() { _, err := h.mgr.Ensure(context.Background(), "a"); errs <- err }()
+	post := func() { go func() { _, err := h.mgr.Ensure(context.Background(), "a"); errs <- err }() }
+	for range 4 {
+		post()
 	}
-	var full, timeout int
-	for range 5 {
-		switch err := <-errs; {
-		case errors.Is(err, proxy.ErrQueueFull):
-			full++
-		case errors.Is(err, context.DeadlineExceeded):
-			timeout++
-		default:
-			t.Errorf("unexpected err %v", err)
+	waitFor(t, "4 queued", func() bool { return status(h.mgr, "a").Queued == 4 })
+	post()
+	if err := <-errs; !errors.Is(err, proxy.ErrQueueFull) {
+		t.Fatalf("fifth request: %v, want queue full", err)
+	}
+	for range 4 {
+		if err := <-errs; !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("queued request: %v, want deadline exceeded", err)
 		}
-	}
-	if full != 1 || timeout != 4 {
-		t.Fatalf("queue full %d, timed out %d; want 1 and 4", full, timeout)
 	}
 }
 
@@ -534,5 +539,66 @@ func TestStateAliasWithDifferentModalityIsIgnored(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "modality differs") {
 		t.Fatalf("no warning logged: %s", logs.String())
+	}
+}
+
+func TestWithdrawAfterAdmissionReleases(t *testing.T) {
+	h := newHarness(t, 4096)
+	req := h.mgr.reqID()
+	reply := make(chan result, 1)
+	if !h.mgr.post(msg{ev: Request{Req: req, Name: "a"}, reply: reply}) {
+		t.Fatal("manager is not running")
+	}
+	waitFor(t, "request admitted", func() bool { return status(h.mgr, "a").InFlight == 1 })
+	h.mgr.withdraw(req, reply)
+	waitFor(t, "admission released", func() bool { return status(h.mgr, "a").InFlight == 0 })
+}
+
+func TestDrainTimeoutRemovesModelWithUnreleasedTarget(t *testing.T) {
+	h := newHarness(t, 4096)
+	tgt := ensure(t, h.mgr, "a") // never released before the drain timeout
+	if err := h.mgr.Deactivate(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "a removed after the drain timeout", func() bool { return len(h.be.running()) == 0 })
+	tgt.Release()
+}
+
+func TestCloseDuringLoadKeepsIdleRuntimes(t *testing.T) {
+	h := newHarness(t, 2500, func(m *catalog.Model) {
+		if m.ID == "c" {
+			m.VRAMEstimateMiB = 2000
+		}
+	})
+	c, _ := h.cat.Get("c")
+	if err := os.MkdirAll(h.cfg.Store.Dir(c), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(store.Manifest{ModelID: c.ID, Repo: c.Source.Repo, Revision: rev})
+	if err := os.WriteFile(filepath.Join(h.cfg.Store.Dir(c), "manifest.json"), data, 0o644); err != nil { //nolint:gosec // G306: test fixture
+		t.Fatal(err)
+	}
+	ensure(t, h.mgr, "a").Release() // ready and idle
+	h.be.block = make(chan struct{})
+	errs := make(chan error, 2)
+	for _, id := range []string{"b", "c"} {
+		go func() { _, err := h.mgr.Ensure(context.Background(), id); errs <- err }()
+		want := map[string]func() bool{
+			"b": func() bool { return phase(h.mgr, "b") == "loading" },
+			"c": func() bool { return status(h.mgr, "c").Queued == 1 },
+		}[id]
+		waitFor(t, id+" loading or queued", want)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := h.mgr.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	for range 2 {
+		err := <-errs
+		t.Logf("request during close: %v", err)
+	}
+	if run := h.be.running(); len(run) != 1 || run[0] != "a" {
+		t.Fatalf("running after close = %v, want [a]", run)
 	}
 }
