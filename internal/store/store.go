@@ -104,7 +104,12 @@ func (s *Store) List() ([]Manifest, error) {
 		}
 		out = append(out, man)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ModelID < out[j].ModelID })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ModelID != out[j].ModelID {
+			return out[i].ModelID < out[j].ModelID
+		}
+		return out[i].Revision < out[j].Revision
+	})
 	return out, nil
 }
 
@@ -145,12 +150,13 @@ func writeManifest(dir string, man Manifest) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(dir, manifestName))
+	if err := os.Rename(tmp, filepath.Join(dir, manifestName)); err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // syncDir fsyncs a directory so that a preceding rename survives a crash.
-//
-//nolint:unused // used by the verified pull (Task 4)
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {

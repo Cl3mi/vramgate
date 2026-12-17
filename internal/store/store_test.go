@@ -2,7 +2,9 @@ package store
 
 import (
 	"errors"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -91,5 +93,50 @@ func TestListSkipsPartialAndIncomplete(t *testing.T) {
 	list, err := s.List()
 	if err != nil || len(list) != 0 {
 		t.Fatalf("List = %+v, %v; want empty", list, err)
+	}
+}
+
+func TestWriteManifestLeavesNoTempFile(t *testing.T) {
+	s := New(t.TempDir())
+	m := testModel()
+	if err := os.MkdirAll(s.Dir(m), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first := Manifest{ModelID: "m1", Repo: "org/m1", Revision: m.Source.Revision}
+	if err := writeManifest(s.Dir(m), first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir(m), manifestName+".tmp")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("temp file still exists: %v", err)
+	}
+	second := first
+	second.Files = []FileEntry{{Path: "x.gguf", Size: 1, SHA256: "def"}}
+	if err := writeManifest(s.Dir(m), second); err != nil {
+		t.Fatalf("second writeManifest: %v", err)
+	}
+	got, err := s.Manifest(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Files) != 1 || got.Files[0].Path != "x.gguf" {
+		t.Fatalf("Manifest = %+v, want the second manifest", got)
+	}
+}
+
+func TestManifestCorruptIsNotNotFound(t *testing.T) {
+	s := New(t.TempDir())
+	m := testModel()
+	if err := os.MkdirAll(s.Dir(m), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir(m), manifestName), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Manifest(m)
+	if err == nil || errors.Is(err, ErrNotFound) {
+		t.Fatalf("err = %v, want a decode error", err)
+	}
+	if s.Has(m) {
+		t.Fatal("Has = true for a corrupt manifest")
 	}
 }
