@@ -5,6 +5,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
+for c in curl jq docker; do command -v "$c" >/dev/null || { echo "missing: $c" >&2; exit 1; }; done
+
 BIN=./bin/vramgate
 CATALOG=catalog/dev.yaml
 STORE=./.data/models
@@ -15,12 +17,14 @@ make build
 
 "$BIN" serve --catalog "$CATALOG" --store "$STORE" --listen "$ADDR" &
 PID=$!
-trap 'kill "$PID" 2>/dev/null; wait "$PID" 2>/dev/null || true' EXIT
+trap 'kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true' EXIT
 
+up=0
 for _ in $(seq 1 50); do
-  curl -fsS "http://$ADDR/healthz" >/dev/null 2>&1 && break
+  if curl -fsS "http://$ADDR/healthz" >/dev/null 2>&1; then up=1; break; fi
   sleep 0.2
 done
+[ "$up" = 1 ] || { echo "server did not come up on $ADDR" >&2; exit 1; }
 
 chat() {
   curl -fsS --max-time 300 "http://$ADDR/v1/chat/completions" \
@@ -43,5 +47,9 @@ echo "--- unknown model is a 404"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://$ADDR/v1/chat/completions" \
   -H 'Content-Type: application/json' -d '{"model":"nope","messages":[]}')
 [ "$code" = 404 ]
+
+echo "--- clean shutdown"
+kill -TERM "$PID"; wait "$PID" || true
+[ -z "$(docker ps -aq --filter label=vramgate.managed=true)" ] || { echo "leftover runtime containers" >&2; exit 1; }
 
 echo "e2e smoke: OK"
