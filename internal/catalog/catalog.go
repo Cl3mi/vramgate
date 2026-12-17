@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"regexp"
@@ -34,12 +35,18 @@ const (
 	defaultLoadTimeout    = 5 * time.Minute
 	defaultRequestTimeout = 10 * time.Minute
 	defaultMaxQueue       = 64
+	// queueSlack is how much longer than its load a request may wait by
+	// default: the wait includes queueing behind the load.
+	queueSlack = time.Minute
 )
 
 // Catalog is the parsed catalog file.
 type Catalog struct {
-	Version int     `yaml:"version"`
-	Models  []Model `yaml:"models"`
+	Version int `yaml:"version"`
+	// Aliases maps stable role names (e.g. "chat") to model ids. They are the
+	// defaults; aliases changed by a swap are kept in the state file.
+	Aliases map[string]string `yaml:"aliases"`
+	Models  []Model           `yaml:"models"`
 }
 
 // Model is one catalog entry.
@@ -53,9 +60,12 @@ type Model struct {
 	Args            []string      `yaml:"args"`
 	LoadTimeout     time.Duration `yaml:"load_timeout"`
 	RequestTimeout  time.Duration `yaml:"request_timeout"`
-	// MaxQueue is parsed and validated; enforced by the M2 scheduler.
-	MaxQueue    int  `yaml:"max_queue"`
-	AllowPickle bool `yaml:"allow_pickle"`
+	// MaxQueue bounds the requests waiting for the model to load.
+	MaxQueue int `yaml:"max_queue"`
+	// QueueTimeout bounds how long one request waits for the model,
+	// including its load. Defaults to load_timeout plus one minute.
+	QueueTimeout time.Duration `yaml:"queue_timeout"`
+	AllowPickle  bool          `yaml:"allow_pickle"`
 }
 
 // Source pins the model weights to a Hugging Face Hub commit.
@@ -115,6 +125,9 @@ func (c *Catalog) applyDefaults() {
 		if m.MaxQueue == 0 {
 			m.MaxQueue = defaultMaxQueue
 		}
+		if m.QueueTimeout == 0 {
+			m.QueueTimeout = m.LoadTimeout + queueSlack
+		}
 	}
 }
 
@@ -161,11 +174,22 @@ func (c *Catalog) Validate() error {
 		if m.VRAMEstimateMiB <= 0 {
 			bad("vram_estimate_mib must be positive")
 		}
-		if m.LoadTimeout <= 0 || m.RequestTimeout <= 0 {
+		if m.LoadTimeout <= 0 || m.RequestTimeout <= 0 || m.QueueTimeout <= 0 {
 			bad("timeouts must be positive")
 		}
 		if m.MaxQueue <= 0 {
 			bad("max_queue must be positive")
+		}
+	}
+	for _, alias := range slices.Sorted(maps.Keys(c.Aliases)) {
+		target := c.Aliases[alias]
+		switch {
+		case !idPattern.MatchString(alias):
+			errs = append(errs, fmt.Errorf("alias %q: invalid name", alias))
+		case seen[alias]:
+			errs = append(errs, fmt.Errorf("alias %q: shadows a model id", alias))
+		case !seen[target]:
+			errs = append(errs, fmt.Errorf("alias %q: unknown model %q", alias, target))
 		}
 	}
 	return errors.Join(errs...)

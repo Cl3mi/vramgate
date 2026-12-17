@@ -75,6 +75,7 @@ func validModel() Model {
 		VRAMEstimateMiB: 1024,
 		LoadTimeout:     time.Minute,
 		RequestTimeout:  time.Minute,
+		QueueTimeout:    time.Minute,
 		MaxQueue:        1,
 	}
 }
@@ -98,6 +99,7 @@ func TestValidate(t *testing.T) {
 		{"bad include", func(c *Catalog) { c.Models[0].Source.Include = []string{"[a-"} }, "include pattern"},
 		{"digest without name", func(c *Catalog) { c.Models[0].Image = "@sha256:" + strings.Repeat("a", 64) }, "pinned by digest"},
 		{"zero timeout", func(c *Catalog) { c.Models[0].LoadTimeout = 0 }, "timeouts must be positive"},
+		{"zero queue timeout", func(c *Catalog) { c.Models[0].QueueTimeout = 0 }, "timeouts must be positive"},
 		{"zero queue", func(c *Catalog) { c.Models[0].MaxQueue = 0 }, "max_queue"},
 		{"negative queue", func(c *Catalog) { c.Models[0].MaxQueue = -1 }, "max_queue"},
 	}
@@ -116,5 +118,31 @@ func TestValidate(t *testing.T) {
 				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseAliases(t *testing.T) {
+	c, err := Parse([]byte(validYAML + "aliases:\n  chat: qwen-chat\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.Aliases["chat"] != "qwen-chat" {
+		t.Errorf("Aliases = %v", c.Aliases)
+	}
+	m, _ := c.Get("qwen-chat")
+	if m.QueueTimeout != 90*time.Second+queueSlack {
+		t.Errorf("QueueTimeout = %v, want load_timeout + %v", m.QueueTimeout, queueSlack)
+	}
+}
+
+func TestParseRejectsBadAliases(t *testing.T) {
+	for name, aliases := range map[string]string{
+		"unknown target": "aliases:\n  chat: missing\n",
+		"shadows id":     "aliases:\n  qwen-chat: qwen-chat\n",
+		"invalid name":   "aliases:\n  Chat!: qwen-chat\n",
+	} {
+		if _, err := Parse([]byte(validYAML + aliases)); err == nil || !strings.Contains(err.Error(), "alias") {
+			t.Errorf("%s: err = %v, want alias error", name, err)
+		}
 	}
 }
