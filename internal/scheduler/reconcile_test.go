@@ -5,7 +5,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/backend"
+	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/state"
 )
 
@@ -218,5 +220,25 @@ func TestLeftoverWithChangedOrMissingSpecIsReplaced(t *testing.T) {
 				t.Fatalf("started %d, want a fresh runtime", started)
 			}
 		})
+	}
+}
+
+// TestSpecHashOfLlamaCppIsStable pins the hash of a llama.cpp spec as M2
+// computed it: a change would make every running llama.cpp runtime look
+// changed after an upgrade, so it would be removed instead of adopted.
+func TestSpecHashOfLlamaCppIsStable(t *testing.T) {
+	m := catalog.Model{ID: "qwen", Image: "ghcr.io/ggml-org/llama.cpp@sha256:abc",
+		Source: catalog.Source{Include: []string{"qwen-q4_k_m.gguf"}}, Args: []string{"--ctx-size", "4096"}}
+	spec, err := llamacpp.Adapter{}.ContainerSpec(m, "/store/qwen@rev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := specHash(spec); got != "be9c8c3f891d0bdd" {
+		t.Fatalf("specHash = %s, want be9c8c3f891d0bdd (the M2 value)", got)
+	}
+	spec.ShmMiB = 2048
+	spec.Tmpfs = map[string]string{"/cache": "1g"}
+	if specHash(spec) == "be9c8c3f891d0bdd" {
+		t.Fatal("ShmMiB and Tmpfs do not change the hash")
 	}
 }

@@ -35,9 +35,10 @@ const (
 // specHash identifies the container a spec describes, so a runtime started
 // from an older catalog entry is not adopted. Name and Labels are left out:
 // they identify the container, not its configuration. The JSON encoding is
-// deterministic: struct fields are in declaration order, the remaining
-// fields are slices whose order the adapter fixes (and which is significant
-// to the container), and the only map, Labels, is zeroed.
+// deterministic: struct fields are in declaration order, slices keep the
+// order the adapter fixes (which is significant to the container), Labels is
+// zeroed, and the Tmpfs map is encoded with sorted keys. Fields added after
+// M2 are omitted when unset, so the hash of an M2 spec does not change.
 func specHash(spec backend.Spec) string {
 	spec.Name, spec.Labels = "", nil
 	data, _ := json.Marshal(spec) // plain strings, ints and bools: cannot fail

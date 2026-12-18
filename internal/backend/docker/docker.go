@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,6 +72,7 @@ type hostConfig struct {
 	Init           bool                     `json:"Init"`
 	Memory         int64                    `json:"Memory"`
 	MemorySwap     int64                    `json:"MemorySwap"`
+	ShmSize        int64                    `json:"ShmSize,omitempty"`
 }
 
 type createRequest struct {
@@ -87,15 +89,23 @@ type createRequest struct {
 // swap beyond the limit.
 const runtimeMemoryLimit = 16 << 30
 
+// tmpfsOpts are the mount options of every tmpfs; only the size varies.
+const tmpfsOpts = "rw,nosuid,nodev,size="
+
+// tmpfsSize is a tmpfs size the Spec may ask for: a number with an optional
+// k, m or g suffix, and nothing else, so no mount option can be smuggled in.
+var tmpfsSize = regexp.MustCompile(`^[0-9]+[kmg]?$`)
+
 // hardenedHostConfig is the security baseline of every runtime container.
 // Spec cannot loosen it: the only spec-controlled additions are read-only
-// mounts (enforced in Start), the GPU device and the network settings.
+// mounts (enforced in Start), extra tmpfs mounts with fixed options, the
+// size of /dev/shm, the GPU device and the network settings.
 func hardenedHostConfig() hostConfig {
 	return hostConfig{
 		ReadonlyRootfs: true,
 		CapDrop:        []string{"ALL"},
 		SecurityOpt:    []string{"no-new-privileges:true"},
-		Tmpfs:          map[string]string{"/tmp": "rw,nosuid,nodev,size=1g"},
+		Tmpfs:          map[string]string{"/tmp": tmpfsOpts + "1g"},
 		PidsLimit:      4096,
 		Init:           true,
 		Memory:         runtimeMemoryLimit,
@@ -118,6 +128,14 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 			return backend.Instance{}, fmt.Errorf("start %s: mount source %q must be an absolute path", spec.Name, m.Source)
 		}
 	}
+	for target, size := range spec.Tmpfs {
+		if !filepath.IsAbs(target) || filepath.Clean(target) != target || target == "/" || target == "/tmp" {
+			return backend.Instance{}, fmt.Errorf("start %s: tmpfs target %q must be a clean absolute path other than / and /tmp", spec.Name, target)
+		}
+		if !tmpfsSize.MatchString(size) {
+			return backend.Instance{}, fmt.Errorf("start %s: tmpfs %s: size %q must be a number with an optional k, m or g suffix", spec.Name, target, size)
+		}
+	}
 	image := canonicalRef(spec.Image)
 	if err := b.ensureImage(ctx, image); err != nil {
 		return backend.Instance{}, err
@@ -137,6 +155,10 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		ExposedPorts: map[string]struct{}{port: {}},
 		HostConfig:   hardenedHostConfig(),
 	}
+	for target, size := range spec.Tmpfs {
+		req.HostConfig.Tmpfs[target] = tmpfsOpts + size
+	}
+	req.HostConfig.ShmSize = int64(spec.ShmMiB) << 20
 	for _, m := range spec.Mounts {
 		req.HostConfig.Mounts = append(req.HostConfig.Mounts, mount{Type: "bind", Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly})
 	}

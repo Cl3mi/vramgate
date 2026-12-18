@@ -261,6 +261,60 @@ func TestStartRejectsWritableMount(t *testing.T) {
 	}
 }
 
+func TestStartAddsTmpfsAndShm(t *testing.T) {
+	e, c := newEngine(t)
+	spec := testSpec()
+	spec.Tmpfs = map[string]string{"/cache": "2g"}
+	spec.ShmMiB = 2048
+	if _, err := New(c, "").Start(context.Background(), spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	hc := e.created[0].HostConfig
+	want := map[string]string{"/tmp": "rw,nosuid,nodev,size=1g", "/cache": "rw,nosuid,nodev,size=2g"}
+	if !reflect.DeepEqual(hc.Tmpfs, want) {
+		t.Errorf("Tmpfs = %v, want %v", hc.Tmpfs, want)
+	}
+	if hc.ShmSize != 2048<<20 {
+		t.Errorf("ShmSize = %d, want 2 GiB", hc.ShmSize)
+	}
+}
+
+func TestStartDefaultsShmAndTmpfs(t *testing.T) {
+	e, c := newEngine(t)
+	if _, err := New(c, "").Start(context.Background(), testSpec()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	hc := e.created[0].HostConfig
+	if len(hc.Tmpfs) != 1 || hc.ShmSize != 0 {
+		t.Errorf("Tmpfs = %v, ShmSize = %d; want only /tmp and Docker's default shm", hc.Tmpfs, hc.ShmSize)
+	}
+}
+
+func TestStartRejectsBadTmpfs(t *testing.T) {
+	for name, tmpfs := range map[string]map[string]string{
+		"replaces /tmp":  {"/tmp": "8g"},
+		"root":           {"/": "1g"},
+		"relative":       {"cache": "1g"},
+		"unclean":        {"/a/../cache": "1g"},
+		"options":        {"/cache": "1g,exec,suid"},
+		"no size":        {"/cache": ""},
+		"negative size":  {"/cache": "-1g"},
+		"unknown suffix": {"/cache": "1t"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, c := newEngine(t)
+			spec := testSpec()
+			spec.Tmpfs = tmpfs
+			if _, err := New(c, "").Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "tmpfs") {
+				t.Fatalf("Start err = %v, want tmpfs rejection", err)
+			}
+			if len(e.created) != 0 {
+				t.Fatal("engine was contacted")
+			}
+		})
+	}
+}
+
 func TestStartRejectsRelativeMountSource(t *testing.T) {
 	e, c := newEngine(t)
 	spec := testSpec()

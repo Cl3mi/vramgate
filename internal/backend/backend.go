@@ -29,6 +29,11 @@ type Spec struct {
 	Mounts []Mount
 	GPU    bool
 	Port   int // container port the runtime listens on
+	// Tmpfs adds writable in-memory mounts besides /tmp: target path to
+	// size ("512m", "2g"). The root filesystem stays read-only.
+	Tmpfs map[string]string `json:",omitempty"`
+	// ShmMiB sizes /dev/shm; 0 keeps the platform default (64 MiB on Docker).
+	ShmMiB int `json:",omitempty"`
 }
 
 // Instance is a runtime container known to the backend.
