@@ -753,17 +753,14 @@ func TestLookupAndTarget(t *testing.T) {
 	if _, err := h.mgr.Lookup("zzz"); !errors.Is(err, proxy.ErrUnknownModel) {
 		t.Fatalf("Lookup(zzz) err = %v, want ErrUnknownModel", err)
 	}
-	tgt := ensure(t, h.mgr, "chat")
-	tgt.Release()
-	if tgt.Model.ID != "a" || tgt.Rewriter != nil {
-		t.Fatalf("Target = %+v; want model a and no rewriter", tgt)
+	ensure(t, h.mgr, "chat").Release()
+	if h.mgr.RewriterFor(catalog.Model{ID: "a", Runtime: "fake"}) != nil {
+		t.Fatal("RewriterFor has a rewriter, although the adapter does not rewrite")
 	}
 	h.cfg.Adapters = adapter.Registry{"fake": rewritingAdapter{h.ad}}
 	h.restart(t)
-	tgt = ensure(t, h.mgr, "a")
-	tgt.Release()
-	if tgt.Rewriter == nil {
-		t.Fatal("Target has no rewriter, although the adapter rewrites")
+	if h.mgr.RewriterFor(catalog.Model{ID: "a", Runtime: "fake"}) == nil {
+		t.Fatal("RewriterFor has no rewriter, although the adapter rewrites")
 	}
 }
 

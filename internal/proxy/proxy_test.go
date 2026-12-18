@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 )
 
@@ -25,7 +26,10 @@ type fakeResolver struct {
 	model     catalog.Model // what Lookup returns; a chat model named as asked if unset
 	lookupErr error
 	lookups   []string
+	rewriter  adapter.Rewriter // what RewriterFor returns
 }
+
+func (f *fakeResolver) RewriterFor(catalog.Model) adapter.Rewriter { return f.rewriter }
 
 func (f *fakeResolver) Lookup(name string) (catalog.Model, error) {
 	f.lookups = append(f.lookups, name)

@@ -153,12 +153,20 @@ func TestRerankResponseTranslation(t *testing.T) {
 }
 
 // resolver serves one model at a fixed endpoint with the TEI adapter.
-type resolver struct{ endpoint string }
+type resolver struct {
+	endpoint string
+	ensured  *int // counts Ensure calls if set
+}
 
 func (r resolver) Lookup(string) (catalog.Model, error) { return model(), nil }
 
+func (r resolver) RewriterFor(catalog.Model) adapter.Rewriter { return Adapter{} }
+
 func (r resolver) Ensure(context.Context, string) (proxy.Target, error) {
-	return proxy.Target{Endpoint: r.endpoint, Timeout: time.Minute, Model: model(), Rewriter: Adapter{}}, nil
+	if r.ensured != nil {
+		*r.ensured++
+	}
+	return proxy.Target{Endpoint: r.endpoint, Timeout: time.Minute}, nil
 }
 
 func TestRerankThroughTheProxy(t *testing.T) {
@@ -194,5 +202,28 @@ func TestRerankThroughTheProxy(t *testing.T) {
 	}
 	if gotPath != "/rerank" || gotBody.Query != "capital of France?" || len(gotBody.Texts) != 2 || gotBody.ReturnText || !gotBody.Truncate {
 		t.Fatalf("TEI got %s %+v", gotPath, gotBody)
+	}
+}
+
+func TestMalformedRerankIsRejectedBeforeLoading(t *testing.T) {
+	var ensured int
+	front := httptest.NewServer(proxy.New(resolver{endpoint: "http://127.0.0.1:1", ensured: &ensured}, slog.New(slog.DiscardHandler)))
+	defer front.Close()
+	for name, body := range map[string]string{
+		"no query":     `{"model":"rerank","documents":["a"]}`,
+		"no documents": `{"model":"rerank","query":"q"}`,
+		"empty list":   `{"model":"rerank","query":"q","documents":[]}`,
+	} {
+		resp, err := http.Post(front.URL+"/v1/rerank", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", name, resp.StatusCode)
+		}
+	}
+	if ensured != 0 {
+		t.Fatalf("Ensure called %d times for malformed requests", ensured)
 	}
 }

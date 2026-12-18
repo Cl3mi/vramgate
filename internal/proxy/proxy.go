@@ -32,10 +32,6 @@ type Target struct {
 	// the whole streamed response. The resolver counts the request as in
 	// flight until then. It runs on the handler goroutine and must not block.
 	Release func()
-	// Model is the catalog entry that serves the request.
-	Model catalog.Model
-	// Rewriter, if set, adapts the request to the runtime's API.
-	Rewriter adapter.Rewriter
 }
 
 // Resolver makes a model ready to serve and says where it is served.
@@ -47,6 +43,15 @@ type Resolver interface {
 	// loading it, or an error wrapping ErrUnknownModel.
 	Lookup(name string) (catalog.Model, error)
 	Ensure(ctx context.Context, model string) (Target, error)
+}
+
+// RewriterSource is optionally implemented by a Resolver whose models may
+// need their requests adapted to the runtime's API. The proxy rewrites, and
+// so validates, a request before it asks the resolver to load the model, so
+// that a malformed request never evicts or starts anything.
+type RewriterSource interface {
+	// RewriterFor returns the model's adapter as a Rewriter, or nil.
+	RewriterFor(m catalog.Model) adapter.Rewriter
 }
 
 const (
@@ -130,6 +135,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var up adapter.Upstream
+	if src, ok := h.resolver.(RewriterSource); ok {
+		if rw := src.RewriterFor(model); rw != nil {
+			if up, err = rw.Rewrite(route.Path, model, r, body); err != nil {
+				WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+				return
+			}
+		}
+	}
+
 	target, err := h.resolver.Ensure(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -148,13 +163,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("invalid runtime endpoint", "model", name, "endpoint", target.Endpoint, "err", err)
 		WriteError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
-	}
-	var up adapter.Upstream
-	if target.Rewriter != nil {
-		if up, err = target.Rewriter.Rewrite(route.Path, target.Model, r, body); err != nil {
-			WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
-			return
-		}
 	}
 	if up.Body != nil {
 		body = up.Body

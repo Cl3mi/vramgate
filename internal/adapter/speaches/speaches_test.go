@@ -197,12 +197,20 @@ func TestRewriteRejectsBrokenMultipart(t *testing.T) {
 }
 
 // resolver serves one model at a fixed endpoint with the speaches adapter.
-type resolver struct{ endpoint string }
+type resolver struct {
+	endpoint string
+	ensured  *int // counts Ensure calls if set
+}
 
 func (r resolver) Lookup(string) (catalog.Model, error) { return model(), nil }
 
+func (r resolver) RewriterFor(catalog.Model) adapter.Rewriter { return Adapter{} }
+
 func (r resolver) Ensure(context.Context, string) (proxy.Target, error) {
-	return proxy.Target{Endpoint: r.endpoint, Timeout: time.Minute, Model: model(), Rewriter: Adapter{}}, nil
+	if r.ensured != nil {
+		*r.ensured++
+	}
+	return proxy.Target{Endpoint: r.endpoint, Timeout: time.Minute}, nil
 }
 
 func TestTranscriptionThroughTheProxy(t *testing.T) {
@@ -230,4 +238,26 @@ func TestTranscriptionThroughTheProxy(t *testing.T) {
 	if fields["model"] != "Systran/faster-whisper-small" || !bytes.Equal(files["file:hello.wav"], audio) {
 		t.Fatalf("speaches got fields %v, files %v", fields, files)
 	}
+}
+
+func TestBrokenUploadIsRejectedBeforeLoading(t *testing.T) {
+	var ensured int
+	front := httptest.NewServer(proxy.New(resolver{endpoint: "http://127.0.0.1:1", ensured: &ensured}, slog.New(slog.DiscardHandler)))
+	defer front.Close()
+	r, body := transcription(t, "asr")
+	// cut the body off after the model field: the closing boundary is missing
+	cut := body[:bytes.LastIndex(body, []byte("--"+boundaryOf(r.Header.Get("Content-Type"))+"--"))]
+	resp, err := http.Post(front.URL+"/v1/audio/transcriptions", r.Header.Get("Content-Type"), bytes.NewReader(cut))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || ensured != 0 {
+		t.Fatalf("status %d, Ensure called %d times; want 400 and 0", resp.StatusCode, ensured)
+	}
+}
+
+func boundaryOf(contentType string) string {
+	_, params, _ := mime.ParseMediaType(contentType)
+	return params["boundary"]
 }

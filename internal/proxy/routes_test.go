@@ -212,8 +212,9 @@ func TestRewriterChangesRequestAndResponse(t *testing.T) {
 	rw := &fakeRewriter{}
 	var released atomic.Int32
 	res := &fakeResolver{
-		model:  catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
-		target: Target{Endpoint: upstream.URL, Timeout: time.Minute, Model: catalog.Model{ID: "rr-v2"}, Rewriter: rw, Release: func() { released.Add(1) }},
+		model:    catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
+		rewriter: rw,
+		target:   Target{Endpoint: upstream.URL, Timeout: time.Minute, Release: func() { released.Add(1) }},
 	}
 	h := New(res, discard)
 	rec := postTo(t, h, "/v1/rerank", "application/json", []byte(`{"model":"rr"}`))
@@ -226,7 +227,7 @@ func TestRewriterChangesRequestAndResponse(t *testing.T) {
 	if gotPath != "/upstream" || gotBody != `wrapped:{"model":"rr"}` || gotType != "text/plain" {
 		t.Errorf("upstream got %q %q %q", gotPath, gotType, gotBody)
 	}
-	if rw.route != "/v1/rerank" || rw.model != "rr-v2" {
+	if rw.route != "/v1/rerank" || rw.model != "rr" {
 		t.Errorf("Rewrite got route %q model %q; want the route and the resolved model", rw.route, rw.model)
 	}
 
@@ -252,15 +253,16 @@ func TestRewriterChangesRequestAndResponse(t *testing.T) {
 func TestRewriteErrorIsBadRequest(t *testing.T) {
 	var released atomic.Int32
 	res := &fakeResolver{
-		model:  catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
-		target: Target{Endpoint: "http://127.0.0.1:1", Timeout: time.Minute, Rewriter: &fakeRewriter{err: errors.New(`"documents" must not be empty`)}, Release: func() { released.Add(1) }},
+		model:    catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
+		rewriter: &fakeRewriter{err: errors.New(`"documents" must not be empty`)},
+		target:   Target{Endpoint: "http://127.0.0.1:1", Timeout: time.Minute, Release: func() { released.Add(1) }},
 	}
 	rec := postTo(t, New(res, discard), "/v1/rerank", "application/json", []byte(`{"model":"rr"}`))
 	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_request" || !strings.Contains(rec.Body.String(), "documents") {
 		t.Fatalf("got %d %s", rec.Code, rec.Body)
 	}
-	if released.Load() != 1 {
-		t.Fatal("admission not released after a rewrite error")
+	if len(res.calls) != 0 || released.Load() != 0 {
+		t.Fatalf("a rejected request loaded the model: Ensure calls %v, releases %d", res.calls, released.Load())
 	}
 }
 
@@ -279,8 +281,9 @@ func TestRewrittenRouteErrorsUseTheOpenAIFormat(t *testing.T) {
 			fmt.Fprint(w, tc.body)
 		}))
 		res := &fakeResolver{
-			model:  catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
-			target: Target{Endpoint: upstream.URL, Timeout: time.Minute, Rewriter: &fakeRewriter{}},
+			model:    catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
+			rewriter: &fakeRewriter{},
+			target:   Target{Endpoint: upstream.URL, Timeout: time.Minute},
 		}
 		rec := postTo(t, New(res, discard), "/v1/rerank", "application/json", []byte(`{"model":"rr"}`))
 		upstream.Close()

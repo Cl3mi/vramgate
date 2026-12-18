@@ -331,11 +331,20 @@ func (m *Manager) target(r result) (proxy.Target, error) {
 	model, _ := m.cfg.Catalog.Get(r.model)
 	var once sync.Once
 	release := func() { once.Do(func() { m.post(msg{ev: Done{Model: r.model}}) }) }
-	t := proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release, Model: model}
-	if ad, err := m.cfg.Adapters.For(model); err == nil {
-		t.Rewriter, _ = ad.(adapter.Rewriter)
+	return proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release}, nil
+}
+
+var _ proxy.RewriterSource = (*Manager)(nil)
+
+// RewriterFor returns the adapter of m as a Rewriter, or nil if it does not
+// rewrite requests. It implements proxy.RewriterSource.
+func (m *Manager) RewriterFor(model catalog.Model) adapter.Rewriter {
+	ad, err := m.cfg.Adapters.For(model)
+	if err != nil {
+		return nil
 	}
-	return t, nil
+	rw, _ := ad.(adapter.Rewriter)
+	return rw
 }
 
 // withdraw cancels a waiting request. If it was admitted in the meantime,
