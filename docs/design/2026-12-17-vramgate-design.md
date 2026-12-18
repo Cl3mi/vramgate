@@ -141,7 +141,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 
 - **active (pinned):** always loaded. Its VRAM is reserved first and it is never evicted.
 - **on-demand:** loaded on its first request and evictable (LRU) when idle and VRAM is needed.
-- **standby (vLLM only):** vLLM sleep mode. Weights are offloaded to host RAM, VRAM is mostly released, and the model wakes in seconds. This is an adapter capability: adapters without it report `standby: unsupported`.
+- **standby (vLLM only):** vLLM sleep mode (level 1). Weights are offloaded to host RAM, VRAM is mostly released, and the model wakes in seconds. This is an adapter capability (`adapter.Sleeper`); the catalog accepts `standby_mib` only for runtimes that have it. Standby is an eviction strategy plus an explicit command (`vramgate models standby <id>`), not a mode: modes stay pinned, on-demand and disabled. The scheduler phases are `suspending` (going to sleep; the full reservation is kept until the runtime is asleep), `sleeping` (holds exactly `standby_mib`) and `waking` (holds the full need). A request, a pin or a swap wakes a sleeping model. A failed sleep unloads the model; a failed wake counts as a crash (the runtime is removed, normal reload rules apply). Pinned models never sleep, and a runtime found asleep at startup is not adopted.
 - **failed:** the reservation is released and the reason is recorded. A circuit breaker blocks automatic retries until an operator acts or the backoff window expires.
 
 ### 4.3 Aliases
@@ -166,17 +166,18 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 - **Inputs:** total VRAM budget (configurable: total minus a safety margin), catalog entries, current reservations, learned VRAM figures, the queue of pending load requests.
 - **Pure core:** `Decide(state, event) -> []Action`. It has no I/O, so it is testable in isolation. The surrounding loop executes the actions against the backend and feeds results back in as events.
 - **Reservation order:** pinned models first, then on-demand models in request order.
-- **Eviction:** LRU among models that are **idle (no in-flight requests), unpinned and not loading**. Standby is preferred over a full unload when supported.
+- **Eviction:** LRU among models that are **idle (no in-flight requests), unpinned and not loading**. Standby is preferred over a full unload when supported: idle models that can sleep are put to sleep first, then sleeping models are unloaded, then ready ones. If sleeping alone cannot make enough room, models are unloaded instead.
+- **One GPU operation at a time:** the Manager runs loads, unloads, sleeps and wakes through a single slot, because vLLM sizes its KV cache from the memory it finds free while it starts. Crash cleanup and log capture do not take the slot.
 - **Fails fast:** if a request cannot fit even after every possible eviction, return `503` with `Retry-After` and an OpenAI-format error. Never queue indefinitely.
 - **Bounded queues:** per model `max_queue` and `queue_timeout`. Overflow → `429`/`503`.
 - **Learned VRAM:** after each load, measure actual per-process usage via NVML and persist it. Later reservations use `max(estimate, learned)`.
-- **vLLM:** `--gpu-memory-utilization` is computed as `reservation_mib / total_vram_mib`.
+- **vLLM:** `--gpu-memory-utilization` is computed as `vram_estimate_mib / total_vram_mib`, rounded down to 3 decimals. It uses the catalog estimate, not the learned figure, so the container spec (and with it adoption) stays stable.
 
 **Invariants** (enforced by property-based tests):
 
-1. The sum of reservations never exceeds the budget.
+1. The sum of reservations never exceeds the budget. A sleeping model holds exactly its `standby_mib`, a waking one its full need.
 2. Pinned models are never evicted.
-3. A model with requests in flight is never evicted.
+3. A model with requests in flight is never evicted or put to sleep.
 4. An alias only ever points at a model in state `loaded`/`active`, or at a model whose queue is held during a swap.
 5. Every load has a matching release when it fails.
 
@@ -188,7 +189,16 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
    - **SSE streaming is passed through without buffering.**
    - A client disconnect cancels the upstream request.
 4. Errors use the **OpenAI error schema**, with a correct HTTP status: `400`, `404` (unknown model), `429`, `503` + `Retry-After`, `504`.
-5. **Transcription uploads** get a size limit configured separately (larger than for JSON bodies), enforced at Caddy and in the orchestrator.
+5. **Transcription uploads** get a size limit configured separately (larger than for JSON bodies), enforced at Caddy and in the orchestrator (`--max-upload-mib`, default 25).
+6. **Route allowlist.** The orchestrator forwards only these routes, each to the modalities it lists. Any other path gets `404`, and a model of another modality `400`, so runtime-specific endpoints (vLLM's dev-mode `/sleep` and `/collective_rpc`, speaches' model downloads) are unreachable through the gateway.
+
+   | Route | Modalities | Body |
+   |---|---|---|
+   | `POST /v1/chat/completions` | chat, ocr | JSON |
+   | `POST /v1/completions` | chat | JSON |
+   | `POST /v1/embeddings` | embed | JSON |
+   | `POST /v1/rerank` | rerank | JSON (Cohere format; translated to TEI's `/rerank`) |
+   | `POST /v1/audio/transcriptions` | asr | multipart/form-data (the `model` field is rewritten to the repo id speaches knows) |
 
 ## 6. Security
 
@@ -369,8 +379,8 @@ Each milestone is shippable and demoable. Implementation plans are written one m
 
 These are external behaviours the design relies on. Each must be confirmed (and an ADR written if it fails) in the milestone where it is used.
 
-- **vLLM sleep mode** (`--enable-sleep-mode`, `/sleep` and `/wake_up` endpoints) works for the chosen prod models in the pinned vLLM version (M3).
-- **Several vLLM instances share one GPU** correctly when each has a computed `--gpu-memory-utilization` (M3).
+- **vLLM sleep mode** (`--enable-sleep-mode`, `/sleep` and `/wake_up` endpoints) works for the chosen prod models in the pinned vLLM version (M3). *Open after M3:* the adapter follows vLLM v0.35.0's API (`POST /sleep?level=1`, `POST /wake_up`, `GET /is_sleeping`, dev mode only) and is tested against a fake; no vLLM image has run. To be verified on prod hardware.
+- **Several vLLM instances share one GPU** correctly when each has a computed `--gpu-memory-utilization` (M3). *Open after M3:* the one-operation-at-a-time rule keeps start-ups from overlapping; verified only on prod hardware.
 - **A TEI Turing image** exists for the 1660 and serves both embed and rerank models (M3).
 - **speaches** exposes `/v1/audio/transcriptions` compatible with LiteLLM's audio routing (M3).
 - **LiteLLM routes** `/v1/rerank` and `/v1/audio/transcriptions` to an OpenAI-compatible upstream with a custom `api_base` (M4).

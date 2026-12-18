@@ -2,6 +2,10 @@
 version: 1
 aliases:
   chat: qwen2.5-1.5b-instruct
+  embed: bge-small-en-v1.5
+  rerank: ms-marco-minilm-l6-v2
+  asr: whisper-small
+  ocr: qwen2.5-vl-3b-instruct
 models:
   - id: qwen2.5-0.5b-instruct
     modality: chat
@@ -24,5 +28,53 @@ models:
       revision: 91cad51170dc346986eccefdc2dd33a9da36ead9
       include: [qwen2.5-1.5b-instruct-q4_k_m.gguf]
     vram_estimate_mib: 2048
+    args: [--ctx-size, "4096"]
+    load_timeout: 3m
+
+  - id: bge-small-en-v1.5
+    modality: embed
+    runtime: tei
+    image: ghcr.io/huggingface/text-embeddings-inference:turing-1.10.1@sha256:da7cd8662ddae9c41ee65f299e043cb808df1874d9f8ffc583444b236911f687
+    source:
+      repo: BAAI/bge-small-en-v1.5
+      revision: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+      include: [config.json, tokenizer.json, model.safetensors, 1_Pooling/config.json, modules.json,
+                config_sentence_transformers.json, sentence_bert_config.json, special_tokens_map.json,
+                tokenizer_config.json, vocab.txt]
+    vram_estimate_mib: 1024
+    load_timeout: 3m
+
+  - id: ms-marco-minilm-l6-v2
+    modality: rerank
+    runtime: tei
+    image: ghcr.io/huggingface/text-embeddings-inference:turing-1.10.1@sha256:da7cd8662ddae9c41ee65f299e043cb808df1874d9f8ffc583444b236911f687
+    source:
+      repo: cross-encoder/ms-marco-MiniLM-L6-v2
+      revision: 233902d25c440f23af6f7d6e94d2946bac0bee0a
+      include: [config.json, tokenizer.json, model.safetensors, special_tokens_map.json, tokenizer_config.json, vocab.txt]
+    vram_estimate_mib: 1024
+    load_timeout: 3m
+
+  - id: whisper-small
+    modality: asr
+    runtime: speaches
+    image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda@sha256:f4eb14d1c53b19c5bd1f76d10ea9fc10288ceaf82dca09506d3f0ef92ee943de
+    source:
+      repo: Systran/faster-whisper-small
+      revision: 536b0662742c02347bc0e980a01041f333bce120
+      include: [README.md, config.json, model.bin, tokenizer.json, vocabulary.txt]
+    vram_estimate_mib: 1536
+    load_timeout: 3m
+
+  # OCR is a vision-language model behind /v1/chat/completions (image input).
+  - id: qwen2.5-vl-3b-instruct
+    modality: ocr
+    runtime: llamacpp
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:bd2da299042a1d169a7ca237a2a87b99473ee18829c44900518c62cdcde19772
+    source:
+      repo: ggml-org/Qwen2.5-VL-3B-Instruct-GGUF
+      revision: 5037fcf163dd95d1e41d1974465f0898ed108ca2
+      include: [Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf, mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf]
+    vram_estimate_mib: 4096
     args: [--ctx-size, "4096"]
     load_timeout: 3m

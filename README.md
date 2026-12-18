@@ -9,7 +9,7 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 [![CI](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml/badge.svg)](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Milestone](https://img.shields.io/badge/milestone-M2%20of%206-orange)](#roadmap)
+[![Milestone](https://img.shields.io/badge/milestone-M3%20of%206-orange)](#roadmap)
 
 [Why](#why-vramgate) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Operations](#operating-the-gateway) · [Security](#security-model) · [Testing](#testing) · [Roadmap](#roadmap)
 
@@ -17,7 +17,7 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 
 ---
 
-> **Status: early development.** Milestones M1 and M2 are done: verified model pulls, hardened llama.cpp runtimes, and the VRAM scheduler. More runtimes, API keys, mTLS and observability follow (see the [roadmap](#roadmap)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
+> **Status: early development.** Milestones M1 to M3 are done: verified model pulls, hardened runtimes, the VRAM scheduler, and every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches. API keys, mTLS and observability follow (see the [roadmap](#roadmap)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
 
 ## Why vramgate
 
@@ -46,7 +46,10 @@ vramgate is a small Go orchestrator that owns these problems. Its scheduler core
 | ✅ | **Verified model supply chain** | Hugging Face repos pinned to a commit, images pinned by digest, every file checked against the hub's SHA-256, pickle weights refused, resumable atomic pulls. |
 | ✅ | **Hardened runtimes** | Non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pid and memory limits, read-only model mounts, loopback-only ports, `--offline`. |
 | ✅ | **Audited admin plane** | Admin commands reach the gateway only through a `0660` Unix socket. Every action is logged with the caller's uid. |
-| 🚧 | vLLM (with warm standby), TEI embed/rerank, speaches ASR, VL OCR | Milestone M3 |
+| ✅ | **Every modality** | Chat and OCR (llama.cpp on the dev GPU, vLLM on prod), embeddings and rerank (TEI), speech-to-text (speaches), each on its OpenAI-style endpoint. Rerank speaks the Cohere format that LiteLLM sends. |
+| ✅ | **Route allowlist** | Only five endpoints reach a runtime, and only a model of the matching modality: `404` for anything else, `400` for an embedder on `/v1/chat/completions`. Runtime admin endpoints (vLLM's `/sleep`, speaches' model downloads) are unreachable. |
+| ✅ | **Warm standby** | vLLM models with `standby_mib` sleep instead of unloading: eviction puts idle models to sleep first, `models standby` does it on demand, and the next request wakes the model in seconds instead of a cold load. |
+| ✅ | **One GPU operation at a time** | Loads, unloads, sleeps and wakes run one after another, because vLLM sizes its KV cache from the memory it finds free while it starts. |
 | 🚧 | API keys, budgets and rate limits (LiteLLM), TLS edge (Caddy) | Milestone M4 |
 | 🚧 | Self-rotating internal mTLS | Milestone M5 |
 | 🚧 | Prometheus metrics, Grafana dashboards, signed releases (SBOM, cosign, SLSA) | Milestone M6 |
@@ -140,7 +143,16 @@ stateDiagram-v2
     unloading --> idle: container removed
     ready --> idle: runtime crashed or vanished
     failed --> idle: breaker window expires
+    ready --> suspending: evict · models standby (vLLM, idle)
+    suspending --> sleeping: asleep, holds standby_mib
+    suspending --> unloading: sleep failed
+    sleeping --> waking: request · pin · swap target
+    waking --> ready: awake
+    waking --> idle: wake failed (counts as a crash)
+    sleeping --> unloading: evict · deactivate
 ```
+
+Standby only applies to runtimes that can sleep (vLLM with `standby_mib` in the catalog). When the scheduler needs room it first puts idle on-demand models to sleep, least recently used first, then unloads sleeping models, then ready ones. Pinned models never sleep.
 
 ### Zero-downtime swap
 
@@ -175,13 +187,14 @@ sequenceDiagram
 
 ### Scheduler invariants
 
-The core is checked with property-based tests ([rapid](https://github.com/flyingmutant/rapid)). Each run starts by adopting a random set of running runtimes. It then generates a random sequence of events (requests, cancellations, completions, load and unload results, crashes, mode changes, swaps and clock ticks), and these invariants must hold after every step:
+The core is checked with property-based tests ([rapid](https://github.com/flyingmutant/rapid)). Each run starts by adopting a random set of running runtimes. It then generates a random sequence of events (requests, cancellations, completions, load, unload, sleep and wake results, crashes, mode changes, standby calls, swaps and clock ticks), and these invariants must hold after every step:
 
-1. The sum of VRAM reservations never exceeds the budget.
+1. The sum of VRAM reservations never exceeds the budget. A sleeping model holds exactly its `standby_mib`, a waking one its full need.
 2. Pinned models are never evicted.
-3. A model with requests in flight is never evicted.
+3. A model with requests in flight is never evicted or put to sleep.
 4. Requests are admitted only to ready models, and an alias changes only at a swap flip or a rollback.
 5. Every failed load releases its reservation.
+6. A model has at most one runtime operation (load, unload, sleep, wake) outstanding.
 
 ## Benchmarks
 
@@ -235,6 +248,26 @@ for chunk in client.chat.completions.create(
     print(chunk.choices[0].delta.content or "", end="")
 ```
 
+The other modalities use their own endpoints, with the dev catalog's aliases:
+
+```bash
+curl -s localhost:8090/v1/embeddings -H 'Content-Type: application/json' \
+  -d '{"model":"embed","input":"hello"}'
+curl -s localhost:8090/v1/rerank -H 'Content-Type: application/json' \
+  -d '{"model":"rerank","query":"capital of France?","documents":["Berlin is in Germany.","Paris is in France."]}'
+curl -s localhost:8090/v1/audio/transcriptions -F file=@speech.wav -F model=asr
+```
+
+OCR is a vision model behind `/v1/chat/completions` (`"model":"ocr"`, the image as an `image_url` content part). These are the only endpoints the gateway forwards:
+
+| Endpoint | Serves | Body |
+|---|---|---|
+| `POST /v1/chat/completions` | chat, ocr | JSON |
+| `POST /v1/completions` | chat | JSON |
+| `POST /v1/embeddings` | embed | JSON |
+| `POST /v1/rerank` | rerank | JSON (Cohere format) |
+| `POST /v1/audio/transcriptions` | asr | multipart, up to `--max-upload-mib` (25) |
+
 The first request for a model starts its runtime container. The very first request also pulls the runtime image (several GB) outside the model's load timeout, so it can take a while.
 
 ### The catalog
@@ -259,7 +292,7 @@ models:
     load_timeout: 3m                    # queue_timeout defaults to load_timeout + 1m
 ```
 
-See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog.
+See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog, and [`catalog/prod.yaml`](catalog/prod.yaml) for a ~96 GB GPU (vLLM chat and OCR with standby, TEI, speaches large-v3).
 
 ## Operating the gateway
 
@@ -270,15 +303,16 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models status` | Per-model mode, phase, reserved/needed/learned VRAM, in-flight and queued requests; alias table; budget use. |
 | `vramgate models activate <id>…` | Pin models: load them now and never evict them. `--on-demand` makes them evictable instead. |
 | `vramgate models swap <alias> <from> <to>` | Point an alias at another model, with zero downtime when both fit, and roll back on failure. |
+| `vramgate models standby <id>…` | Put idle on-demand models to sleep now (vLLM, `standby_mib`). They keep only their standby VRAM; the next request wakes them. |
 | `vramgate models deactivate <id>… \| --all` | Drain, unload and disable. Persistent: a disabled model isn't served, not even on demand, until it is activated again. |
 | `vramgate models list` | Catalog models and whether they're pulled. |
 
 Example `models status` from the smoke test:
 
 ```text
-MODEL                  MODE       PHASE  RESERVED  NEED  LEARNED  IN-FLIGHT  QUEUED  REASON
-qwen2.5-0.5b-instruct  on-demand  ready  1024      1024  540      0          0
-qwen2.5-1.5b-instruct  on-demand  ready  2048      2048  1198     0          0
+MODEL                  MODE       PHASE  RESERVED  NEED  LEARNED  STANDBY  IN-FLIGHT  QUEUED  REASON
+qwen2.5-0.5b-instruct  on-demand  ready  1024      1024  540      -        0          0
+qwen2.5-1.5b-instruct  on-demand  ready  2048      2048  1198     -        0          0
 
 VRAM reserved 3072 of 5632 MiB
 alias chat -> qwen2.5-1.5b-instruct
@@ -300,7 +334,7 @@ alias chat -> qwen2.5-1.5b-instruct
 | **Model supply chain** | Repos pinned to a commit. Every file checked against the SHA-256 (or git blob id) the hub publishes for that commit, so corruption and CDN or transport tampering are caught; the hub itself is trusted. https-only hub. Pickle weights refused by default. Files appear in the store only when complete and verified. |
 | **Runtime images** | Pinned by digest. Catalog `args` that override vramgate's flags or make llama-server fetch weights (`--hf-*`, `-hf*`, `*-url`) are rejected. Runtimes start with `--offline`. |
 | **Runtime containers** | Unprivileged user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory (16 GiB) limits, read-only model mounts, GPU via CDI, ports on `127.0.0.1` only. |
-| **Request path** | `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema; runtime errors pass through. |
+| **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema; runtime errors pass through. |
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 
 ## Testing
@@ -309,15 +343,16 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 
 | Layer | What it covers | Command |
 |---|---|---|
-| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (177 test functions across all layers) | `make test` |
-| **Property-based** | Random event sequences against the pure core, checking the five invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
-| **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM | `go test -race ./test/integration` |
-| **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), full stop | `make e2e-gpu` |
+| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (252 test functions across all layers) | `make test` |
+| **Property-based** | Random event sequences against the pure core, checking the six invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
+| **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors | `go test -race ./test/integration` |
+| **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), one request per modality (embeddings, rerank, transcription of generated speech, OCR of a rendered image), route allowlist, full stop | `make e2e-gpu` |
 
 ```bash
 make test      # unit, property-based and integration tests (no GPU needed)
 make lint      # golangci-lint
-make e2e-gpu   # real-GPU smoke test (pulls ~1.6 GB of models; needs curl, jq, Docker)
+make e2e-gpu   # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime images;
+               # needs curl, jq, Docker, ImageMagick and espeak-ng or pico2wave)
 ```
 
 ## Limitations
@@ -327,6 +362,8 @@ make e2e-gpu   # real-GPU smoke test (pulls ~1.6 GB of models; needs curl, jq, D
 - The first request for a model whose runtime image still has to be pulled can time out for the client (`504`), while the load carries on in the background.
 - In development mode, runtime containers sit on Docker's default bridge and have network egress. The internal no-egress network arrives with the deployment milestone.
 - Bind mounts are not SELinux-relabelled, so hosts with SELinux in enforcing mode are not supported yet.
+- The prod profile has not run on prod hardware yet. `catalog/prod.yaml` is parsed and dry-run in CI, and vLLM is covered by adapter tests against a fake. Two assumptions stay open until it runs (design §13): vLLM sleep mode works for the chosen models in the pinned vLLM version, and several vLLM instances share one GPU with their computed `--gpu-memory-utilization`.
+- A runtime found asleep when the gateway starts is not adopted: it is removed, and its model is loaded again when needed.
 
 ## Roadmap
 
@@ -334,7 +371,7 @@ make e2e-gpu   # real-GPU smoke test (pulls ~1.6 GB of models; needs curl, jq, D
 |---|---|:-:|
 | **M1 Hello GPU** | Catalog, verified `models pull`, Docker backend, llama.cpp adapter, proxy, one on-demand model end to end | ✅ |
 | **M2 Scheduler** | VRAM budget, pinned/on-demand, LRU eviction, aliases, swap with rollback, state, adoption, learned VRAM, integration harness | ✅ |
-| **M3 All runtimes** | vLLM (warm standby via sleep mode), TEI embed + rerank, speaches ASR, VL OCR | ⬜ |
+| **M3 All runtimes** | vLLM (warm standby via sleep mode), TEI embed + rerank, speaches ASR, VL OCR | ✅ |
 | **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ⬜ |
 | **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ⬜ |
 | **M6 Production polish** | Metrics and dashboards, `doctor`, egress-block tests, signed releases (SBOM, cosign, SLSA), threat model | ⬜ |
