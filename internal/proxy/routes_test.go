@@ -230,12 +230,12 @@ func TestRewriterChangesRequestAndResponse(t *testing.T) {
 		t.Errorf("Rewrite got route %q model %q; want the route and the resolved model", rw.route, rw.model)
 	}
 
-	// Errors from the runtime pass through without the response rewrite.
+	// Errors from the runtime keep their status and become OpenAI errors.
 	req := httptest.NewRequest(http.MethodPost, "/v1/rerank", strings.NewReader(`{"model":"rr"}`))
 	req.Header.Set("X-Fail", "1")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnprocessableEntity || rec.Body.String() != "answer" {
+	if rec.Code != http.StatusUnprocessableEntity || errorCode(t, rec) != "upstream_error" || !strings.Contains(rec.Body.String(), `"message":"answer"`) {
 		t.Fatalf("error response: %d %q", rec.Code, rec.Body)
 	}
 
@@ -261,5 +261,121 @@ func TestRewriteErrorIsBadRequest(t *testing.T) {
 	}
 	if released.Load() != 1 {
 		t.Fatal("admission not released after a rewrite error")
+	}
+}
+
+func TestRewrittenRouteErrorsUseTheOpenAIFormat(t *testing.T) {
+	long := strings.Repeat("x", 3000)
+	for name, tc := range map[string]struct {
+		body, want string
+		status     int
+	}{
+		"json error field": {`{"error":"bad input","error_type":"Validation"}`, `"message":"bad input"`, http.StatusUnprocessableEntity},
+		"plain text":       {"boom", `"message":"boom"`, http.StatusInternalServerError},
+		"long":             {long, `"message":"` + strings.Repeat("x", maxErrorMessage) + `"`, http.StatusBadRequest},
+	} {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+			fmt.Fprint(w, tc.body)
+		}))
+		res := &fakeResolver{
+			model:  catalog.Model{ID: "rr", Modality: catalog.ModalityRerank},
+			target: Target{Endpoint: upstream.URL, Timeout: time.Minute, Rewriter: &fakeRewriter{}},
+		}
+		rec := postTo(t, New(res, discard), "/v1/rerank", "application/json", []byte(`{"model":"rr"}`))
+		upstream.Close()
+		if rec.Code != tc.status || errorCode(t, rec) != "upstream_error" || !strings.Contains(rec.Body.String(), tc.want) {
+			t.Errorf("%s: got %d %s", name, rec.Code, rec.Body)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("%s: Content-Type = %q", name, ct)
+		}
+	}
+}
+
+func TestUpstreamURLIsCanonical(t *testing.T) {
+	var gotURI string
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		gotURI = r.RequestURI
+	}))
+	defer upstream.Close()
+	res := &fakeResolver{target: Target{Endpoint: upstream.URL, Timeout: time.Minute}}
+	for _, path := range []string{"/v1/chat/completions?level=1", "/v1/chat/completions?"} {
+		gotURI = ""
+		if rec := postTo(t, New(res, discard), path, "application/json", []byte(`{"model":"m"}`)); rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		if gotURI != "/v1/chat/completions" {
+			t.Errorf("%s reached the runtime as %q", path, gotURI)
+		}
+	}
+	// A percent-encoded spelling of a route path is not the route, and
+	// never reaches a runtime (the handler is mounted by exact path).
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/complet%69ons?level=1", strings.NewReader(`{"model":"m"}`))
+	req.URL.Path = "/v1/chat/completions" // what the mux hands the handler after decoding
+	req.URL.RawPath = "/v1/chat/complet%69ons"
+	gotURI = ""
+	rec := httptest.NewRecorder()
+	New(res, discard).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotURI != "/v1/chat/completions" {
+		t.Errorf("encoded path: %d, runtime saw %q", rec.Code, gotURI)
+	}
+}
+
+func TestJSONModelKeyMustBeUnambiguous(t *testing.T) {
+	res := &fakeResolver{}
+	h := New(res, discard)
+	for _, body := range []string{`{"model":"a","MODEL":"b"}`, `{"Model":"a"}`, `{"model":"a","mOdEl":"a"}`} {
+		rec := postTo(t, h, "/v1/chat/completions", "application/json", []byte(body))
+		if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_request" {
+			t.Errorf("%s: got %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	if len(res.lookups) != 0 {
+		t.Fatalf("resolver used: %v", res.lookups)
+	}
+}
+
+// multipartBody builds a form from raw parts: each is header lines and a body.
+func multipartBody(parts ...[2]string) ([]byte, string) {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString("--XB\r\n" + p[0] + "\r\n\r\n" + p[1] + "\r\n")
+	}
+	b.WriteString("--XB--\r\n")
+	return []byte(b.String()), "multipart/form-data; boundary=XB"
+}
+
+func TestMultipartModelFieldIsUnambiguous(t *testing.T) {
+	const field = `Content-Disposition: form-data; name="model"`
+	file := [2]string{`Content-Disposition: form-data; name="file"; filename="a.wav"`, strings.Repeat("a", 200000)}
+	for name, tc := range map[string]struct {
+		parts [][2]string
+		want  string // model, or "" for a 400
+	}{
+		"duplicate":            {[][2]string{{field, "a"}, {field, "b"}}, ""},
+		"duplicate after file": {[][2]string{{field, "a"}, file, {field, "b"}}, ""},
+		"quoted-printable":     {[][2]string{{field + "\r\nContent-Transfer-Encoding: quoted-printable", "a=62"}}, ""},
+		"base64":               {[][2]string{{field + "\r\nContent-Transfer-Encoding: base64", "YQ=="}}, ""},
+		"8bit is fine":         {[][2]string{{field + "\r\nContent-Transfer-Encoding: 8bit", "a"}}, "a"},
+		"after a large file":   {[][2]string{file, {field, "a"}}, "a"},
+		"filename is no field": {[][2]string{{field + `; filename="x"`, "b"}, {field, "a"}}, "a"},
+	} {
+		body, ct := multipartBody(tc.parts...)
+		got, err := multipartModel(ct, body)
+		if tc.want == "" {
+			if err == nil {
+				t.Errorf("%s: accepted model %q", name, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %q, %v; want %q", name, got, err, tc.want)
+		}
+	}
+	body, ct := multipartBody([2]string{field, "a"}, [2]string{field, "b"})
+	rec := postTo(t, New(&fakeResolver{}, discard), "/v1/audio/transcriptions", ct, body)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_request" || !strings.Contains(rec.Body.String(), "more than one model field") {
+		t.Errorf("duplicate over HTTP: %d %s", rec.Code, rec.Body)
 	}
 }

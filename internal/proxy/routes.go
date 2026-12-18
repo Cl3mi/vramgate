@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"strings"
 
 	"github.com/Cl3mi/vramgate/internal/catalog"
 )
@@ -45,8 +46,11 @@ func routeFor(path string) (Route, bool) {
 }
 
 var (
-	errNoJSONModel      = errors.New(`request body must be JSON with a "model" field`)
-	errNoMultipartModel = errors.New(`request body must be multipart/form-data with a "model" field`)
+	errNoJSONModel        = errors.New(`request body must be JSON with a "model" field`)
+	errNoMultipartModel   = errors.New(`request body must be multipart/form-data with a "model" field`)
+	errAmbiguousJSONModel = errors.New(`request body has more than one "model" key`)
+	errDuplicateModel     = errors.New("multipart body has more than one model field")
+	errModelEncoding      = errors.New("the model field must not use a Content-Transfer-Encoding")
 )
 
 // maxModelField bounds the multipart "model" value; model ids and aliases
@@ -58,34 +62,65 @@ func (rt Route) model(contentType string, body []byte) (string, error) {
 	if rt.Multipart {
 		return multipartModel(contentType, body)
 	}
-	var req struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil || req.Model == "" {
+	// encoding/json matches keys case-insensitively and the last one wins,
+	// while other parsers may read a different one. Only an exact, single
+	// "model" key is accepted, so the gateway and the runtime agree.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
 		return "", errNoJSONModel
 	}
-	return req.Model, nil
+	for k := range fields {
+		if k != "model" && strings.EqualFold(k, "model") {
+			return "", errAmbiguousJSONModel
+		}
+	}
+	var name string
+	if err := json.Unmarshal(fields["model"], &name); err != nil || name == "" {
+		return "", errNoJSONModel
+	}
+	return name, nil
 }
 
-// multipartModel returns the value of the "model" form field.
+// multipartModel returns the value of the "model" form field. A body with
+// more than one such field, or one with a transfer encoding that other
+// parsers decode differently from Go, is rejected.
 func multipartModel(contentType string, body []byte) (string, error) {
 	mt, params, err := mime.ParseMediaType(contentType)
 	if err != nil || mt != "multipart/form-data" || params["boundary"] == "" {
 		return "", errNoMultipartModel
 	}
 	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	var model string
+	found := false
 	for {
-		part, err := mr.NextPart()
-		if err != nil { // io.EOF: no model field
+		// NextRawPart: Go would decode quoted-printable parts, other parsers
+		// read them raw.
+		part, err := mr.NextRawPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
 			return "", errNoMultipartModel
 		}
 		if part.FormName() != "model" || part.FileName() != "" {
 			continue
 		}
+		if found {
+			return "", errDuplicateModel
+		}
+		switch strings.ToLower(strings.TrimSpace(part.Header.Get("Content-Transfer-Encoding"))) {
+		case "", "none", "7bit", "8bit", "binary":
+		default:
+			return "", errModelEncoding
+		}
 		v, err := io.ReadAll(io.LimitReader(part, maxModelField+1))
 		if err != nil || len(v) == 0 || len(v) > maxModelField {
 			return "", errNoMultipartModel
 		}
-		return string(v), nil
+		model, found = string(v), true
 	}
+	if !found {
+		return "", errNoMultipartModel
+	}
+	return model, nil
 }

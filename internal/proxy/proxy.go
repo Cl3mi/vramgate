@@ -5,6 +5,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -168,10 +169,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(upstream)
+			// The upstream URL is canonical: the client's raw path and query
+			// never reach the runtime.
+			path := route.Path
 			if up.Path != "" {
-				pr.Out.URL.Path = strings.TrimSuffix(upstream.Path, "/") + up.Path
-				pr.Out.URL.RawPath = ""
+				path = up.Path
 			}
+			pr.Out.URL.Path = strings.TrimSuffix(upstream.Path, "/") + path
+			pr.Out.URL.RawPath = ""
+			pr.Out.URL.RawQuery = ""
+			pr.Out.URL.ForceQuery = false
 			if up.ContentType != "" {
 				pr.Out.Header.Set("Content-Type", up.ContentType)
 			}
@@ -188,7 +195,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.Out.TransferEncoding = nil
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			if up.Response == nil || resp.StatusCode != http.StatusOK {
+			if up.Response == nil {
+				return nil
+			}
+			if resp.StatusCode < 200 || resp.StatusCode > 299 {
+				openAIError(resp)
+				return nil
+			}
+			if resp.StatusCode != http.StatusOK {
 				return nil
 			}
 			return rewriteResponse(resp, up.Response)
@@ -230,4 +244,48 @@ func rewriteResponse(resp *http.Response, rewrite func([]byte) ([]byte, error)) 
 	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
 	resp.TransferEncoding = nil
 	return nil
+}
+
+// maxErrorMessage bounds the runtime's error text that is passed on.
+const maxErrorMessage = 1024
+
+// openAIError replaces the body of a failed runtime response with an error
+// in the OpenAI format, keeping the status. The message is the runtime's
+// "error" field if its body is JSON with one, else the start of the body.
+func openAIError(resp *http.Response) {
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	_ = resp.Body.Close()
+	msg := strings.TrimSpace(string(data))
+	var f struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal(data, &f) == nil && len(f.Error) > 0 {
+		var s string
+		var o struct {
+			Message string `json:"message"`
+		}
+		switch {
+		case json.Unmarshal(f.Error, &s) == nil:
+			msg = s
+		case json.Unmarshal(f.Error, &o) == nil && o.Message != "":
+			msg = o.Message
+		}
+	}
+	if len(msg) > maxErrorMessage {
+		msg = strings.ToValidUTF8(msg[:maxErrorMessage], "")
+	}
+	if msg == "" {
+		msg = "the model runtime answered " + resp.Status
+	}
+	typ := "invalid_request_error"
+	if resp.StatusCode >= http.StatusInternalServerError {
+		typ = "server_error"
+	}
+	out, _ := json.Marshal(errorBody{Error: errorDetail{Message: msg, Type: typ, Code: "upstream_error"}})
+	resp.Body = io.NopCloser(bytes.NewReader(out))
+	resp.ContentLength = int64(len(out))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	resp.Header.Set("Content-Type", "application/json")
+	resp.Header.Del("Content-Encoding")
+	resp.TransferEncoding = nil
 }
