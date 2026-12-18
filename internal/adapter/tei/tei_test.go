@@ -50,6 +50,15 @@ func TestContainerSpec(t *testing.T) {
 	}
 }
 
+func TestContainerSpecPassesMemoryMiB(t *testing.T) {
+	m := model()
+	m.MemoryMiB = 8192
+	spec, err := Adapter{}.ContainerSpec(m, "/store/bge@rev", adapter.Params{TotalMiB: 6144})
+	if err != nil || spec.MemoryMiB != 8192 {
+		t.Fatalf("MemoryMiB = %d, %v; want 8192", spec.MemoryMiB, err)
+	}
+}
+
 func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 	for _, arg := range []string{"--model-id", "--model-id=x/y", "--revision", "--port", "-p", "--hostname",
 		"--uds-path", "--huggingface-hub-cache", "--hf-api-token", "--hf-token=t", "--otlp-endpoint=http://x", "--api-key", "--api-key=k", "--max-client-batch-size", "--max-client-batch-size=64"} {

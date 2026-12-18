@@ -81,6 +81,10 @@ type Model struct {
 	// StandbyMiB is the VRAM a sleeping model keeps (vLLM sleep mode). 0
 	// means the model is unloaded instead of put to sleep.
 	StandbyMiB int `yaml:"standby_mib"`
+	// MemoryMiB caps the runtime container's RAM. 0 keeps the backend's
+	// default (16 GiB). A vLLM model with standby_mib needs room for its
+	// weights, which sleep mode copies to CPU memory.
+	MemoryMiB int `yaml:"memory_mib"`
 }
 
 // Source pins the model weights to a Hugging Face Hub commit.
@@ -89,6 +93,9 @@ type Source struct {
 	Revision string   `yaml:"revision"`
 	Include  []string `yaml:"include"`
 }
+
+// maxMemoryMiB bounds memory_mib (1 TiB).
+const maxMemoryMiB = 1 << 20
 
 var (
 	idPattern       = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
@@ -190,6 +197,15 @@ func (c *Catalog) Validate() error {
 			bad("standby_mib must be positive")
 		case m.StandbyMiB >= m.VRAMEstimateMiB:
 			bad("standby_mib (%d) must be less than vram_estimate_mib (%d)", m.StandbyMiB, m.VRAMEstimateMiB)
+		}
+		// A model with standby_mib but no memory_mib is allowed: the weights
+		// may fit the default limit, and the catalog does not know their size.
+		switch {
+		case m.MemoryMiB == 0:
+		case m.MemoryMiB < 0:
+			bad("memory_mib must be positive")
+		case m.MemoryMiB > maxMemoryMiB:
+			bad("memory_mib (%d) must be at most %d", m.MemoryMiB, maxMemoryMiB)
 		}
 		if !digestPattern.MatchString(m.Image) {
 			bad("image must be pinned by digest (…@sha256:<64 hex>), got %q", m.Image)

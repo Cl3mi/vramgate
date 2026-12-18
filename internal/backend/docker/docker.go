@@ -85,9 +85,12 @@ type createRequest struct {
 	HostConfig   hostConfig          `json:"HostConfig"`
 }
 
-// runtimeMemoryLimit caps container memory; MemorySwap == Memory disables
-// swap beyond the limit.
+// runtimeMemoryLimit caps container memory unless the Spec asks for more;
+// MemorySwap == Memory disables swap beyond the limit.
 const runtimeMemoryLimit = 16 << 30
+
+// maxMemoryMiB bounds Spec.MemoryMiB (1 TiB).
+const maxMemoryMiB = 1 << 20
 
 // tmpfsDenied are directories a tmpfs must not replace or sit below.
 var tmpfsDenied = []string{"/dev", "/proc", "/sys", "/etc"}
@@ -160,6 +163,9 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 	if spec.ShmMiB < 0 || spec.ShmMiB > maxShmMiB {
 		return backend.Instance{}, fmt.Errorf("start %s: ShmMiB %d must be 0 or between 1 and %d", spec.Name, spec.ShmMiB, maxShmMiB)
 	}
+	if spec.MemoryMiB < 0 || spec.MemoryMiB > maxMemoryMiB {
+		return backend.Instance{}, fmt.Errorf("start %s: MemoryMiB %d must be 0 or between 1 and %d", spec.Name, spec.MemoryMiB, maxMemoryMiB)
+	}
 	image := canonicalRef(spec.Image)
 	if err := b.ensureImage(ctx, image); err != nil {
 		return backend.Instance{}, err
@@ -183,6 +189,10 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		req.HostConfig.Tmpfs[target] = tmpfsOpts + size
 	}
 	req.HostConfig.ShmSize = int64(spec.ShmMiB) << 20
+	if spec.MemoryMiB > 0 {
+		req.HostConfig.Memory = int64(spec.MemoryMiB) << 20
+		req.HostConfig.MemorySwap = req.HostConfig.Memory
+	}
 	for _, m := range spec.Mounts {
 		req.HostConfig.Mounts = append(req.HostConfig.Mounts, mount{Type: "bind", Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly})
 	}

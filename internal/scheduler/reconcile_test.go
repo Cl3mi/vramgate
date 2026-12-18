@@ -237,6 +237,10 @@ func TestSpecHashOfLlamaCppIsStable(t *testing.T) {
 	if got := specHash(spec); got != "be9c8c3f891d0bdd" {
 		t.Fatalf("specHash = %s, want be9c8c3f891d0bdd (the M2 value)", got)
 	}
+	m.MemoryMiB = 40960
+	if withMem, err := (llamacpp.Adapter{}).ContainerSpec(m, "/store/qwen@rev", adapter.Params{TotalMiB: 6144}); err != nil || specHash(withMem) == "be9c8c3f891d0bdd" {
+		t.Fatalf("memory_mib does not change the hash (err %v)", err)
+	}
 	spec.ShmMiB = 2048
 	spec.Tmpfs = map[string]string{"/cache": "1g"}
 	if specHash(spec) == "be9c8c3f891d0bdd" {

@@ -279,6 +279,41 @@ func TestStartAddsTmpfsAndShm(t *testing.T) {
 	}
 }
 
+func TestStartMemoryLimit(t *testing.T) {
+	for name, tc := range map[string]struct {
+		memoryMiB int
+		want      int64
+	}{
+		"default":  {0, runtimeMemoryLimit},
+		"explicit": {40960, 40960 << 20},
+	} {
+		e, c := newEngine(t)
+		spec := testSpec()
+		spec.MemoryMiB = tc.memoryMiB
+		if _, err := New(c, "").Start(context.Background(), spec); err != nil {
+			t.Fatalf("%s: Start: %v", name, err)
+		}
+		hc := e.created[0].HostConfig
+		if hc.Memory != tc.want || hc.MemorySwap != tc.want {
+			t.Errorf("%s: Memory = %d, MemorySwap = %d, want both %d (swap off)", name, hc.Memory, hc.MemorySwap, tc.want)
+		}
+	}
+}
+
+func TestStartRejectsBadMemoryMiB(t *testing.T) {
+	for _, n := range []int{-1, 1<<20 + 1} {
+		e, c := newEngine(t)
+		spec := testSpec()
+		spec.MemoryMiB = n
+		if _, err := New(c, "").Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "MemoryMiB") {
+			t.Fatalf("MemoryMiB %d: Start err = %v, want MemoryMiB rejection", n, err)
+		}
+		if len(e.created) != 0 {
+			t.Fatal("engine was contacted")
+		}
+	}
+}
+
 func TestStartDefaultsShmAndTmpfs(t *testing.T) {
 	e, c := newEngine(t)
 	if _, err := New(c, "").Start(context.Background(), testSpec()); err != nil {

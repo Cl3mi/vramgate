@@ -77,9 +77,10 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params)
 			"HOME=/tmp", "XDG_CACHE_HOME=/tmp/.cache", "HF_HOME=/tmp/hf", "HUGGINGFACE_HUB_CACHE=/tmp/hf/hub",
 			"HF_HUB_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1", "DO_NOT_TRACK=1",
 		},
-		Mounts: []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
-		GPU:    true,
-		Port:   port,
+		Mounts:    []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
+		GPU:       true,
+		Port:      port,
+		MemoryMiB: m.MemoryMiB,
 	}, nil
 }
 

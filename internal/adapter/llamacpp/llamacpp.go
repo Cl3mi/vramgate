@@ -70,12 +70,13 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params)
 		cmd = append(cmd, "--mmproj", path.Join(modelsDir, mmproj))
 	}
 	return backend.Spec{
-		Image:  m.Image,
-		Cmd:    append(cmd, m.Args...),
-		Env:    []string{"HOME=/tmp"},
-		Mounts: []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
-		GPU:    true,
-		Port:   port,
+		Image:     m.Image,
+		Cmd:       append(cmd, m.Args...),
+		Env:       []string{"HOME=/tmp"},
+		Mounts:    []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
+		GPU:       true,
+		Port:      port,
+		MemoryMiB: m.MemoryMiB,
 	}, nil
 }
 

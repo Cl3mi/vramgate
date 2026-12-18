@@ -43,6 +43,15 @@ func TestContainerSpec(t *testing.T) {
 	}
 }
 
+func TestContainerSpecPassesMemoryMiB(t *testing.T) {
+	m := model("qwen-q4_k_m.gguf")
+	m.MemoryMiB = 8192
+	spec, err := Adapter{}.ContainerSpec(m, "/store/qwen@rev", adapter.Params{TotalMiB: 6144})
+	if err != nil || spec.MemoryMiB != 8192 {
+		t.Fatalf("MemoryMiB = %d, %v; want 8192", spec.MemoryMiB, err)
+	}
+}
+
 func TestContainerSpecNeedsExactlyOneLiteralGGUF(t *testing.T) {
 	for _, include := range [][]string{
 		nil,

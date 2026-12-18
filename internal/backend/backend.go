@@ -34,6 +34,9 @@ type Spec struct {
 	Tmpfs map[string]string `json:",omitempty"`
 	// ShmMiB sizes /dev/shm; 0 keeps the platform default (64 MiB on Docker).
 	ShmMiB int `json:",omitempty"`
+	// MemoryMiB caps the container's RAM (swap stays off); 0 keeps the
+	// backend's default.
+	MemoryMiB int `json:",omitempty"`
 }
 
 // Instance is a runtime container known to the backend.

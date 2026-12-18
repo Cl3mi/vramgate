@@ -65,11 +65,12 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params)
 		"ENABLE_UI=false", "STT_MODEL_TTL=-1", "LOG_LEVEL=info",
 	}
 	return backend.Spec{
-		Image:  m.Image,
-		Env:    append(env, m.Args...),
-		Mounts: []backend.Mount{{Source: hub, Target: hubDir, ReadOnly: true}},
-		GPU:    true,
-		Port:   port,
+		Image:     m.Image,
+		Env:       append(env, m.Args...),
+		Mounts:    []backend.Mount{{Source: hub, Target: hubDir, ReadOnly: true}},
+		GPU:       true,
+		Port:      port,
+		MemoryMiB: m.MemoryMiB,
 	}, nil
 }
 

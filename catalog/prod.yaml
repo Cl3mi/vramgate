@@ -27,6 +27,9 @@ models:
                 model.safetensors.index.json, "model-*.safetensors"]
     vram_estimate_mib: 45056
     standby_mib: 2048
+    # Sleep mode copies the ~29 GiB of FP8 weights into container RAM, and the
+    # default limit is 16 GiB: weights plus ~10 GiB for vLLM's own process.
+    memory_mib: 40960
     args: [--max-model-len, "32768"]
     load_timeout: 15m
 
@@ -42,6 +45,9 @@ models:
                 model.safetensors.index.json, "model-*.safetensors"]
     vram_estimate_mib: 20480
     standby_mib: 2048
+    # Sleep mode copies the ~9.4 GiB of FP8 weights into container RAM: weights
+    # plus ~10 GiB for vLLM's own process, rounded up.
+    memory_mib: 20480
     args: [--max-model-len, "16384"]
     load_timeout: 10m
 

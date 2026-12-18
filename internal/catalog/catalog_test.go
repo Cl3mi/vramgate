@@ -137,6 +137,10 @@ func TestValidate(t *testing.T) {
 		{"vllm standby", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", 256 }, ""},
 		{"standby on llamacpp", func(c *Catalog) { c.Models[0].StandbyMiB = 256 }, "standby_mib: runtime llamacpp has no standby"},
 		{"negative standby", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", -1 }, "standby_mib must be positive"},
+		{"memory_mib", func(c *Catalog) { c.Models[0].MemoryMiB = 40960 }, ""},
+		{"memory_mib at the maximum", func(c *Catalog) { c.Models[0].MemoryMiB = maxMemoryMiB }, ""},
+		{"negative memory_mib", func(c *Catalog) { c.Models[0].MemoryMiB = -1 }, "memory_mib must be positive"},
+		{"memory_mib too large", func(c *Catalog) { c.Models[0].MemoryMiB = maxMemoryMiB + 1 }, "memory_mib (1048577) must be at most 1048576"},
 		{"standby not below estimate", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", 1024 }, "standby_mib (1024) must be less than vram_estimate_mib (1024)"},
 	}
 	for _, tt := range tests {
@@ -154,6 +158,16 @@ func TestValidate(t *testing.T) {
 				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseMemoryMiB(t *testing.T) {
+	c, err := Parse([]byte(validYAML + "    memory_mib: 40960\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if m, _ := c.Get("qwen-chat"); m.MemoryMiB != 40960 {
+		t.Errorf("MemoryMiB = %d, want 40960", m.MemoryMiB)
 	}
 }
 

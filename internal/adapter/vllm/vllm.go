@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -27,18 +28,31 @@ const (
 // wakePoll is how often Wake checks whether the runtime is awake.
 var wakePoll = 500 * time.Millisecond
 
+// reservedFlags are the long flags vramgate sets, or that would point vLLM
+// at files, sockets or services outside the verified model directory, or run
+// code shipped with the model.
+var reservedFlags = []string{
+	"--model", "--host", "--port", "--served-model-name", "--gpu-memory-utilization",
+	"--enable-sleep-mode", "--download-dir", "--tokenizer", "--trust-remote-code",
+	"--api-key", "--uds", "--kv-cache-memory-bytes", "--num-gpu-blocks-override",
+	"--allowed-local-media-path", "--otlp-traces-endpoint", "--kv-events-config", "--config",
+}
+
 // reservedArg reports whether a catalog arg (compared on the part before
-// "=", with vLLM's underscore spelling folded to dashes) overrides
-// vramgate's settings, points vLLM at files outside the verified model
-// directory, or runs code shipped with the model.
+// "=", with vLLM's underscore spelling folded to dashes) is a reserved flag,
+// an abbreviation of one (argparse accepts any unambiguous prefix of a long
+// flag), any --ssl-* flag, or a flag naming a URL or endpoint. Only full
+// names can be matched against the last two patterns.
 func reservedArg(arg string) bool {
 	name, _, _ := strings.Cut(arg, "=")
-	switch strings.ReplaceAll(name, "_", "-") {
-	case "--model", "--host", "--port", "--served-model-name", "--gpu-memory-utilization",
-		"--enable-sleep-mode", "--download-dir", "--tokenizer", "--trust-remote-code":
+	name = strings.ReplaceAll(name, "_", "-")
+	if !strings.HasPrefix(name, "--") {
+		return false
+	}
+	if strings.HasPrefix(name, "--ssl") || strings.HasSuffix(name, "-url") || strings.HasSuffix(name, "-endpoint") {
 		return true
 	}
-	return false
+	return slices.ContainsFunc(reservedFlags, func(flag string) bool { return strings.HasPrefix(flag, name) })
 }
 
 // Adapter is the vLLM adapter. vLLM speaks the OpenAI API, so requests pass
@@ -70,14 +84,17 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, p adapter.Params)
 		}
 	}
 	util := math.Floor(float64(m.VRAMEstimateMiB)*1000/float64(p.TotalMiB)) / 1000
-	cmd := []string{
-		modelsDir,
+	if util <= 0 {
+		return backend.Spec{}, fmt.Errorf("model %s: vram_estimate_mib %d is too small for a GPU of %d MiB (--gpu-memory-utilization would be 0)", m.ID, m.VRAMEstimateMiB, p.TotalMiB)
+	}
+	// The catalog args come first and vramgate's flags last: argparse is
+	// last-wins, so nothing in the catalog can override them.
+	cmd := slices.Concat([]string{modelsDir}, m.Args, []string{
 		"--served-model-name", m.ID,
 		"--host", "0.0.0.0",
 		"--port", strconv.Itoa(port),
 		"--gpu-memory-utilization", strconv.FormatFloat(util, 'f', 3, 64),
-	}
-	cmd = append(cmd, m.Args...)
+	})
 	env := []string{
 		"HOME=/tmp", "XDG_CACHE_HOME=" + cacheDir, "HF_HOME=" + cacheDir + "/hf", "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1",
 		"HF_HUB_DISABLE_TELEMETRY=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1",
@@ -89,14 +106,15 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, p adapter.Params)
 		env = append(env, "VLLM_SERVER_DEV_MODE=1")
 	}
 	return backend.Spec{
-		Image:  m.Image,
-		Cmd:    cmd,
-		Env:    env,
-		Mounts: []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
-		GPU:    true,
-		Port:   port,
-		Tmpfs:  map[string]string{cacheDir: "8g"}, // compile caches; memory is used only as filled
-		ShmMiB: 2048,
+		Image:     m.Image,
+		Cmd:       cmd,
+		Env:       env,
+		Mounts:    []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
+		GPU:       true,
+		Port:      port,
+		Tmpfs:     map[string]string{cacheDir: "8g"}, // compile caches; memory is used only as filled
+		ShmMiB:    2048,
+		MemoryMiB: m.MemoryMiB,
 	}, nil
 }
 

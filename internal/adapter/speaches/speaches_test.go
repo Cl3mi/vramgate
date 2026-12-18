@@ -78,6 +78,15 @@ func TestContainerSpec(t *testing.T) {
 	}
 }
 
+func TestContainerSpecPassesMemoryMiB(t *testing.T) {
+	m := model()
+	m.MemoryMiB = 8192
+	spec, err := Adapter{}.ContainerSpec(m, pulled(t), adapter.Params{TotalMiB: 6144})
+	if err != nil || spec.MemoryMiB != 8192 {
+		t.Fatalf("MemoryMiB = %d, %v; want 8192", spec.MemoryMiB, err)
+	}
+}
+
 func TestContainerSpecNeedsTheCacheView(t *testing.T) {
 	_, err := Adapter{}.ContainerSpec(model(), filepath.Join(t.TempDir(), "whisper-small@"+rev), adapter.Params{})
 	if !errors.Is(err, adapter.ErrIncompleteStore) || !strings.Contains(err.Error(), "vramgate models pull whisper-small") {

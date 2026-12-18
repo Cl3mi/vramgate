@@ -52,7 +52,7 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.IntVar(&f.gpuIndex, "gpu-index", 0, "GPU to read with nvidia-smi")
 	fs.IntVar(&f.budgetMiB, "vram-budget-mib", 0, "VRAM the scheduler may reserve; 0 means GPU total minus --vram-margin-mib")
 	fs.IntVar(&f.marginMiB, "vram-margin-mib", 512, "VRAM kept free when the budget is derived from the GPU total")
-	fs.IntVar(&f.maxUploadMiB, "max-upload-mib", 25, "size limit of audio uploads (/v1/audio/transcriptions)")
+	fs.IntVar(&f.maxUploadMiB, "max-upload-mib", 25, "size limit of audio uploads (/v1/audio/transcriptions); a transcription holds about twice the limit in memory while it is rewritten")
 	fs.DurationVar(&f.drainTimeout, "drain-timeout", 2*time.Minute, "how long an unload waits for in-flight requests")
 	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
 	f.admin.register(fs)

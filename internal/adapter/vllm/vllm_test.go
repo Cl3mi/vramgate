@@ -41,10 +41,12 @@ func TestContainerSpec(t *testing.T) {
 	}
 	want := backend.Spec{
 		Image: "vllm/vllm-openai@sha256:abc",
+		// The catalog args come before vramgate's flags: argparse is
+		// last-wins, so vramgate's values cannot be overridden.
 		Cmd: []string{
-			"/models", "--served-model-name", "qwen3-30b", "--host", "0.0.0.0", "--port", "8000",
+			"/models", "--max-model-len", "32768",
+			"--served-model-name", "qwen3-30b", "--host", "0.0.0.0", "--port", "8000",
 			"--gpu-memory-utilization", "0.244", // 20000/81920 = 0.24414, rounded down
-			"--max-model-len", "32768",
 		},
 		Env:    env,
 		Mounts: []backend.Mount{{Source: "/store/qwen3-30b@x", Target: "/models", ReadOnly: true}},
@@ -88,6 +90,8 @@ func TestContainerSpecErrors(t *testing.T) {
 		"tokenizer":           {args: []string{"--tokenizer=/etc"}, total: 81920, want: "set by vramgate"},
 		"remote code":         {args: []string{"--trust-remote-code"}, total: 81920, want: "set by vramgate"},
 		"download dir":        {args: []string{"--download-dir", "/tmp"}, total: 81920, want: "set by vramgate"},
+		"tiny estimate":       {total: 100000000, want: "too small"},
+		"abbreviation":        {args: []string{"--gpu-mem=0.9"}, total: 81920, want: "set by vramgate"},
 	} {
 		m := model()
 		m.Args = tc.args
@@ -95,6 +99,48 @@ func TestContainerSpecErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
+	}
+}
+
+// TestReservedArgs: every flag that could change what vramgate set, or reach
+// beyond the model directory, is refused, in both spellings, and so is any
+// abbreviation of a reserved flag (argparse accepts unambiguous prefixes).
+func TestReservedArgs(t *testing.T) {
+	reserved := []string{
+		"--model", "--host", "--port", "--served-model-name", "--gpu-memory-utilization", "--enable-sleep-mode",
+		"--download-dir", "--tokenizer", "--trust-remote-code", "--api-key", "--uds", "--kv-cache-memory-bytes",
+		"--num-gpu-blocks-override", "--allowed-local-media-path", "--otlp-traces-endpoint", "--kv-events-config", "--config",
+		"--ssl-keyfile", "--ssl-certfile", "--ssl-ca-certs", "--ssl-cert-reqs",
+		"--tool-server-url", "--some-future-endpoint",
+	}
+	abbreviations := []string{
+		"--gpu-mem", "--served", "--kv-cache-memory", "--num-gpu", "--allowed-local", "--otlp", "--kv-events",
+		"--conf", "--ssl", "--api", "--uds", "--enable-sleep", "--trust", "--mod", "--ho", "--po", "--download", "--token",
+	}
+	for _, name := range append(reserved, abbreviations...) {
+		for _, arg := range []string{name, name + "=x", "--" + strings.ReplaceAll(name[2:], "-", "_") + "=x"} {
+			m := model()
+			m.Args = []string{arg}
+			if _, err := (Adapter{}).ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920}); err == nil || !strings.Contains(err.Error(), "set by vramgate") {
+				t.Errorf("arg %q: err = %v, want it refused", arg, err)
+			}
+		}
+	}
+	for _, arg := range []string{"--max-model-len", "--max-model-len=4096", "--dtype", "--enable-prefix-caching", "--model-impl", "--quantization", "32768", "0.9"} {
+		m := model()
+		m.Args = []string{arg}
+		if _, err := (Adapter{}).ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920}); err != nil {
+			t.Errorf("arg %q: %v", arg, err)
+		}
+	}
+}
+
+func TestContainerSpecPassesMemoryMiB(t *testing.T) {
+	m := model()
+	m.MemoryMiB = 40960
+	spec, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920})
+	if err != nil || spec.MemoryMiB != 40960 {
+		t.Fatalf("MemoryMiB = %d, %v; want 40960", spec.MemoryMiB, err)
 	}
 }
 

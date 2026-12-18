@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -50,8 +52,11 @@ func writeCatalog(t *testing.T) string {
 // TestShippedCatalogs parses the catalogs in catalog/ and dry-runs every
 // model through its adapter, as serve does at startup. prod.yaml is never
 // pulled in tests; this is its only check.
+// prodTotalMiB is the RTX PRO 6000 Blackwell as NVIDIA reports it.
+const prodTotalMiB = 97887
+
 func TestShippedCatalogs(t *testing.T) {
-	for file, totalMiB := range map[string]int{"dev.yaml": 6144, "prod.yaml": 98304} {
+	for file, totalMiB := range map[string]int{"dev.yaml": 6144, "prod.yaml": prodTotalMiB} {
 		cat, err := catalog.Load(filepath.Join("..", "..", "catalog", file))
 		if err != nil {
 			t.Fatalf("%s: %v", file, err)
@@ -62,6 +67,13 @@ func TestShippedCatalogs(t *testing.T) {
 		if file != "prod.yaml" {
 			continue
 		}
+		var sum int
+		for _, m := range cat.Models {
+			sum += m.VRAMEstimateMiB
+		}
+		if budget := prodTotalMiB - defaultMarginMiB(t); sum > budget {
+			t.Errorf("prod.yaml: vram_estimate_mib sums to %d, above the budget of %d MiB", sum, budget)
+		}
 		for _, alias := range []string{"chat", "embed", "rerank", "asr", "ocr"} {
 			m, ok := cat.Get(cat.Aliases[alias])
 			if !ok || string(m.Modality) != alias {
@@ -69,6 +81,19 @@ func TestShippedCatalogs(t *testing.T) {
 			}
 		}
 	}
+}
+
+// defaultMarginMiB is the default of serve's --vram-margin-mib.
+func defaultMarginMiB(t *testing.T) int {
+	t.Helper()
+	f := flag.NewFlagSet("serve", flag.ContinueOnError)
+	var cfg serveFlags
+	cfg.register(f)
+	v, err := strconv.Atoi(f.Lookup("vram-margin-mib").DefValue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
 }
 
 func TestRunUsageAndVersion(t *testing.T) {
@@ -236,7 +261,7 @@ func TestNewMux(t *testing.T) {
 	h := newMux(chat, models)
 	do := func(method, path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
+		h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(`{"model":"x"}`)))
 		return rec
 	}
 	if rec := do("GET", "/healthz"); rec.Code != 200 {
@@ -250,7 +275,8 @@ func TestNewMux(t *testing.T) {
 			t.Errorf("POST %s = %d, want the API handler", rt.Path, rec.Code)
 		}
 	}
-	for _, c := range [][2]string{{"GET", "/nope"}, {"GET", "/v1/chat/completions"}, {"POST", "/v1/foo"}, {"POST", "/v1/models/x"}} {
+	for _, c := range [][2]string{{"GET", "/nope"}, {"GET", "/v1/chat/completions"}, {"POST", "/v1/foo"}, {"POST", "/v1/models/x"},
+		{"POST", "/sleep"}, {"POST", "/collective_rpc"}, {"POST", "/v1/chat/completions/"}} {
 		rec := do(c[0], c[1])
 		var body struct {
 			Error struct {
