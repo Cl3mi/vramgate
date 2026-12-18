@@ -72,10 +72,15 @@ var (
 // model directory. vLLM sizes its KV cache from --gpu-memory-utilization, a
 // fraction of the whole GPU: it is the catalog estimate over the GPU total
 // (p.TotalMiB), rounded down to 3 decimals, so vLLM stays within what the
-// scheduler reserves. A model with standby_mib gets sleep mode and the
+// scheduler reserves. The total must be measured: with --gpu none it is the
+// budget, and the fraction of the real, larger GPU would exceed the
+// reservation. A model with standby_mib gets sleep mode and the
 // dev-mode endpoints that drive it (/sleep, /wake_up, /is_sleeping); the
 // gateway never routes to them. Caches go to a tmpfs, telemetry is off.
 func (Adapter) ContainerSpec(m catalog.Model, modelDir string, p adapter.Params) (backend.Spec, error) {
+	if !p.TotalMeasured {
+		return backend.Spec{}, fmt.Errorf("model %s: vLLM needs the GPU's real memory total; it cannot run with --gpu none", m.ID)
+	}
 	if p.TotalMiB <= 0 {
 		return backend.Spec{}, fmt.Errorf("model %s: the GPU total is unknown", m.ID)
 	}

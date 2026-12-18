@@ -47,8 +47,8 @@ func specHash(spec backend.Spec) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// NodeParams returns the adapter parameters of this node: the GPU total, or
-// budgetMiB when there is no GPU reader (g == nil).
+// NodeParams returns the adapter parameters of this node: the measured GPU
+// total, or budgetMiB, not measured, when there is no GPU reader (g == nil).
 func NodeParams(ctx context.Context, g gpu.GPU, budgetMiB int) (adapter.Params, error) {
 	if g == nil {
 		return adapter.Params{TotalMiB: budgetMiB}, nil
@@ -57,7 +57,7 @@ func NodeParams(ctx context.Context, g gpu.GPU, budgetMiB int) (adapter.Params, 
 	if err != nil {
 		return adapter.Params{}, fmt.Errorf("read GPU total: %w", err)
 	}
-	return adapter.Params{TotalMiB: total}, nil
+	return adapter.Params{TotalMiB: total, TotalMeasured: true}, nil
 }
 
 func (m *Manager) ourLabels() map[string]string {

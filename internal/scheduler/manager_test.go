@@ -766,11 +766,11 @@ func TestLookupAndTarget(t *testing.T) {
 
 func TestNodeParams(t *testing.T) {
 	p, err := NodeParams(context.Background(), gpu.NewFake(6144), 4096)
-	if err != nil || p.TotalMiB != 6144 {
-		t.Fatalf("NodeParams = %+v, %v; want the GPU total", p, err)
+	if err != nil || p.TotalMiB != 6144 || !p.TotalMeasured {
+		t.Fatalf("NodeParams = %+v, %v; want the measured GPU total", p, err)
 	}
 	p, err = NodeParams(context.Background(), nil, 4096)
-	if err != nil || p.TotalMiB != 4096 {
-		t.Fatalf("NodeParams without GPU = %+v, %v; want the budget", p, err)
+	if err != nil || p.TotalMiB != 4096 || p.TotalMeasured {
+		t.Fatalf("NodeParams without GPU = %+v, %v; want the budget, not measured", p, err)
 	}
 }

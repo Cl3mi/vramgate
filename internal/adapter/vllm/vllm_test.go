@@ -36,7 +36,7 @@ var env = []string{
 func TestContainerSpec(t *testing.T) {
 	m := model()
 	m.Args = []string{"--max-model-len", "32768"}
-	spec, err := Adapter{}.ContainerSpec(m, "/store/qwen3-30b@x", adapter.Params{TotalMiB: 81920})
+	spec, err := Adapter{}.ContainerSpec(m, "/store/qwen3-30b@x", adapter.Params{TotalMiB: 81920, TotalMeasured: true})
 	if err != nil {
 		t.Fatalf("ContainerSpec: %v", err)
 	}
@@ -64,7 +64,7 @@ func TestContainerSpec(t *testing.T) {
 func TestContainerSpecWithStandby(t *testing.T) {
 	m := model()
 	m.StandbyMiB = 2000
-	spec, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920})
+	spec, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920, TotalMeasured: true})
 	if err != nil {
 		t.Fatalf("ContainerSpec: %v", err)
 	}
@@ -96,10 +96,19 @@ func TestContainerSpecErrors(t *testing.T) {
 	} {
 		m := model()
 		m.Args = tc.args
-		_, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: tc.total})
+		_, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: tc.total, TotalMeasured: true})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
+	}
+}
+
+func TestContainerSpecNeedsAMeasuredGPUTotal(t *testing.T) {
+	// With --gpu none the total is the VRAM budget: vLLM would take its
+	// fraction of the real, larger GPU.
+	_, err := Adapter{}.ContainerSpec(model(), "/store/x", adapter.Params{TotalMiB: 61440})
+	if err == nil || !strings.Contains(err.Error(), "vLLM needs the GPU's real memory total; it cannot run with --gpu none") {
+		t.Fatalf("err = %v, want a refusal to guess the GPU total", err)
 	}
 }
 
@@ -122,7 +131,7 @@ func TestReservedArgs(t *testing.T) {
 		for _, arg := range []string{name, name + "=x", "--" + strings.ReplaceAll(name[2:], "-", "_") + "=x"} {
 			m := model()
 			m.Args = []string{arg}
-			if _, err := (Adapter{}).ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920}); err == nil || !strings.Contains(err.Error(), "set by vramgate") {
+			if _, err := (Adapter{}).ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920, TotalMeasured: true}); err == nil || !strings.Contains(err.Error(), "set by vramgate") {
 				t.Errorf("arg %q: err = %v, want it refused", arg, err)
 			}
 		}
@@ -130,7 +139,7 @@ func TestReservedArgs(t *testing.T) {
 	for _, arg := range []string{"--max-model-len", "--max-model-len=4096", "--dtype", "--enable-prefix-caching", "--model-impl", "--quantization", "32768", "0.9"} {
 		m := model()
 		m.Args = []string{arg}
-		if _, err := (Adapter{}).ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920}); err != nil {
+		if _, err := (Adapter{}).ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920, TotalMeasured: true}); err != nil {
 			t.Errorf("arg %q: %v", arg, err)
 		}
 	}
@@ -139,7 +148,7 @@ func TestReservedArgs(t *testing.T) {
 func TestContainerSpecPassesMemoryMiB(t *testing.T) {
 	m := model()
 	m.MemoryMiB = 40960
-	spec, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920})
+	spec, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920, TotalMeasured: true})
 	if err != nil || spec.MemoryMiB != 40960 {
 		t.Fatalf("MemoryMiB = %d, %v; want 40960", spec.MemoryMiB, err)
 	}

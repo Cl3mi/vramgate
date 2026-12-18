@@ -24,6 +24,10 @@ type Params struct {
 	// TotalMiB is the GPU's total memory, or the VRAM budget when vramgate
 	// runs without a GPU reader (--gpu none).
 	TotalMiB int
+	// TotalMeasured is true when TotalMiB was read from the GPU, false when
+	// it is the budget. An adapter that sizes the runtime as a fraction of
+	// the real GPU must refuse an unmeasured total.
+	TotalMeasured bool
 }
 
 // Adapter turns catalog entries into runtime containers.

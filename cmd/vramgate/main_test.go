@@ -21,6 +21,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/proxy"
+	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/store"
 )
 
@@ -61,7 +62,7 @@ func TestShippedCatalogs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", file, err)
 		}
-		if err := validateCatalog(cat, runtimeAdapters(), adapter.Params{TotalMiB: totalMiB}); err != nil {
+		if err := validateCatalog(cat, runtimeAdapters(), adapter.Params{TotalMiB: totalMiB, TotalMeasured: true}); err != nil {
 			t.Errorf("%s: %v", file, err)
 		}
 		if file != "prod.yaml" {
@@ -80,6 +81,31 @@ func TestShippedCatalogs(t *testing.T) {
 				t.Errorf("prod.yaml: alias %s -> %q (%s)", alias, cat.Aliases[alias], m.Modality)
 			}
 		}
+	}
+}
+
+func TestServeWithoutGPURefusesVLLM(t *testing.T) {
+	// With --gpu none the total is the budget, which vLLM's utilization
+	// fraction cannot use: serve fails at startup, before it binds.
+	err := run(context.Background(), func() {}, []string{
+		"serve", "--catalog", filepath.Join("..", "..", "catalog", "prod.yaml"), "--store", t.TempDir(),
+		"--gpu", "none", "--vram-budget-mib", "61440", "--docker-host", "unix://" + filepath.Join(t.TempDir(), "no.sock"),
+		"--listen", "127.0.0.1:0", "--admin-socket", filepath.Join(t.TempDir(), "admin.sock"),
+	}, &bytes.Buffer{}, discard)
+	if err == nil || !strings.Contains(err.Error(), "vLLM needs the GPU's real memory total; it cannot run with --gpu none") {
+		t.Fatalf("serve --gpu none with vLLM models: %v", err)
+	}
+	// Catalogs without vLLM still run without a GPU reader.
+	cat, err := catalog.Load(filepath.Join("..", "..", "catalog", "dev.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := scheduler.NodeParams(context.Background(), nil, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCatalog(cat, runtimeAdapters(), p); err != nil {
+		t.Fatalf("dev.yaml with --gpu none: %v", err)
 	}
 }
 
