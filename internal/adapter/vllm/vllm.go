@@ -1,0 +1,184 @@
+// Package vllm runs chat and OCR models on vLLM (prod). vLLM's sleep mode
+// gives the scheduler a warm standby (adapter.Sleeper).
+package vllm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/backend"
+	"github.com/Cl3mi/vramgate/internal/catalog"
+)
+
+const (
+	port      = 8000
+	modelsDir = "/models"
+	cacheDir  = "/cache"
+)
+
+// wakePoll is how often Wake checks whether the runtime is awake.
+var wakePoll = 500 * time.Millisecond
+
+// reservedArg reports whether a catalog arg (compared on the part before
+// "=", with vLLM's underscore spelling folded to dashes) overrides
+// vramgate's settings, points vLLM at files outside the verified model
+// directory, or runs code shipped with the model.
+func reservedArg(arg string) bool {
+	name, _, _ := strings.Cut(arg, "=")
+	switch strings.ReplaceAll(name, "_", "-") {
+	case "--model", "--host", "--port", "--served-model-name", "--gpu-memory-utilization",
+		"--enable-sleep-mode", "--download-dir", "--tokenizer", "--trust-remote-code":
+		return true
+	}
+	return false
+}
+
+// Adapter is the vLLM adapter. vLLM speaks the OpenAI API, so requests pass
+// unchanged.
+type Adapter struct{}
+
+var (
+	_ adapter.Adapter = Adapter{}
+	_ adapter.Sleeper = Adapter{}
+)
+
+// ContainerSpec runs `vllm serve` (the image's entrypoint) on the verified
+// model directory. vLLM sizes its KV cache from --gpu-memory-utilization, a
+// fraction of the whole GPU: it is the catalog estimate over the GPU total
+// (p.TotalMiB), rounded down to 3 decimals, so vLLM stays within what the
+// scheduler reserves. A model with standby_mib gets sleep mode and the
+// dev-mode endpoints that drive it (/sleep, /wake_up, /is_sleeping); the
+// gateway never routes to them. Caches go to a tmpfs, telemetry is off.
+func (Adapter) ContainerSpec(m catalog.Model, modelDir string, p adapter.Params) (backend.Spec, error) {
+	if p.TotalMiB <= 0 {
+		return backend.Spec{}, fmt.Errorf("model %s: the GPU total is unknown", m.ID)
+	}
+	if m.VRAMEstimateMiB > p.TotalMiB {
+		return backend.Spec{}, fmt.Errorf("model %s: vram_estimate_mib %d exceeds the GPU total of %d MiB", m.ID, m.VRAMEstimateMiB, p.TotalMiB)
+	}
+	for _, a := range m.Args {
+		if reservedArg(a) {
+			return backend.Spec{}, fmt.Errorf("model %s: arg %q is set by vramgate", m.ID, a)
+		}
+	}
+	util := math.Floor(float64(m.VRAMEstimateMiB)*1000/float64(p.TotalMiB)) / 1000
+	cmd := []string{
+		modelsDir,
+		"--served-model-name", m.ID,
+		"--host", "0.0.0.0",
+		"--port", strconv.Itoa(port),
+		"--gpu-memory-utilization", strconv.FormatFloat(util, 'f', 3, 64),
+	}
+	cmd = append(cmd, m.Args...)
+	env := []string{
+		"HOME=/tmp", "XDG_CACHE_HOME=" + cacheDir, "HF_HOME=" + cacheDir + "/hf", "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1",
+		"HF_HUB_DISABLE_TELEMETRY=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1",
+		"VLLM_CACHE_ROOT=" + cacheDir + "/vllm", "VLLM_CONFIG_ROOT=" + cacheDir + "/vllm-config",
+		"TRITON_CACHE_DIR=" + cacheDir + "/triton", "TORCHINDUCTOR_CACHE_DIR=" + cacheDir + "/inductor",
+	}
+	if m.StandbyMiB > 0 {
+		cmd = append(cmd, "--enable-sleep-mode")
+		env = append(env, "VLLM_SERVER_DEV_MODE=1")
+	}
+	return backend.Spec{
+		Image:  m.Image,
+		Cmd:    cmd,
+		Env:    env,
+		Mounts: []backend.Mount{{Source: modelDir, Target: modelsDir, ReadOnly: true}},
+		GPU:    true,
+		Port:   port,
+		Tmpfs:  map[string]string{cacheDir: "8g"}, // compile caches; memory is used only as filled
+		ShmMiB: 2048,
+	}, nil
+}
+
+// Ready is true once /health answers 200 and the runtime is not asleep. A
+// runtime without sleep mode has no /is_sleeping (404) and counts as awake.
+// A runtime found asleep at startup is therefore not ready: the Manager
+// removes it instead of adopting it, and reloads the model when needed.
+func (Adapter) Ready(ctx context.Context, hc *http.Client, endpoint string) bool {
+	if !adapter.HealthOK(ctx, hc, endpoint+"/health") {
+		return false
+	}
+	asleep, err := isSleeping(ctx, hc, endpoint)
+	return err == nil && !asleep
+}
+
+// Sleep puts the runtime to sleep, level 1: the weights move to CPU memory
+// and the KV cache is dropped. It returns once vLLM is asleep.
+func (Adapter) Sleep(ctx context.Context, hc *http.Client, endpoint string) error {
+	return post(ctx, hc, endpoint+"/sleep?level=1")
+}
+
+// Wake wakes the runtime up and waits until it is awake and healthy.
+func (Adapter) Wake(ctx context.Context, hc *http.Client, endpoint string) error {
+	if err := post(ctx, hc, endpoint+"/wake_up"); err != nil {
+		return err
+	}
+	tick := time.NewTicker(wakePoll)
+	defer tick.Stop()
+	for {
+		asleep, err := isSleeping(ctx, hc, endpoint)
+		if err == nil && !asleep && adapter.HealthOK(ctx, hc, endpoint+"/health") {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the runtime to wake up: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+// isSleeping asks GET /is_sleeping. A 404 (sleep mode off) means awake.
+func isSleeping(ctx context.Context, hc *http.Client, endpoint string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"/is_sleeping", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return false, nil
+	case http.StatusOK:
+	default:
+		return false, fmt.Errorf("GET /is_sleeping: %s", resp.Status)
+	}
+	var body struct {
+		IsSleeping bool `json:"is_sleeping"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
+		return false, fmt.Errorf("GET /is_sleeping: %w", err)
+	}
+	return body.IsSleeping, nil
+}
+
+// post sends an empty POST and wants 200.
+func post(ctx context.Context, hc *http.Client, url string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("POST %s: %s: %s", req.URL.Path, resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
+}

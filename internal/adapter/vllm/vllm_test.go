@@ -1,0 +1,240 @@
+package vllm
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/backend"
+	"github.com/Cl3mi/vramgate/internal/catalog"
+)
+
+func model() catalog.Model {
+	return catalog.Model{
+		ID:              "qwen3-30b",
+		Modality:        catalog.ModalityChat,
+		Image:           "vllm/vllm-openai@sha256:abc",
+		VRAMEstimateMiB: 20000,
+	}
+}
+
+var env = []string{
+	"HOME=/tmp", "XDG_CACHE_HOME=/cache", "HF_HOME=/cache/hf", "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1",
+	"HF_HUB_DISABLE_TELEMETRY=1", "DO_NOT_TRACK=1", "VLLM_NO_USAGE_STATS=1",
+	"VLLM_CACHE_ROOT=/cache/vllm", "VLLM_CONFIG_ROOT=/cache/vllm-config",
+	"TRITON_CACHE_DIR=/cache/triton", "TORCHINDUCTOR_CACHE_DIR=/cache/inductor",
+}
+
+func TestContainerSpec(t *testing.T) {
+	m := model()
+	m.Args = []string{"--max-model-len", "32768"}
+	spec, err := Adapter{}.ContainerSpec(m, "/store/qwen3-30b@x", adapter.Params{TotalMiB: 81920})
+	if err != nil {
+		t.Fatalf("ContainerSpec: %v", err)
+	}
+	want := backend.Spec{
+		Image: "vllm/vllm-openai@sha256:abc",
+		Cmd: []string{
+			"/models", "--served-model-name", "qwen3-30b", "--host", "0.0.0.0", "--port", "8000",
+			"--gpu-memory-utilization", "0.244", // 20000/81920 = 0.24414, rounded down
+			"--max-model-len", "32768",
+		},
+		Env:    env,
+		Mounts: []backend.Mount{{Source: "/store/qwen3-30b@x", Target: "/models", ReadOnly: true}},
+		GPU:    true,
+		Port:   8000,
+		Tmpfs:  map[string]string{"/cache": "8g"},
+		ShmMiB: 2048,
+	}
+	if !reflect.DeepEqual(spec, want) {
+		t.Fatalf("spec = %+v\nwant %+v", spec, want)
+	}
+}
+
+func TestContainerSpecWithStandby(t *testing.T) {
+	m := model()
+	m.StandbyMiB = 2000
+	spec, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: 81920})
+	if err != nil {
+		t.Fatalf("ContainerSpec: %v", err)
+	}
+	if got := spec.Cmd[len(spec.Cmd)-1]; got != "--enable-sleep-mode" {
+		t.Errorf("last arg = %q, want --enable-sleep-mode", got)
+	}
+	if got := spec.Env[len(spec.Env)-1]; got != "VLLM_SERVER_DEV_MODE=1" {
+		t.Errorf("last env = %q, want VLLM_SERVER_DEV_MODE=1", got)
+	}
+}
+
+func TestContainerSpecErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args  []string
+		total int
+		want  string
+	}{
+		"no GPU total":        {total: 0, want: "GPU total"},
+		"estimate over GPU":   {total: 16000, want: "exceeds"},
+		"model":               {args: []string{"--model", "x"}, total: 81920, want: "set by vramgate"},
+		"utilization =":       {args: []string{"--gpu-memory-utilization=0.9"}, total: 81920, want: "set by vramgate"},
+		"underscore spelling": {args: []string{"--gpu_memory_utilization", "0.9"}, total: 81920, want: "set by vramgate"},
+		"sleep mode":          {args: []string{"--enable-sleep-mode"}, total: 81920, want: "set by vramgate"},
+		"tokenizer":           {args: []string{"--tokenizer=/etc"}, total: 81920, want: "set by vramgate"},
+		"remote code":         {args: []string{"--trust-remote-code"}, total: 81920, want: "set by vramgate"},
+		"download dir":        {args: []string{"--download-dir", "/tmp"}, total: 81920, want: "set by vramgate"},
+	} {
+		m := model()
+		m.Args = tc.args
+		_, err := Adapter{}.ContainerSpec(m, "/store/x", adapter.Params{TotalMiB: tc.total})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// fakeVLLM serves /health and the dev-mode sleep endpoints. Waking takes
+// wakePolls polls of /is_sleeping.
+type fakeVLLM struct {
+	mu        sync.Mutex
+	healthy   bool
+	devMode   bool
+	asleep    bool
+	wakePolls int
+	fail      bool // sleep and wake_up answer 500
+	calls     []string
+}
+
+func (f *fakeVLLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, r.Method+" "+r.URL.RequestURI())
+	switch {
+	case r.URL.Path == "/health":
+		if !f.healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	case !f.devMode:
+		http.NotFound(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/sleep":
+		if f.fail {
+			http.Error(w, "engine dead", http.StatusInternalServerError)
+			return
+		}
+		f.asleep = true
+		fmt.Fprint(w, `{"status":"sleeping","level":1}`)
+	case r.Method == http.MethodPost && r.URL.Path == "/wake_up":
+		if f.fail {
+			http.Error(w, "engine dead", http.StatusInternalServerError)
+			return
+		}
+		fmt.Fprint(w, `{"status":"awake","tags":null}`)
+	case r.Method == http.MethodGet && r.URL.Path == "/is_sleeping":
+		if f.asleep && f.wakePolls > 0 && called(f.calls, "POST /wake_up") {
+			f.wakePolls--
+			if f.wakePolls == 0 {
+				f.asleep = false
+			}
+		}
+		fmt.Fprintf(w, `{"is_sleeping":%t}`, f.asleep)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func called(calls []string, call string) bool {
+	for _, c := range calls {
+		if c == call {
+			return true
+		}
+	}
+	return false
+}
+
+// set changes the fake under its lock.
+func (f *fakeVLLM) set(change func(f *fakeVLLM)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	change(f)
+}
+
+// state reports whether the runtime is asleep and whether call was made.
+func (f *fakeVLLM) state(call string) (asleep, made bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.asleep, called(f.calls, call)
+}
+
+func serve(t *testing.T, f *fakeVLLM) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestReady(t *testing.T) {
+	f := &fakeVLLM{}
+	srv := serve(t, f)
+	ready := func() bool { return Adapter{}.Ready(context.Background(), srv.Client(), srv.URL) }
+	if ready() {
+		t.Fatal("Ready while /health fails")
+	}
+	f.set(func(f *fakeVLLM) { f.healthy = true })
+	if !ready() {
+		t.Fatal("not Ready without sleep mode (/is_sleeping is 404)")
+	}
+	f.set(func(f *fakeVLLM) { f.devMode, f.asleep = true, true })
+	if ready() {
+		t.Fatal("Ready while asleep: a runtime found asleep must not be adopted")
+	}
+	f.set(func(f *fakeVLLM) { f.asleep = false })
+	if !ready() {
+		t.Fatal("not Ready while awake")
+	}
+}
+
+func TestSleepAndWake(t *testing.T) {
+	defer func(d time.Duration) { wakePoll = d }(wakePoll)
+	wakePoll = time.Millisecond
+	f := &fakeVLLM{healthy: true, devMode: true, wakePolls: 3}
+	srv := serve(t, f)
+	ctx := context.Background()
+	if err := (Adapter{}).Sleep(ctx, srv.Client(), srv.URL); err != nil {
+		t.Fatalf("Sleep: %v", err)
+	}
+	if asleep, made := f.state("POST /sleep?level=1"); !asleep || !made {
+		t.Fatalf("after Sleep: asleep %v, POST /sleep?level=1 made %v", asleep, made)
+	}
+	if err := (Adapter{}).Wake(ctx, srv.Client(), srv.URL); err != nil {
+		t.Fatalf("Wake: %v", err)
+	}
+	if asleep, made := f.state("POST /wake_up"); asleep || !made {
+		t.Fatalf("after Wake: asleep %v, POST /wake_up made %v", asleep, made)
+	}
+}
+
+func TestSleepAndWakeErrors(t *testing.T) {
+	defer func(d time.Duration) { wakePoll = d }(wakePoll)
+	wakePoll = time.Millisecond
+	f := &fakeVLLM{healthy: true, devMode: true, fail: true}
+	srv := serve(t, f)
+	ctx := context.Background()
+	if err := (Adapter{}).Sleep(ctx, srv.Client(), srv.URL); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("Sleep: %v, want the 500", err)
+	}
+	if err := (Adapter{}).Wake(ctx, srv.Client(), srv.URL); err == nil || !strings.Contains(err.Error(), "500") {
+		t.Fatalf("Wake: %v, want the 500", err)
+	}
+	// wake_up answers, but the runtime never wakes.
+	f.set(func(f *fakeVLLM) { f.fail, f.asleep, f.wakePolls = false, true, 0 })
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if err := (Adapter{}).Wake(ctx, srv.Client(), srv.URL); err == nil {
+		t.Fatal("Wake returned while still asleep")
+	}
+}
