@@ -35,9 +35,12 @@ var pickleExts = map[string]bool{".pt": true, ".pth": true, ".pkl": true, ".pick
 // (flock on <root>/.partial/<id>@<rev>.lock) for its whole duration; a
 // concurrent pull of the same model fails with ErrPullInProgress. Files in the
 // partial directory that this pull did not select are removed before finalize.
+//
+// Every pulled model also gets a Hugging Face cache view (HubDir). Pulling a
+// model that is already in the store only adds a missing view.
 func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Logger) (Manifest, error) {
 	if man, err := s.Manifest(m); err == nil {
-		return man, nil
+		return man, s.ensureHubView(m, man)
 	}
 	unlock, err := s.lockPull(m)
 	if err != nil {
@@ -45,7 +48,7 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 	}
 	defer unlock()
 	if man, err := s.Manifest(m); err == nil { // another pull finished while we waited
-		return man, nil
+		return man, s.ensureHubView(m, man)
 	}
 	all, err := hub.ListFiles(ctx, m.Source.Repo, m.Source.Revision)
 	if err != nil {
@@ -100,6 +103,13 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 	}
 	if err := syncDir(s.root); err != nil {
 		return Manifest{}, fmt.Errorf("sync store: %w", err)
+	}
+	// A view left by an earlier entry may link other files: rebuild it.
+	if err := os.RemoveAll(s.HubDir(m)); err != nil {
+		return Manifest{}, fmt.Errorf("hub view: %w", err)
+	}
+	if err := s.buildHubView(m, man); err != nil {
+		return Manifest{}, err
 	}
 	return man, nil
 }
