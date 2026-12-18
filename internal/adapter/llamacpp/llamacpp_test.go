@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -56,6 +57,27 @@ func TestContainerSpecNeedsExactlyOneLiteralGGUF(t *testing.T) {
 	}
 }
 
+func TestContainerSpecAddsProjector(t *testing.T) {
+	spec, err := Adapter{}.ContainerSpec(model("vl-q4_k_m.gguf", "mmproj-vl-q8_0.gguf"), "/d", adapter.Params{})
+	if err != nil {
+		t.Fatalf("ContainerSpec: %v", err)
+	}
+	want := []string{"--model", "/models/vl-q4_k_m.gguf", "--host", "0.0.0.0", "--port", "8080",
+		"--n-gpu-layers", "999", "--offline", "--mmproj", "/models/mmproj-vl-q8_0.gguf", "--ctx-size", "4096"}
+	if !reflect.DeepEqual(spec.Cmd, want) {
+		t.Fatalf("Cmd = %q\nwant %q", spec.Cmd, want)
+	}
+	for _, include := range [][]string{
+		{"m.gguf", "mmproj-a.gguf", "mmproj-b.gguf"},
+		{"m.gguf", "mmproj-*.gguf"},
+		{"m.gguf", "../mmproj-a.gguf"},
+	} {
+		if _, err := (Adapter{}).ContainerSpec(model(include...), "/d", adapter.Params{}); err == nil || !strings.Contains(err.Error(), "mmproj") {
+			t.Errorf("include %v: err = %v, want a projector error", include, err)
+		}
+	}
+}
+
 func TestReady(t *testing.T) {
 	var ready atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +101,7 @@ func TestReady(t *testing.T) {
 func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 	for _, arg := range []string{"--port", "--port=9000", "--hf-repo=x/y", "-hf", "--model-url=http://x", "-m",
 		"-hfd", "-hfrd", "--hf-repo-draft=x", "--spec-draft-hf", "-hft", "--hf-token=t", "--mmproj-url=u", "--offline",
-		"-mu", "-mmu", "--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls"} {
+		"-mu", "-mmu", "--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls", "--mmproj", "-mm=x.gguf"} {
 		m := model("m.gguf")
 		m.Args = []string{arg, "9000"}
 		if _, err := (Adapter{}).ContainerSpec(m, "/d", adapter.Params{}); err == nil {

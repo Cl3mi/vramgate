@@ -27,7 +27,7 @@ const (
 func reservedArg(arg string) bool {
 	name, _, _ := strings.Cut(arg, "=")
 	switch name {
-	case "-m", "--model", "--host", "--port", "--offline", "-dr", "--docker-repo",
+	case "-m", "--model", "--host", "--port", "--offline", "-dr", "--docker-repo", "-mm", "--mmproj",
 		"-hft", "--hf-token", "--spec-draft-hf", "-mu", "-mmu",
 		"--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls":
 		return true
@@ -40,11 +40,17 @@ type Adapter struct{}
 
 var _ adapter.Adapter = Adapter{}
 
-// ContainerSpec starts llama-server with every layer offloaded to the GPU.
-// Catalog args are appended, but flags that vramgate sets or that make
-// llama-server fetch weights itself are rejected. Params are not used.
+// ContainerSpec starts llama-server with every layer offloaded to the GPU,
+// and with the multimodal projector if source.include names one (vision
+// and OCR models). Catalog args are appended, but flags that vramgate sets
+// or that make llama-server fetch weights itself are rejected. Params are
+// not used.
 func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params) (backend.Spec, error) {
 	gguf, err := modelFile(m.Source.Include)
+	if err != nil {
+		return backend.Spec{}, fmt.Errorf("model %s: %w", m.ID, err)
+	}
+	mmproj, err := projectorFile(m.Source.Include)
 	if err != nil {
 		return backend.Spec{}, fmt.Errorf("model %s: %w", m.ID, err)
 	}
@@ -59,6 +65,9 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params)
 		"--port", strconv.Itoa(port),
 		"--n-gpu-layers", "999",
 		"--offline",
+	}
+	if mmproj != "" {
+		cmd = append(cmd, "--mmproj", path.Join(modelsDir, mmproj))
 	}
 	return backend.Spec{
 		Image:  m.Image,
@@ -88,8 +97,37 @@ func modelFile(include []string) (string, error) {
 	if len(found) != 1 || strings.ContainsAny(found[0], "*?[") {
 		return "", fmt.Errorf("llamacpp needs exactly one literal .gguf file in source.include, got %v", found)
 	}
-	if f := found[0]; strings.HasPrefix(f, "/") || strings.Contains(f, `\`) || slices.Contains(strings.Split(f, "/"), "..") {
-		return "", fmt.Errorf("unsafe model path %q", f)
+	if err := checkPath(found[0]); err != nil {
+		return "", err
 	}
 	return found[0], nil
+}
+
+// projectorFile picks the multimodal projector (mmproj*.gguf) from the
+// include list, or "" if there is none. llama-server takes at most one.
+func projectorFile(include []string) (string, error) {
+	var found []string
+	for _, p := range include {
+		if base := path.Base(p); strings.HasPrefix(base, "mmproj") && strings.HasSuffix(base, ".gguf") {
+			found = append(found, p)
+		}
+	}
+	switch {
+	case len(found) == 0:
+		return "", nil
+	case len(found) > 1 || strings.ContainsAny(found[0], "*?["):
+		return "", fmt.Errorf("llamacpp takes at most one literal mmproj*.gguf file in source.include, got %v", found)
+	}
+	if err := checkPath(found[0]); err != nil {
+		return "", fmt.Errorf("mmproj: %w", err)
+	}
+	return found[0], nil
+}
+
+// checkPath rejects include entries that would leave the model directory.
+func checkPath(f string) error {
+	if strings.HasPrefix(f, "/") || strings.Contains(f, `\`) || slices.Contains(strings.Split(f, "/"), "..") {
+		return fmt.Errorf("unsafe model path %q", f)
+	}
+	return nil
 }
