@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 )
@@ -22,7 +23,7 @@ func model(include ...string) catalog.Model {
 }
 
 func TestContainerSpec(t *testing.T) {
-	spec, err := Adapter{}.ContainerSpec(model("qwen-q4_k_m.gguf", "README.md"), "/store/qwen@rev")
+	spec, err := Adapter{}.ContainerSpec(model("qwen-q4_k_m.gguf", "README.md"), "/store/qwen@rev", adapter.Params{TotalMiB: 6144})
 	if err != nil {
 		t.Fatalf("ContainerSpec: %v", err)
 	}
@@ -46,11 +47,11 @@ func TestContainerSpecNeedsExactlyOneLiteralGGUF(t *testing.T) {
 		{"a.gguf", "b.gguf"},
 		{"*.gguf"},
 	} {
-		if _, err := (Adapter{}).ContainerSpec(model(include...), "/d"); err == nil {
+		if _, err := (Adapter{}).ContainerSpec(model(include...), "/d", adapter.Params{}); err == nil {
 			t.Errorf("include %v: no error", include)
 		}
 	}
-	if _, err := (Adapter{}).ContainerSpec(model("m.gguf", "mmproj-m.gguf"), "/d"); err != nil {
+	if _, err := (Adapter{}).ContainerSpec(model("m.gguf", "mmproj-m.gguf"), "/d", adapter.Params{}); err != nil {
 		t.Errorf("mmproj file should be ignored: %v", err)
 	}
 }
@@ -81,24 +82,24 @@ func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 		"-mu", "-mmu", "--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls"} {
 		m := model("m.gguf")
 		m.Args = []string{arg, "9000"}
-		if _, err := (Adapter{}).ContainerSpec(m, "/d"); err == nil {
+		if _, err := (Adapter{}).ContainerSpec(m, "/d", adapter.Params{}); err == nil {
 			t.Errorf("arg %q: no error", arg)
 		}
 	}
 	m := model("m.gguf")
 	m.Args = []string{"--ctx-size", "2048", "--flash-attn=on", "--model-draft", "/models/x.gguf", "--temp", "0.5"}
-	if _, err := (Adapter{}).ContainerSpec(m, "/d"); err != nil {
+	if _, err := (Adapter{}).ContainerSpec(m, "/d", adapter.Params{}); err != nil {
 		t.Errorf("allowed args rejected: %v", err)
 	}
 }
 
 func TestContainerSpecModelPath(t *testing.T) {
 	for _, bad := range []string{"../x.gguf", "/abs.gguf", "a/../b.gguf", `a\b.gguf`} {
-		if _, err := (Adapter{}).ContainerSpec(model(bad), "/d"); err == nil {
+		if _, err := (Adapter{}).ContainerSpec(model(bad), "/d", adapter.Params{}); err == nil {
 			t.Errorf("path %q: no error", bad)
 		}
 	}
-	spec, err := Adapter{}.ContainerSpec(model("Q4_K_M/model.gguf"), "/d")
+	spec, err := Adapter{}.ContainerSpec(model("Q4_K_M/model.gguf"), "/d", adapter.Params{})
 	if err != nil {
 		t.Fatalf("subdirectory: %v", err)
 	}

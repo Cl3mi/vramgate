@@ -150,7 +150,7 @@ func (b *memBackend) closeAll() {
 // environment and probes its /health.
 type fakeAdapter struct{}
 
-func (fakeAdapter) ContainerSpec(m catalog.Model, dir string) (backend.Spec, error) {
+func (fakeAdapter) ContainerSpec(m catalog.Model, dir string, _ adapter.Params) (backend.Spec, error) {
 	for _, a := range m.Args {
 		if !strings.HasPrefix(a, "FAKE_") {
 			return backend.Spec{}, fmt.Errorf("unexpected arg %q", a)

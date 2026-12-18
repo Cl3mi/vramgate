@@ -125,16 +125,16 @@ func TestValidateCatalogRejectsAdapterErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateCatalog(cat, reg); err != nil {
+	if err := validateCatalog(cat, reg, adapter.Params{TotalMiB: 6144}); err != nil {
 		t.Fatalf("valid catalog: %v", err)
 	}
 	// Two include entries: catalog validation accepts it, the adapter does not.
 	cat.Models[0].Source.Include = []string{"a.gguf", "b.gguf"}
-	if err := validateCatalog(cat, reg); err == nil || !strings.Contains(err.Error(), "qwen-chat") {
+	if err := validateCatalog(cat, reg, adapter.Params{TotalMiB: 6144}); err == nil || !strings.Contains(err.Error(), "qwen-chat") {
 		t.Fatalf("err = %v, want one naming qwen-chat", err)
 	}
 	cat.Models[0].Source.Include = []string{"a.gguf"}
-	if err := validateCatalog(cat, adapter.Registry{}); err == nil {
+	if err := validateCatalog(cat, adapter.Registry{}, adapter.Params{TotalMiB: 6144}); err == nil {
 		t.Fatal("missing adapter accepted")
 	}
 }

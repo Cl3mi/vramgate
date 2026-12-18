@@ -73,7 +73,7 @@ func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicat
 	if err != nil {
 		return err.Error()
 	}
-	spec, err := ad.ContainerSpec(model, m.cfg.Store.Dir(model))
+	spec, err := ad.ContainerSpec(model, m.cfg.Store.Dir(model), m.params)
 	if err != nil {
 		return err.Error()
 	}

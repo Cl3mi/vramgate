@@ -11,13 +11,56 @@ import (
 	"github.com/Cl3mi/vramgate/internal/catalog"
 )
 
+// Params are facts about the node that a container spec may depend on.
+// They must be stable across restarts: the scheduler adopts a running
+// runtime only if its spec, hash included, is unchanged.
+type Params struct {
+	// TotalMiB is the GPU's total memory, or the VRAM budget when vramgate
+	// runs without a GPU reader (--gpu none).
+	TotalMiB int
+}
+
 // Adapter turns catalog entries into runtime containers.
 type Adapter interface {
 	// ContainerSpec returns the container that serves m from modelDir. The
 	// caller sets Name and Labels.
-	ContainerSpec(m catalog.Model, modelDir string) (backend.Spec, error)
+	ContainerSpec(m catalog.Model, modelDir string, p Params) (backend.Spec, error)
 	// Ready reports whether the runtime at endpoint can take requests.
 	Ready(ctx context.Context, hc *http.Client, endpoint string) bool
+}
+
+// Upstream says how the proxy sends one request to the runtime. Zero fields
+// keep the client's request as it is.
+type Upstream struct {
+	// Path replaces the request path, e.g. "/rerank" for "/v1/rerank".
+	Path string
+	// Body replaces the request body; nil keeps it.
+	Body []byte
+	// ContentType replaces the Content-Type header.
+	ContentType string
+	// Response, if set, rewrites the body of a 200 response, which the proxy
+	// then reads whole instead of streaming it. An error answers the client
+	// with 502.
+	Response func(body []byte) ([]byte, error)
+}
+
+// Rewriter is implemented by adapters whose runtime API differs from the
+// API the gateway offers on a route. route is the gateway path
+// ("/v1/rerank"), body the client's request body. A returned error means the
+// request is invalid: the client gets 400 with its message. Adapters without
+// a Rewriter get every request unchanged, on the same path.
+type Rewriter interface {
+	Rewrite(route string, m catalog.Model, r *http.Request, body []byte) (Upstream, error)
+}
+
+// Sleeper is implemented by adapters whose runtime can release most of its
+// VRAM while staying warm (vLLM sleep mode), so waking is much faster than
+// loading.
+type Sleeper interface {
+	// Sleep releases the VRAM; it returns once the runtime is asleep.
+	Sleep(ctx context.Context, hc *http.Client, endpoint string) error
+	// Wake restores the runtime; it returns once it can take requests.
+	Wake(ctx context.Context, hc *http.Client, endpoint string) error
 }
 
 // Registry maps catalog runtime names to adapters.

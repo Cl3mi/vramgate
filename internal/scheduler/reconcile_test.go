@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/catalog"
@@ -19,7 +20,7 @@ func (h *harness) leftover(id, instance, model, revision string, running bool) b
 		Labels: map[string]string{LabelManaged: "true", LabelInstance: instance, LabelModel: model, LabelRevision: revision},
 	}
 	if m, ok := h.cat.Get(model); ok {
-		spec, err := h.ad.ContainerSpec(m, h.cfg.Store.Dir(m))
+		spec, err := h.ad.ContainerSpec(m, h.cfg.Store.Dir(m), adapter.Params{})
 		if err != nil {
 			panic(err)
 		}
@@ -229,7 +230,7 @@ func TestLeftoverWithChangedOrMissingSpecIsReplaced(t *testing.T) {
 func TestSpecHashOfLlamaCppIsStable(t *testing.T) {
 	m := catalog.Model{ID: "qwen", Image: "ghcr.io/ggml-org/llama.cpp@sha256:abc",
 		Source: catalog.Source{Include: []string{"qwen-q4_k_m.gguf"}}, Args: []string{"--ctx-size", "4096"}}
-	spec, err := llamacpp.Adapter{}.ContainerSpec(m, "/store/qwen@rev")
+	spec, err := llamacpp.Adapter{}.ContainerSpec(m, "/store/qwen@rev", adapter.Params{TotalMiB: 6144})
 	if err != nil {
 		t.Fatal(err)
 	}

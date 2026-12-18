@@ -47,7 +47,8 @@ type Config struct {
 // implements proxy.Resolver.
 type Manager struct {
 	cfg    Config
-	kept   state.File // state entries the catalog does not use; saved unchanged
+	kept   state.File     // state entries the catalog does not use; saved unchanged
+	params adapter.Params // set by Start, read-only afterwards
 	log    *slog.Logger
 	health *http.Client
 	poll   time.Duration
@@ -224,6 +225,11 @@ func New(cfg Config) (*Manager, error) {
 // Start adopts healthy runtimes left by a previous run, removes the rest,
 // starts the scheduler loop and loads pinned models.
 func (m *Manager) Start(ctx context.Context) error {
+	params, err := NodeParams(ctx, m.cfg.GPU, m.cfg.BudgetMiB)
+	if err != nil {
+		return err
+	}
+	m.params = params
 	adopt, err := m.discover(ctx)
 	if err != nil {
 		return err

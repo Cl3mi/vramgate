@@ -129,12 +129,16 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
-	if err := validateCatalog(cat, adapters); err != nil {
-		return err
-	}
 	budget, g, err := f.budget(ctx)
 	if err != nil {
+		return err
+	}
+	params, err := scheduler.NodeParams(ctx, g, budget)
+	if err != nil {
+		return err
+	}
+	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
+	if err := validateCatalog(cat, adapters, params); err != nil {
 		return err
 	}
 	// Bind first: a second instance on the same port must fail before it
@@ -227,13 +231,13 @@ func newMux(chat http.Handler, models http.HandlerFunc) http.Handler {
 // validateCatalog dry-runs every model through its adapter so that settings
 // the catalog accepts but the adapter rejects fail at startup, not on the
 // first request.
-func validateCatalog(cat *catalog.Catalog, reg adapter.Registry) error {
+func validateCatalog(cat *catalog.Catalog, reg adapter.Registry, p adapter.Params) error {
 	for _, m := range cat.Models {
 		a, err := reg.For(m)
 		if err != nil {
 			return fmt.Errorf("model %s: %w", m.ID, err)
 		}
-		if _, err := a.ContainerSpec(m, "/validate"); err != nil {
+		if _, err := a.ContainerSpec(m, "/validate", p); err != nil {
 			return fmt.Errorf("model %s: %w", m.ID, err)
 		}
 	}

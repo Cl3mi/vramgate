@@ -140,10 +140,23 @@ func (b *fakeBackend) running() []string {
 	return ids
 }
 
-type fakeAdapter struct{ notReady atomic.Bool }
+type fakeAdapter struct {
+	notReady atomic.Bool
+	mu       sync.Mutex
+	params   adapter.Params // of the last ContainerSpec call
+}
 
-func (a *fakeAdapter) ContainerSpec(m catalog.Model, dir string) (backend.Spec, error) {
+func (a *fakeAdapter) ContainerSpec(m catalog.Model, dir string, p adapter.Params) (backend.Spec, error) {
+	a.mu.Lock()
+	a.params = p
+	a.mu.Unlock()
 	return backend.Spec{Image: m.Image, Mounts: []backend.Mount{{Source: dir, Target: "/models", ReadOnly: true}}, Port: 8080}, nil
+}
+
+func (a *fakeAdapter) lastParams() adapter.Params {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.params
 }
 
 func (a *fakeAdapter) Ready(context.Context, *http.Client, string) bool { return !a.notReady.Load() }
@@ -701,5 +714,30 @@ func TestStateOfUnknownModelsSurvivesSave(t *testing.T) {
 	h.restart(t)
 	if got := status(h.mgr, "gone").Mode; got != state.Disabled {
 		t.Fatalf("mode = %q after returning to the catalog, want disabled", got)
+	}
+}
+
+func TestAdaptersGetTheGPUTotal(t *testing.T) {
+	h := newHarness(t, 4096)
+	ensure(t, h.mgr, "a").Release()
+	if p := h.ad.lastParams(); p.TotalMiB != 6144 {
+		t.Fatalf("Params = %+v, want TotalMiB 6144 (the GPU total)", p)
+	}
+	h.cfg.GPU = nil // --gpu none: the budget stands in for the total
+	h.restart(t)
+	ensure(t, h.mgr, "b").Release()
+	if p := h.ad.lastParams(); p.TotalMiB != 4096 {
+		t.Fatalf("Params = %+v, want TotalMiB 4096 (the budget)", p)
+	}
+}
+
+func TestNodeParams(t *testing.T) {
+	p, err := NodeParams(context.Background(), gpu.NewFake(6144), 4096)
+	if err != nil || p.TotalMiB != 6144 {
+		t.Fatalf("NodeParams = %+v, %v; want the GPU total", p, err)
+	}
+	p, err = NodeParams(context.Background(), nil, 4096)
+	if err != nil || p.TotalMiB != 4096 {
+		t.Fatalf("NodeParams without GPU = %+v, %v; want the budget", p, err)
 	}
 }

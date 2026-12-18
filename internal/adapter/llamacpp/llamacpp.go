@@ -42,8 +42,8 @@ var _ adapter.Adapter = Adapter{}
 
 // ContainerSpec starts llama-server with every layer offloaded to the GPU.
 // Catalog args are appended, but flags that vramgate sets or that make
-// llama-server fetch weights itself are rejected.
-func (Adapter) ContainerSpec(m catalog.Model, modelDir string) (backend.Spec, error) {
+// llama-server fetch weights itself are rejected. Params are not used.
+func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params) (backend.Spec, error) {
 	gguf, err := modelFile(m.Source.Include)
 	if err != nil {
 		return backend.Spec{}, fmt.Errorf("model %s: %w", m.ID, err)

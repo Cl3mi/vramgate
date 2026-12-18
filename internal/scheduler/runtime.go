@@ -12,6 +12,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/gpu"
 )
 
 // Labels on every runtime container vramgate manages.
@@ -46,6 +47,19 @@ func specHash(spec backend.Spec) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+// NodeParams returns the adapter parameters of this node: the GPU total, or
+// budgetMiB when there is no GPU reader (g == nil).
+func NodeParams(ctx context.Context, g gpu.GPU, budgetMiB int) (adapter.Params, error) {
+	if g == nil {
+		return adapter.Params{TotalMiB: budgetMiB}, nil
+	}
+	total, err := g.TotalMiB(ctx)
+	if err != nil {
+		return adapter.Params{}, fmt.Errorf("read GPU total: %w", err)
+	}
+	return adapter.Params{TotalMiB: total}, nil
+}
+
 func (m *Manager) ourLabels() map[string]string {
 	return map[string]string{LabelManaged: "true", LabelInstance: m.cfg.Instance}
 }
@@ -66,7 +80,7 @@ func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instan
 	if err != nil {
 		return backend.Instance{}, 0, err
 	}
-	spec, err := ad.ContainerSpec(model, m.cfg.Store.Dir(model))
+	spec, err := ad.ContainerSpec(model, m.cfg.Store.Dir(model), m.params)
 	if err != nil {
 		return backend.Instance{}, 0, err
 	}
