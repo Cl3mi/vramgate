@@ -51,7 +51,7 @@ func newStack(t testing.TB, budget int, args map[string][]string) *stack {
 			a = []string{"FAKE_LOAD_DELAY=50ms", "FAKE_TOKEN_DELAY=10ms", "FAKE_VRAM_MIB=900"}
 		}
 		m := catalog.Model{
-			ID: id, Runtime: "fake", Image: "fake@sha256:x", VRAMEstimateMiB: 1000, Args: a,
+			ID: id, Modality: catalog.ModalityChat, Runtime: "fake", Image: "fake@sha256:x", VRAMEstimateMiB: 1000, Args: a,
 			Source:      catalog.Source{Repo: "org/" + id, Revision: rev},
 			LoadTimeout: 2 * time.Second, RequestTimeout: 30 * time.Second, MaxQueue: 32, QueueTimeout: 5 * time.Second,
 		}

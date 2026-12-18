@@ -14,12 +14,28 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Cl3mi/vramgate/internal/catalog"
 )
 
 type fakeResolver struct {
-	target Target
-	err    error
-	calls  []string
+	target    Target
+	err       error
+	calls     []string
+	model     catalog.Model // what Lookup returns; a chat model named as asked if unset
+	lookupErr error
+	lookups   []string
+}
+
+func (f *fakeResolver) Lookup(name string) (catalog.Model, error) {
+	f.lookups = append(f.lookups, name)
+	if f.lookupErr != nil {
+		return catalog.Model{}, f.lookupErr
+	}
+	if f.model.ID == "" {
+		return catalog.Model{ID: name, Modality: catalog.ModalityChat}, nil
+	}
+	return f.model, nil
 }
 
 func (f *fakeResolver) Ensure(_ context.Context, model string) (Target, error) {

@@ -263,14 +263,11 @@ func (m *Manager) Ensure(ctx context.Context, name string) (proxy.Target, error)
 	if m.closing.Load() {
 		return proxy.Target{}, errShuttingDown
 	}
-	id := name
-	if target, ok := m.snap.Load().Aliases[name]; ok {
-		id = target
+	model, err := m.Lookup(name)
+	if err != nil {
+		return proxy.Target{}, err
 	}
-	model, ok := m.cfg.Catalog.Get(id)
-	if !ok {
-		return proxy.Target{}, fmt.Errorf("%w: %q", proxy.ErrUnknownModel, name)
-	}
+	id := model.ID
 	if !m.cfg.Store.Has(model) {
 		return proxy.Target{}, fmt.Errorf("%w: run `vramgate models pull %s`", proxy.ErrModelNotPulled, id)
 	}
@@ -293,6 +290,20 @@ func (m *Manager) Ensure(ctx context.Context, name string) (proxy.Target, error)
 	}
 }
 
+// Lookup returns the catalog entry that name, a model id or alias, refers to
+// now. It implements proxy.Resolver.
+func (m *Manager) Lookup(name string) (catalog.Model, error) {
+	id := name
+	if target, ok := m.snap.Load().Aliases[name]; ok {
+		id = target
+	}
+	model, ok := m.cfg.Catalog.Get(id)
+	if !ok {
+		return catalog.Model{}, fmt.Errorf("%w: %q", proxy.ErrUnknownModel, name)
+	}
+	return model, nil
+}
+
 func (m *Manager) target(r result) (proxy.Target, error) {
 	if r.err != nil {
 		return proxy.Target{}, toClient(r.err)
@@ -300,7 +311,11 @@ func (m *Manager) target(r result) (proxy.Target, error) {
 	model, _ := m.cfg.Catalog.Get(r.model)
 	var once sync.Once
 	release := func() { once.Do(func() { m.post(msg{ev: Done{Model: r.model}}) }) }
-	return proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release}, nil
+	t := proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release, Model: model}
+	if ad, err := m.cfg.Adapters.For(model); err == nil {
+		t.Rewriter, _ = ad.(adapter.Rewriter)
+	}
+	return t, nil
 }
 
 // withdraw cancels a waiting request. If it was admitted in the meantime,

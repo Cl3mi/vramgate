@@ -34,6 +34,7 @@ type serveFlags struct {
 	gpu                         string
 	gpuIndex                    int
 	budgetMiB, marginMiB        int
+	maxUploadMiB                int
 	drainTimeout, reconcile     time.Duration
 	admin                       adminFlags
 }
@@ -48,6 +49,7 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.IntVar(&f.gpuIndex, "gpu-index", 0, "GPU to read with nvidia-smi")
 	fs.IntVar(&f.budgetMiB, "vram-budget-mib", 0, "VRAM the scheduler may reserve; 0 means GPU total minus --vram-margin-mib")
 	fs.IntVar(&f.marginMiB, "vram-margin-mib", 512, "VRAM kept free when the budget is derived from the GPU total")
+	fs.IntVar(&f.maxUploadMiB, "max-upload-mib", 25, "size limit of audio uploads (/v1/audio/transcriptions)")
 	fs.DurationVar(&f.drainTimeout, "drain-timeout", 2*time.Minute, "how long an unload waits for in-flight requests")
 	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
 	f.admin.register(fs)
@@ -67,6 +69,8 @@ func (f *serveFlags) validate() error {
 		return fmt.Errorf("%w: --vram-margin-mib must not be negative", errUsage)
 	case f.gpuIndex < 0:
 		return fmt.Errorf("%w: --gpu-index must not be negative", errUsage)
+	case f.maxUploadMiB <= 0:
+		return fmt.Errorf("%w: --max-upload-mib must be positive", errUsage)
 	}
 	return nil
 }
@@ -166,9 +170,11 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		return err
 	}
 
+	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20)
+	models := modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })
 	srv := &http.Server{
 		Addr:              f.listen,
-		Handler:           newMux(proxy.New(mgr, log), modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })),
+		Handler:           newMux(api, models),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: responses stream for as long as the model generates;
@@ -214,12 +220,14 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	return serveErr
 }
 
-// newMux routes the API. The catch-all matches any method, so unknown paths
-// and method mismatches get an OpenAI-format JSON error instead of the mux's
-// plain-text 404/405.
-func newMux(chat http.Handler, models http.HandlerFunc) http.Handler {
+// newMux routes the API: every route of the proxy's table goes to api. The
+// catch-all matches any method, so unknown paths and method mismatches get
+// an OpenAI-format JSON error instead of the mux's plain-text 404/405.
+func newMux(api http.Handler, models http.HandlerFunc) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/", chat)
+	for _, rt := range proxy.Routes {
+		mux.Handle("POST "+rt.Path, api)
+	}
 	mux.HandleFunc("GET /v1/models", models)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {

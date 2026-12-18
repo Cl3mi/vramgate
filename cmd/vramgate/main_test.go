@@ -17,6 +17,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/store"
 )
 
@@ -206,10 +207,12 @@ func TestNewMux(t *testing.T) {
 	if rec := do("GET", "/v1/models"); rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "json") {
 		t.Errorf("models = %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
-	if rec := do("POST", "/v1/chat/completions"); rec.Code != http.StatusTeapot {
-		t.Errorf("POST /v1/ = %d, want chat handler", rec.Code)
+	for _, rt := range proxy.Routes {
+		if rec := do("POST", rt.Path); rec.Code != http.StatusTeapot {
+			t.Errorf("POST %s = %d, want the API handler", rt.Path, rec.Code)
+		}
 	}
-	for _, c := range [][2]string{{"GET", "/nope"}, {"GET", "/v1/chat/completions"}} {
+	for _, c := range [][2]string{{"GET", "/nope"}, {"GET", "/v1/chat/completions"}, {"POST", "/v1/foo"}, {"POST", "/v1/models/x"}} {
 		rec := do(c[0], c[1])
 		var body struct {
 			Error struct {

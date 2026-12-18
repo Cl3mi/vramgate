@@ -731,6 +731,35 @@ func TestAdaptersGetTheGPUTotal(t *testing.T) {
 	}
 }
 
+// rewritingAdapter is a fakeAdapter that also rewrites requests.
+type rewritingAdapter struct{ *fakeAdapter }
+
+func (rewritingAdapter) Rewrite(string, catalog.Model, *http.Request, []byte) (adapter.Upstream, error) {
+	return adapter.Upstream{Path: "/x"}, nil
+}
+
+func TestLookupAndTarget(t *testing.T) {
+	h := newHarness(t, 4096)
+	if m, err := h.mgr.Lookup("chat"); err != nil || m.ID != "a" {
+		t.Fatalf("Lookup(chat) = %+v, %v; want model a", m, err)
+	}
+	if _, err := h.mgr.Lookup("zzz"); !errors.Is(err, proxy.ErrUnknownModel) {
+		t.Fatalf("Lookup(zzz) err = %v, want ErrUnknownModel", err)
+	}
+	tgt := ensure(t, h.mgr, "chat")
+	tgt.Release()
+	if tgt.Model.ID != "a" || tgt.Rewriter != nil {
+		t.Fatalf("Target = %+v; want model a and no rewriter", tgt)
+	}
+	h.cfg.Adapters = adapter.Registry{"fake": rewritingAdapter{h.ad}}
+	h.restart(t)
+	tgt = ensure(t, h.mgr, "a")
+	tgt.Release()
+	if tgt.Rewriter == nil {
+		t.Fatal("Target has no rewriter, although the adapter rewrites")
+	}
+}
+
 func TestNodeParams(t *testing.T) {
 	p, err := NodeParams(context.Background(), gpu.NewFake(6144), 4096)
 	if err != nil || p.TotalMiB != 6144 {
