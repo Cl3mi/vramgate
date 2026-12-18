@@ -151,6 +151,8 @@ stateDiagram-v2
     waking --> idle: wake failed (counts as a crash)
     waking --> failed: wake failure opens the breaker
     sleeping --> idle: runtime crashed while asleep
+    ready --> failed: crash opens the breaker
+    sleeping --> failed: crash opens the breaker
     sleeping --> unloading: evict · deactivate
 ```
 
