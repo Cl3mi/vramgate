@@ -117,8 +117,8 @@ func TestStandbyErrors(t *testing.T) {
 		t.Fatalf("Standby of an unknown model: %v, want ErrUnknown", err)
 	}
 	h2, _ := newSleepHarness(t, 4096)
-	if err := h2.mgr.Standby(context.Background(), "a"); !errors.Is(err, ErrBusy) {
-		t.Fatalf("Standby of an idle model: %v, want ErrBusy", err)
+	if err := h2.mgr.Standby(context.Background(), "a"); !errors.Is(err, ErrNotLoaded) {
+		t.Fatalf("Standby of an idle model: %v, want ErrNotLoaded", err)
 	}
 }
 
@@ -220,5 +220,24 @@ func TestGPUOperationsNeverOverlap(t *testing.T) {
 	}
 	if n := ad.meter.peak(); n != 1 {
 		t.Fatalf("%d GPU operations ran at once, want 1", n)
+	}
+}
+
+// A wake still waiting for the GPU slot when Close cancels it never ran: the
+// runtime is still there, asleep, so its record is kept.
+func TestWakeAbortedByCloseKeepsRuntime(t *testing.T) {
+	h, ad := newSleepHarness(t, 4096)
+	ensure(t, h.mgr, "a").Release()
+	if err := h.mgr.Standby(context.Background(), "a"); err != nil {
+		t.Fatalf("Standby: %v", err)
+	}
+	h.mgr.gpu <- struct{}{} // another GPU operation holds the slot
+	go func() { _, _ = h.mgr.Ensure(context.Background(), "a") }()
+	waitFor(t, "a waking", func() bool { return phase(h.mgr, "a") == "waking" })
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, ok := h.mgr.insts["a"]; !ok || ad.wakes.Load() != 0 {
+		t.Fatalf("after Close: record kept %v, %d wakes; want the record and no wake", ok, ad.wakes.Load())
 	}
 }

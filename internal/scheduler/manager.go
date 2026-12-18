@@ -605,7 +605,8 @@ func (m *Manager) apply(ev Event) {
 				delete(m.instEpoch, ev.Model)
 			}
 		case Woken:
-			if ev.Err != nil { // the runtime was removed
+			// A failed wake removed the runtime; one aborted by Close never ran.
+			if ev.Err != nil && !errors.Is(ev.Err, errShuttingDown) {
 				delete(m.insts, ev.Model)
 				delete(m.instEpoch, ev.Model)
 			}

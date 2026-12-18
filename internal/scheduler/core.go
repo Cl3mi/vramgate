@@ -55,6 +55,7 @@ var (
 	ErrSwapBusy   = errors.New("another swap is in progress")
 	ErrSwapFailed = errors.New("swap failed")
 	ErrNoStandby  = errors.New("model has no standby (standby_mib)")
+	ErrNotLoaded  = errors.New("model is not loaded")
 )
 
 // ReqID identifies a waiting request or admin operation.
@@ -490,8 +491,14 @@ func (d *decider) crashed(ev Crashed) {
 	if m == nil || (m.Phase != Ready && m.Phase != Draining && m.Phase != Sleeping) {
 		return
 	}
+	asleep := m.Phase == Sleeping
 	m.ReservedMiB = 0
 	d.fail(m, "runtime exited")
+	if asleep {
+		// Like a failed wake: its queue fails now, and a swap waiting to wake
+		// it rolls back. Once the breaker opens, it leaves pending for good.
+		d.notReady(m)
+	}
 }
 
 func (d *decider) setStandby(ev SetStandby) {
@@ -510,6 +517,8 @@ func (d *decider) setStandby(ev SetStandby) {
 		m.sleepReqs = append(m.sleepReqs, ev.Req)
 	case m.Mode == state.Pinned:
 		fail(fmt.Errorf("%w: %s is pinned; pinned models stay awake", ErrBusy, m.ID))
+	case m.Phase == Idle:
+		fail(fmt.Errorf("%w: %s", ErrNotLoaded, m.ID))
 	case m.Phase != Ready:
 		fail(fmt.Errorf("%w: %s is %s", ErrBusy, m.ID, m.Phase))
 	case m.InFlight > 0 || len(m.Queue) > 0:

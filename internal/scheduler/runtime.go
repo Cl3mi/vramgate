@@ -72,13 +72,15 @@ func (m *Manager) containerName(id string) string {
 // sleeps and wakes run one at a time (decision 10 of the M3 plan): vLLM
 // sizes its KV cache from the memory it finds free while it starts, so
 // another runtime must not allocate or free GPU memory meanwhile. Crash
-// cleanup and log capture do not take the slot.
+// cleanup and log capture do not take the slot. It fails with
+// errShuttingDown once ctx, the run context, is cancelled by Close: the
+// operation has not started and the runtime is left as it was.
 func (m *Manager) acquireGPU(ctx context.Context) (release func(), err error) {
 	select {
 	case m.gpu <- struct{}{}:
 		return func() { <-m.gpu }, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, errShuttingDown
 	}
 }
 
@@ -234,7 +236,8 @@ func (m *Manager) sleep(model catalog.Model, inst backend.Instance) error {
 }
 
 // wake wakes the model's runtime up. If that fails, the runtime is removed
-// before wake returns: the scheduler counts a failed wake as a crash.
+// before wake returns: the scheduler counts a failed wake as a crash. On
+// shutdown it returns errShuttingDown and leaves the runtime asleep.
 func (m *Manager) wake(model catalog.Model, inst backend.Instance) error {
 	sl, err := m.sleeper(model)
 	if err != nil {

@@ -37,12 +37,14 @@ func newWorld(t *rapid.T) *world {
 	n := rapid.IntRange(2, 4).Draw(t, "models")
 	var cfg []ModelConfig
 	var ids []string
+	maxNeed, sumNeed := 0, 0
 	for i := range n {
 		id := fmt.Sprintf("m%d", i)
 		ids = append(ids, id)
 		need := rapid.IntRange(100, 3000).Draw(t, "need")
+		maxNeed, sumNeed = max(maxNeed, need), sumNeed+need
 		standby := 0
-		if rapid.Bool().Draw(t, "can sleep") {
+		if rapid.IntRange(0, 2).Draw(t, "can sleep") > 0 { // two in three
 			standby = rapid.IntRange(1, need-1).Draw(t, "standby")
 		}
 		cfg = append(cfg, ModelConfig{
@@ -53,6 +55,11 @@ func newWorld(t *rapid.T) *world {
 		})
 	}
 	budget := rapid.IntRange(1000, 6000).Draw(t, "budget")
+	if rapid.Bool().Draw(t, "tight") {
+		// Every model fits alone, not all together: evictions, waits and
+		// wakes that need room are common.
+		budget = rapid.IntRange(maxNeed, max(maxNeed, sumNeed-1)).Draw(t, "tight budget")
+	}
 	return &world{
 		s:   NewState(budget, cfg, map[string]string{"alias": ids[0]}),
 		now: t0, ids: ids,
@@ -159,6 +166,10 @@ func (w *world) check(t *rapid.T, ev Event) {
 		if m.Phase == Idle && m.ReservedMiB != 0 {
 			t.Fatalf("%s idle with %d MiB reserved (%v)", id, m.ReservedMiB, ev)
 		}
+		// A failed model rejects requests: none may wait for it.
+		if m.Phase == Failed && len(m.Queue) > 0 {
+			t.Fatalf("%s failed with %d queued (%v)", id, len(m.Queue), ev)
+		}
 		if len(m.Queue) > m.MaxQueue {
 			t.Fatalf("%s queue %d > max %d", id, len(m.Queue), m.MaxQueue)
 		}
@@ -230,6 +241,72 @@ func (w *world) fireDrainTimer(t *rapid.T, ev DrainTimeout) {
 	}
 }
 
+// inPhase returns the models in one of the phases, in id order.
+func (w *world) inPhase(phases ...Phase) []string {
+	var ids []string
+	for _, id := range w.ids {
+		if slices.Contains(phases, w.s.Models[id].Phase) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// crashAndReload crashes the ready model id and reloads it through a
+// request. It reports whether id is ready again.
+func (w *world) crashAndReload(t *rapid.T, id string) bool {
+	w.apply(t, Crashed{Model: id})
+	w.nextReq++
+	w.waiting = append(w.waiting, w.nextReq)
+	w.apply(t, Request{Req: w.nextReq, Name: id})
+	if !w.loads[id] {
+		return false
+	}
+	w.loads[id] = false
+	w.apply(t, Loaded{Model: id})
+	w.inFlight[id]--
+	w.apply(t, Done{Model: id})
+	return w.s.Models[id].Phase == Ready
+}
+
+// crowding returns the idle models that fit in the free room but would
+// leave too little of it to wake a sleeping model: loading one makes the
+// wake wait for an eviction or a drain.
+func (w *world) crowding() []string {
+	wake := 0
+	for _, id := range w.inPhase(Sleeping) {
+		m := w.s.Models[id]
+		wake = max(wake, m.NeedMiB()-m.ReservedMiB)
+	}
+	var ids []string
+	for _, id := range w.inPhase(Idle) {
+		if need := w.s.Models[id].NeedMiB(); need <= w.free() && w.free()-need < wake {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// free is the VRAM not reserved.
+func (w *world) free() int {
+	free := w.s.BudgetMiB
+	for _, m := range w.s.Models {
+		free -= m.ReservedMiB
+	}
+	return free
+}
+
+// held returns the models in one of the phases, only swap targets if there
+// are any.
+func (w *world) held(phases ...Phase) []string {
+	ids := w.inPhase(phases...)
+	held := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return !w.s.Models[id].hold })
+	if len(held) > 0 {
+		return held
+	}
+	return ids
+}
+
 func keys(m map[string]bool) []string {
 	var ks []string
 	for k, v := range m {
@@ -246,8 +323,44 @@ func TestCoreInvariants(t *testing.T) {
 		w := newWorld(t)
 		// Startup: some runtimes from a previous run are adopted.
 		for _, id := range w.ids {
-			if rapid.Bool().Draw(t, "adopt "+id) {
+			if rapid.IntRange(0, 3).Draw(t, "adopt "+id) > 0 { // idle ready models to sleep or swap to
 				w.apply(t, Adopt{Model: id})
+			}
+		}
+		// Some runtimes are flaky: they crashed and were reloaded before, so
+		// that one more crash opens the breaker.
+		for _, id := range w.inPhase(Ready) {
+			for range rapid.IntRange(0, maxFailures-1).Draw(t, "crashes "+id) {
+				if !w.crashAndReload(t, id) {
+					break
+				}
+			}
+		}
+		// Some of them are put to sleep, so that a run starts with models in
+		// standby beside a serving alias target.
+		for _, id := range w.inPhase(Ready) {
+			if id != w.s.Aliases["alias"] && w.s.Models[id].CanSleep() && rapid.Bool().Draw(t, "asleep "+id) {
+				w.nextReq++
+				w.waiting = append(w.waiting, w.nextReq)
+				w.apply(t, SetStandby{Req: w.nextReq, Model: id})
+				w.sleeps[id] = false
+				w.apply(t, Slept{Model: id})
+			}
+		}
+		// Then the room they freed is taken, by a model whose request stays
+		// in flight: it cannot be evicted to wake them.
+		for _, id := range keys(w.unloads) { // adoptions that did not fit
+			w.unloads[id] = false
+			w.apply(t, Unloaded{Model: id})
+		}
+		if ids := w.crowding(); len(ids) > 0 && rapid.Bool().Draw(t, "crowd") {
+			id := rapid.SampledFrom(ids).Draw(t, "crowding")
+			w.nextReq++
+			w.waiting = append(w.waiting, w.nextReq)
+			w.apply(t, Request{Req: w.nextReq, Name: id})
+			if w.loads[id] {
+				w.loads[id] = false
+				w.apply(t, Loaded{Model: id})
 			}
 		}
 		names := append(slices.Clone(w.ids), "alias", "unknown")
@@ -311,16 +424,22 @@ func TestCoreInvariants(t *testing.T) {
 				w.apply(t, ev)
 			},
 			"crash": func(t *rapid.T) {
-				var live []string
-				for _, id := range w.ids {
-					if ph := w.s.Models[id].Phase; ph == Ready || ph == Draining || ph == Sleeping {
-						live = append(live, id)
-					}
-				}
+				// The core ignores a crash while going to sleep or waking up: the
+				// Sleep or Wake fails instead.
+				live := w.inPhase(Ready, Draining, Sleeping, Suspending, Waking)
 				if len(live) == 0 {
 					t.Skip("nothing loaded")
 				}
 				w.apply(t, Crashed{Model: rapid.SampledFrom(live).Draw(t, "model")})
+			},
+			// The actions below skip unless they apply, which costs no step:
+			// they make standby states, rare in a short run, common.
+			"crash-asleep": func(t *rapid.T) {
+				ids := w.held(Sleeping)
+				if len(ids) == 0 {
+					t.Skip("nothing asleep")
+				}
+				w.apply(t, Crashed{Model: rapid.SampledFrom(ids).Draw(t, "model")})
 			},
 			"setmode": func(t *rapid.T) {
 				w.nextReq++
@@ -335,6 +454,16 @@ func TestCoreInvariants(t *testing.T) {
 				w.nextReq++
 				w.swapReq = w.nextReq
 				w.apply(t, Swap{Req: w.nextReq, Alias: "alias", From: w.s.Aliases["alias"], To: rapid.SampledFrom(w.ids).Draw(t, "to")})
+			},
+			"swap-standby": func(t *rapid.T) {
+				// From a serving model: the target is woken, held meanwhile.
+				ids := w.inPhase(Sleeping, Waking)
+				if w.swapReq != 0 || len(ids) == 0 || w.s.Models[w.s.Aliases["alias"]].Phase != Ready {
+					t.Skip("swap in progress, nothing asleep or the alias target is not ready")
+				}
+				w.nextReq++
+				w.swapReq = w.nextReq
+				w.apply(t, Swap{Req: w.nextReq, Alias: "alias", From: w.s.Aliases["alias"], To: rapid.SampledFrom(ids).Draw(t, "to")})
 			},
 			"drain-timeout": func(t *rapid.T) {
 				if len(w.timers) == 0 {
@@ -357,6 +486,30 @@ func TestCoreInvariants(t *testing.T) {
 				w.nextReq++
 				w.waiting = append(w.waiting, w.nextReq)
 				w.apply(t, SetStandby{Req: w.nextReq, Model: rapid.SampledFrom(append(slices.Clone(w.ids), "unknown")).Draw(t, "model")})
+			},
+			"request-beside-sleeper": func(t *rapid.T) {
+				ids := w.crowding()
+				if len(ids) == 0 {
+					t.Skip("no load would leave a sleeping model short of room")
+				}
+				w.nextReq++
+				w.waiting = append(w.waiting, w.nextReq)
+				w.apply(t, Request{Req: w.nextReq, Name: rapid.SampledFrom(ids).Draw(t, "model")})
+			},
+			"standby-idle": func(t *rapid.T) {
+				// The alias target stays awake, to be swapped from.
+				var sleepy []string
+				for _, id := range w.inPhase(Ready) {
+					if m := w.s.Models[id]; m.CanSleep() && m.Mode != state.Pinned && m.InFlight == 0 && id != w.s.Aliases["alias"] {
+						sleepy = append(sleepy, id)
+					}
+				}
+				if len(sleepy) == 0 {
+					t.Skip("no model can go to sleep")
+				}
+				w.nextReq++
+				w.waiting = append(w.waiting, w.nextReq)
+				w.apply(t, SetStandby{Req: w.nextReq, Model: rapid.SampledFrom(sleepy).Draw(t, "model")})
 			},
 			"slept": func(t *rapid.T) {
 				ss := keys(w.sleeps)

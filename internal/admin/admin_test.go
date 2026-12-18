@@ -214,6 +214,7 @@ func TestAdminStatusCodes(t *testing.T) {
 	}{
 		{fmt.Errorf("%w: zzz", scheduler.ErrUnknown), http.StatusNotFound},
 		{scheduler.ErrBusy, http.StatusConflict},
+		{fmt.Errorf("%w: a", scheduler.ErrNotLoaded), http.StatusConflict},
 		{errors.New("does not fit"), http.StatusConflict},
 		{fmt.Errorf("%w: a", scheduler.ErrFailed), http.StatusBadGateway},
 		{fmt.Errorf("%w: chat", scheduler.ErrSwapFailed), http.StatusBadGateway},

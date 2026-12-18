@@ -115,7 +115,7 @@ func TestSetStandby(t *testing.T) {
 	}{
 		"unknown":    {"zzz", ErrUnknown},
 		"no standby": {"b", ErrNoStandby},
-		"not loaded": {"a", ErrBusy},
+		"not loaded": {"a", ErrNotLoaded},
 	} {
 		if err := replyErr(t, decide(s, SetStandby{Req: 1, Model: tc.model}), 1); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
@@ -256,5 +256,52 @@ func TestSwapWithSleepingModels(t *testing.T) {
 	acts = decide(s, Woken{Model: "b", Err: errors.New("cuda error")})
 	if err := replyErr(t, acts, 4); !errors.Is(err, ErrSwapFailed) || s.Aliases["chat"] != "a" {
 		t.Fatalf("failed wake: %v, alias %s", err, s.Aliases["chat"])
+	}
+}
+
+// A sleeping swap target whose crash opens the breaker leaves the pending
+// queue: the crash must roll the swap back, or it never ends.
+func TestCrashOfSleepingSwapTargetRollsBack(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000, "b": 1500}, map[string]int{"b": 200})
+	for i := range ReqID(2) {
+		load(t, s, "b", 1+i)
+		decide(s, Crashed{Model: "b"})
+	}
+	load(t, s, "b", 3)
+	sleep(t, s, "b", 4)
+	decide(s, Request{Req: 5, Name: "chat"})
+	decide(s, Loaded{Model: "a"}) // request 5 in flight
+	// No room for both: a drains, b waits to be woken.
+	if acts := decide(s, Swap{Req: 6, Alias: "chat", From: "a", To: "b"}); !reflect.DeepEqual(acts, []Action{StartDrainTimer{Model: "a", Gen: 1}}) {
+		t.Fatalf("swap: %v, want a draining", acts)
+	}
+	var acts []Action
+	for _, ev := range []Event{Crashed{Model: "b"}, Done{Model: "a"}, Unloaded{Model: "a"}} {
+		acts = append(acts, decide(s, ev)...)
+	}
+	if err := replyErr(t, acts, 6); !errors.Is(err, ErrSwapFailed) {
+		t.Fatalf("swap after b crashed: err = %v, want ErrSwapFailed (%v)", err, acts)
+	}
+	if _, ok := s.Swapping(); ok || s.Aliases["chat"] != "a" || s.Models["a"].Phase != Ready {
+		t.Fatalf("after rollback: alias %s, a %v, swap in progress %v", s.Aliases["chat"], s.Models["a"].Phase, ok)
+	}
+	if m := s.Models["b"]; m.Phase != Failed || m.hold {
+		t.Fatalf("b: %+v, want failed and not held", m)
+	}
+}
+
+// A request waiting for a sleeping model fails at once when the runtime
+// crashes, instead of waiting for the queue timeout.
+func TestCrashWhileAsleepRejectsQueue(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000, "b": 1500}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	load(t, s, "b", 3)
+	decide(s, Request{Req: 4, Name: "b"}) // b busy: a cannot be woken yet
+	if acts := decide(s, Request{Req: 5, Name: "a"}); len(acts) != 0 {
+		t.Fatalf("request a: %v, want it queued", acts)
+	}
+	if err := replyErr(t, decide(s, Crashed{Model: "a"}), 5); !errors.Is(err, ErrFailed) {
+		t.Fatalf("crash: err = %v, want ErrFailed", err)
 	}
 }
