@@ -3,6 +3,7 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,11 @@ import (
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 )
+
+// ErrIncompleteStore means the store entry of a model lacks something the
+// runtime needs besides the verified files (such as the Hugging Face cache
+// view); `vramgate models pull` adds it.
+var ErrIncompleteStore = errors.New("model store entry is incomplete")
 
 // Params are facts about the node that a container spec may depend on.
 // They must be stable across restarts: the scheduler adopts a running

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
+	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/adapter/tei"
 	"github.com/Cl3mi/vramgate/internal/admin"
 	"github.com/Cl3mi/vramgate/internal/backend/docker"
@@ -142,7 +143,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}}
+	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}}
 	if err := validateCatalog(cat, adapters, params); err != nil {
 		return err
 	}
@@ -239,14 +240,15 @@ func newMux(api http.Handler, models http.HandlerFunc) http.Handler {
 
 // validateCatalog dry-runs every model through its adapter so that settings
 // the catalog accepts but the adapter rejects fail at startup, not on the
-// first request.
+// first request. The dry run has no store entry, so missing store files
+// (adapter.ErrIncompleteStore) are not an error here.
 func validateCatalog(cat *catalog.Catalog, reg adapter.Registry, p adapter.Params) error {
 	for _, m := range cat.Models {
 		a, err := reg.For(m)
 		if err != nil {
 			return fmt.Errorf("model %s: %w", m.ID, err)
 		}
-		if _, err := a.ContainerSpec(m, "/validate", p); err != nil {
+		if _, err := a.ContainerSpec(m, "/validate", p); err != nil && !errors.Is(err, adapter.ErrIncompleteStore) {
 			return fmt.Errorf("model %s: %w", m.ID, err)
 		}
 		if _, ok := a.(adapter.Sleeper); m.StandbyMiB > 0 && !ok {

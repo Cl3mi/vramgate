@@ -16,6 +16,7 @@ import (
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
+	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/store"
@@ -137,6 +138,19 @@ func TestValidateCatalogRejectsAdapterErrors(t *testing.T) {
 	cat.Models[0].Source.Include = []string{"a.gguf"}
 	if err := validateCatalog(cat, adapter.Registry{}, adapter.Params{TotalMiB: 6144}); err == nil {
 		t.Fatal("missing adapter accepted")
+	}
+	// The dry run has no store: a speaches model is checked, but its missing
+	// cache view is not an error.
+	asr := catalog.Model{ID: "whisper", Modality: catalog.ModalityASR, Runtime: "speaches",
+		Source: catalog.Source{Repo: "Systran/faster-whisper-small", Include: []string{"README.md"}}}
+	withASR := &catalog.Catalog{Version: 1, Models: []catalog.Model{asr}}
+	sreg := adapter.Registry{"speaches": speaches.Adapter{}}
+	if err := validateCatalog(withASR, sreg, adapter.Params{TotalMiB: 6144}); err != nil {
+		t.Fatalf("speaches model: %v", err)
+	}
+	withASR.Models[0].Args = []string{"--port=1"}
+	if err := validateCatalog(withASR, sreg, adapter.Params{TotalMiB: 6144}); err == nil || !strings.Contains(err.Error(), "whisper") {
+		t.Fatalf("speaches with a bad arg: %v, want an error naming the model", err)
 	}
 	// standby_mib needs an adapter that can put its runtime to sleep.
 	cat.Models[0].StandbyMiB = 100
