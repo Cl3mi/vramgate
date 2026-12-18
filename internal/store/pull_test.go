@@ -160,7 +160,7 @@ func TestPullReplacesInvalidStoreEntry(t *testing.T) {
 
 func TestPullRefusesPickleUnlessAllowed(t *testing.T) {
 	s, m := New(t.TempDir()), testModel()
-	hub := &fakeHub{files: map[string][]byte{"pytorch_model.bin": []byte("pickle")}}
+	hub := &fakeHub{files: map[string][]byte{"model.pt": []byte("pickle")}}
 	if _, err := s.Pull(context.Background(), hub, m, discard); !errors.Is(err, ErrPickleRefused) {
 		t.Fatalf("err = %v, want ErrPickleRefused", err)
 	}

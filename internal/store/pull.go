@@ -23,7 +23,10 @@ var ErrPickleRefused = errors.New("refusing pickle-format weights (set allow_pic
 // ErrPullInProgress is returned when another pull of the same model holds the lock.
 var ErrPullInProgress = errors.New("a pull of this model is already in progress")
 
-var pickleExts = map[string]bool{".bin": true, ".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
+// pickleExts are refused before the download. Other files, notably .bin
+// (CTranslate2 or PyTorch), are refused after it if their content is pickle
+// data (sniffPickle).
+var pickleExts = map[string]bool{".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
 
 // Pull downloads and verifies the files of m into the store. Files land in a
 // partial directory first; the model appears in the store only once every file
@@ -62,6 +65,15 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 		sum, err := fetchFile(ctx, hub, m, dir, f)
 		if err != nil {
 			return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
+		}
+		if !m.AllowPickle {
+			pickle, err := sniffPickle(filepath.Join(dir, filepath.FromSlash(f.Path)))
+			if err != nil {
+				return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
+			}
+			if pickle {
+				return Manifest{}, fmt.Errorf("%w: %s contains pickle data", ErrPickleRefused, f.Path)
+			}
 		}
 		man.Files = append(man.Files, FileEntry{Path: f.Path, Size: f.Size, SHA256: sum})
 	}
