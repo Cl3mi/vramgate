@@ -43,8 +43,8 @@ vramgate is a small Go orchestrator that owns these problems. Its scheduler core
 | ✅ | **Crash recovery** | A reconciler detects runtimes that crashed or vanished. Pinned models reload with backoff, and repeated failures open a circuit breaker. |
 | ✅ | **Bounded queues, honest errors** | Per-model `max_queue` (`429`) and `queue_timeout` (`504`). A model that can never fit fails at once with `503` + `Retry-After`, never by waiting forever. Errors use the OpenAI schema. |
 | ✅ | **Unbuffered streaming** | SSE responses pass straight through. A client disconnect cancels the request upstream. |
-| ✅ | **Verified model supply chain** | Hugging Face repos pinned to a commit, images pinned by digest, every file checked against the hub's SHA-256, pickle weights refused, resumable atomic pulls. |
-| ✅ | **Hardened runtimes** | Non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pid and memory limits, read-only model mounts, loopback-only ports, `--offline`. |
+| ✅ | **Verified model supply chain** | Hugging Face repos pinned to a commit, images pinned by digest, every file checked against the hub's SHA-256, only allowlisted weight formats accepted, resumable atomic pulls. |
+| ✅ | **Hardened runtimes** | Non-root, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pid and memory limits, read-only model mounts, loopback-only ports, offline runtimes. |
 | ✅ | **Audited admin plane** | Admin commands reach the gateway only through a `0660` Unix socket. Every action is logged with the caller's uid. |
 | ✅ | **Every modality** | Chat and OCR (llama.cpp on the dev GPU, vLLM on prod), embeddings and rerank (TEI), speech-to-text (speaches), each on its OpenAI-style endpoint. Rerank speaks the Cohere format that LiteLLM sends. |
 | ✅ | **Route allowlist** | Only five endpoints reach a runtime, and only a model of the matching modality: `404` for anything else, `400` for an embedder on `/v1/chat/completions`. Runtime admin endpoints (vLLM's `/sleep`, speaches' model downloads) are unreachable. |
@@ -149,6 +149,8 @@ stateDiagram-v2
     sleeping --> waking: request · pin · swap target
     waking --> ready: awake
     waking --> idle: wake failed (counts as a crash)
+    waking --> failed: wake failure opens the breaker
+    sleeping --> idle: runtime crashed while asleep
     sleeping --> unloading: evict · deactivate
 ```
 
@@ -293,7 +295,7 @@ models:
     # memory_mib: 16384                 # optional container RAM limit (default 16 GiB)
 ```
 
-`memory_mib` caps the runtime container's host RAM. vLLM models with `standby_mib` need more than the default (see [Limitations](#limitations)).
+`memory_mib` caps the runtime container's host RAM. vLLM models with `standby_mib` need more than the default (see [Limitations](#limitations)). For vLLM the gateway rewrites `model` to the served name, so aliases work everywhere.
 
 See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog, and [`catalog/prod.yaml`](catalog/prod.yaml) for a ~96 GB GPU (vLLM chat and OCR with standby, TEI, speaches large-v3).
 
@@ -303,7 +305,7 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 
 | Command | Effect |
 |---|---|
-| `vramgate models status` | Per-model mode, phase, reserved/needed/learned VRAM, in-flight and queued requests; alias table; budget use. |
+| `vramgate models status` | Per-model mode, phase (including the sleep phases `suspending`, `sleeping` and `waking`), reserved/needed/learned VRAM, the STANDBY column (VRAM a sleeping model keeps), in-flight and queued requests; alias table; budget use. |
 | `vramgate models activate <id>…` | Pin models: load them now and never evict them. `--on-demand` makes them evictable instead. |
 | `vramgate models swap <alias> <from> <to>` | Point an alias at another model, with zero downtime when both fit, and roll back on failure. |
 | `vramgate models standby <id>…` | Put idle on-demand models to sleep now (vLLM, `standby_mib`). They keep only their standby VRAM; the next request wakes them. |
@@ -334,10 +336,10 @@ alias chat -> qwen2.5-1.5b-instruct
 
 | Layer | Control |
 |---|---|
-| **Model supply chain** | Repos pinned to a commit. Every file checked against the SHA-256 (or git blob id) the hub publishes for that commit, so corruption and CDN or transport tampering are caught; the hub itself is trusted. https-only hub. Pickle weights refused by default. Files appear in the store only when complete and verified. |
-| **Runtime images** | Pinned by digest. Catalog `args` that override vramgate's flags or make llama-server fetch weights (`--hf-*`, `-hf*`, `*-url`) are rejected. Runtimes start with `--offline`. |
-| **Runtime containers** | Unprivileged user, read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory (16 GiB) limits, read-only model mounts, GPU via CDI, ports on `127.0.0.1` only. |
-| **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema; runtime errors pass through. |
+| **Model supply chain** | Repos pinned to a commit. Every file checked against the SHA-256 (or git blob id) the hub publishes for that commit, so corruption and CDN or transport tampering are caught; the hub itself is trusted. https-only hub. A format allowlist: the extension decides the expected format (`.gguf`, `.safetensors`, CTranslate2 `.bin`, SentencePiece `.model`, UTF-8 text) and the content must match it; pickle weights (`.pt`, `.pkl`, PyTorch `.bin`, ...) are refused unless `allow_pickle`. Files appear in the store only when complete and verified. |
+| **Runtime images** | Pinned by digest. Catalog `args` that override vramgate's flags or make llama-server fetch weights (`--hf-*`, `-hf*`, `*-url`) are rejected. Runtimes run offline (llama.cpp with `--offline`, TEI on a local directory, speaches and vLLM with `HF_HUB_OFFLINE=1`). |
+| **Runtime containers** | Unprivileged user (uid 65534; speaches also gets the image's group so it can reach its interpreter, never gid 0), read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory limits (16 GiB by default, `memory_mib` raises it per model), read-only model mounts, GPU via CDI, ports on `127.0.0.1` only. |
+| **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema. Runtime errors pass through for chat, completions, embeddings and vLLM; rerank and transcription are rewritten routes, where non-2xx runtime responses are converted to the OpenAI format. |
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 
 ## Testing
@@ -346,7 +348,7 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 
 | Layer | What it covers | Command |
 |---|---|---|
-| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (252 test functions across all layers) | `make test` |
+| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (280 test functions across all layers) | `make test` |
 | **Property-based** | Random event sequences against the pure core, checking the six invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
 | **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors | `go test -race ./test/integration` |
 | **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), one request per modality (embeddings, rerank, transcription of generated speech, OCR of a rendered image), route allowlist, full stop | `make e2e-gpu` |
@@ -366,6 +368,9 @@ make e2e-gpu   # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime
 - In development mode, runtime containers sit on Docker's default bridge and have network egress. The internal no-egress network arrives with the deployment milestone.
 - Bind mounts are not SELinux-relabelled, so hosts with SELinux in enforcing mode are not supported yet.
 - The prod profile has not run on prod hardware yet. `catalog/prod.yaml` is parsed and dry-run in CI, and vLLM is covered by adapter tests against a fake. Two assumptions stay open until it runs (design §13): vLLM sleep mode works for the chosen models in the pinned vLLM version, and several vLLM instances share one GPU with their computed `--gpu-memory-utilization`.
+- vLLM models need a real GPU reader: `--gpu none` with a vLLM model in the catalog is refused at startup.
+- vLLM fetches remote `image_url` content from any host. On the dev profile's default bridge network runtimes have egress, so this is a server-side request path until the no-egress runtime network (M4).
+- ASR models' learned VRAM reads 0, because speaches loads the model on the first request; the catalog estimate is reserved.
 - A runtime found asleep when the gateway starts is not adopted: it is removed, and its model is loaded again when needed.
 - Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
 - A wake that is running when `serve` stops is aborted and its runtime removed. Sleeping runtimes are not adopted after a restart; they are removed and load cold.

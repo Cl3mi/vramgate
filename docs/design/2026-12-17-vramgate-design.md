@@ -119,6 +119,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
    - Hugging Face repo **pinned to a commit SHA**, plus an optional file include list
    - `vram_estimate_mib`, runtime args, per-model `load_timeout`, `request_timeout`, `max_queue`, `queue_timeout` (default `load_timeout` + 1m, must be >= `load_timeout`)
    - `memory_mib` (optional container RAM limit, default 16 GiB; needed for vLLM standby, because level-1 sleep keeps the weights in CPU memory)
+   - `standby_mib` (vLLM only: the VRAM a model keeps while asleep; greater than 0 and less than `vram_estimate_mib`)
    - `allow_pickle` (default `false`)
    - top-level `aliases`: role name to model id (for example `chat`), the defaults for the alias mapping (§4.3). An alias name must be a valid id, must not shadow a model id and must name a catalog model.
 2. **Model store** (`/var/lib/vramgate/models/<id>@<revision>/`, on local NVMe). Verified weights plus a `manifest.json` (file list, SHA-256, size, pull time). Runtimes mount their model directory **read-only**.
@@ -172,7 +173,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 - **Fails fast:** if a request cannot fit even after every possible eviction, return `503` with `Retry-After` and an OpenAI-format error. Never queue indefinitely.
 - **Bounded queues:** per model `max_queue` and `queue_timeout`. Overflow → `429`/`503`.
 - **Learned VRAM:** after each load, measure actual per-process usage via NVML and persist it. Later reservations use `max(estimate, learned)`.
-- **vLLM:** `--gpu-memory-utilization` is computed as `vram_estimate_mib / total_vram_mib`, rounded down to 3 decimals. It uses the catalog estimate, not the learned figure, so the container spec (and with it adoption) stays stable.
+- **vLLM:** `--gpu-memory-utilization` is computed as `vram_estimate_mib / total_vram_mib`, rounded down to 3 decimals. It uses the catalog estimate, not the learned figure, so the container spec (and with it adoption) stays stable. The total is the GPU's measured total, so vLLM models cannot run with `--gpu none` (`serve` refuses at startup). The gateway rewrites the request's `model` to the name vLLM serves, so aliases work.
 
 **Invariants** (enforced by property-based tests):
 
@@ -276,7 +277,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 - Resolves the pinned revision via the Hugging Face API and downloads the included files with resume support.
 - **Checks every file** against the SHA-256 that Hugging Face publishes for it (LFS metadata). Non-LFS small files are checked against the git blob hash.
 - Downloads to `<root>/.partial/<id>@<rev>/`, verifies, writes `manifest.json`, then **renames atomically**.
-- **Refuses** `*.bin`/`*.pt`/`*.pkl` pickle weights unless `allow_pickle: true`.
+- **Format allowlist.** The extension decides the expected format and the content must match it: `.gguf` GGUF magic, `.safetensors` a valid header, `.bin` a CTranslate2 model only, `.model` SentencePiece, `.json`/`.txt`/`.md`/`.jinja` UTF-8 text. Any other extension, or content that does not match, is refused unless `allow_pickle: true`. `.pt`/`.pth`/`.pkl`/`.pickle`/`.ckpt` are refused before the download starts.
 - Supports HF tokens for gated models (Docker secret).
 - `models gc` removes store entries that no catalog entry references.
 
@@ -382,8 +383,8 @@ These are external behaviours the design relies on. Each must be confirmed (and 
 
 - **vLLM sleep mode** (`--enable-sleep-mode`, `/sleep` and `/wake_up` endpoints) works for the chosen prod models in the pinned vLLM version (M3). *Open after M3:* the adapter follows vLLM v0.35.0's API (`POST /sleep?level=1`, `POST /wake_up`, `GET /is_sleeping`, dev mode only) and is tested against a fake; no vLLM image has run. To be verified on prod hardware.
 - **Several vLLM instances share one GPU** correctly when each has a computed `--gpu-memory-utilization` (M3). *Open after M3:* the one-operation-at-a-time rule keeps start-ups from overlapping; verified only on prod hardware.
-- **A TEI Turing image** exists for the 1660 and serves both embed and rerank models (M3).
-- **speaches** exposes `/v1/audio/transcriptions` compatible with LiteLLM's audio routing (M3).
+- **A TEI Turing image** exists for the 1660 and serves both embed and rerank models (M3). *Confirmed* on the GTX 1660 by `make e2e-gpu` on 2026-12-18. TEI runs as non-root on a read-only root filesystem.
+- **speaches** exposes `/v1/audio/transcriptions` compatible with LiteLLM's audio routing (M3). *Confirmed* on the GTX 1660 by `make e2e-gpu` on 2026-12-18. It needs the image's group 1000 (`/home/ubuntu` is `0750`) and, on the GTX 1660, `WHISPER__COMPUTE_TYPE=int8_float32`, because float16 gives NaN on TU116.
 - **LiteLLM routes** `/v1/rerank` and `/v1/audio/transcriptions` to an OpenAI-compatible upstream with a custom `api_base` (M4).
 - **The Hugging Face API exposes LFS SHA-256** per file for pinned revisions (M1).
 - **Prometheus reloads** client-certificate files without a restart (M5).
