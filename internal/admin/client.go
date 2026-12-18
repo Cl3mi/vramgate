@@ -110,6 +110,11 @@ func (c *Client) Deactivate(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodPost, "/v1/models/"+url.PathEscape(id)+"/deactivate", nil, nil)
 }
 
+// Standby puts an idle model to sleep; it returns once the model is asleep.
+func (c *Client) Standby(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/v1/models/"+url.PathEscape(id)+"/standby", nil, nil)
+}
+
 // Swap points alias at to instead of from.
 func (c *Client) Swap(ctx context.Context, alias, from, to string) error {
 	return c.do(ctx, http.MethodPost, "/v1/aliases/"+url.PathEscape(alias)+"/swap", swapBody{From: from, To: to}, nil)

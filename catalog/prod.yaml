@@ -1,0 +1,79 @@
+# Production profile: one ~96 GB GPU (RTX PRO 6000 Blackwell class).
+# Never pulled in CI or on the dev machine; cmd/vramgate's
+# TestShippedCatalogs parses it and dry-runs every model through its adapter.
+#
+# VRAM plan (MiB): chat 45056 + ocr 20480 + embed 3072 + rerank 4096 +
+# asr 5120 = 77824, below the budget of a 96 GB GPU minus the margin. The two
+# vLLM models sleep (standby) instead of unloading when room is needed.
+#
+# The TEI image is the Blackwell build (compute capability 12.0). On an H100
+# use text-embeddings-inference:hopper-1.10.1@sha256:fdce4cf43d04c91722dd59cd71f90ee373e4cffcd5c51a92d3ccb16a16ee1457.
+version: 1
+aliases:
+  chat: qwen3-30b-a3b-instruct
+  ocr: olmocr-2-7b
+  embed: multilingual-e5-large-instruct
+  rerank: bge-reranker-v2-m3
+  asr: whisper-large-v3
+models:
+  - id: qwen3-30b-a3b-instruct
+    modality: chat
+    runtime: vllm
+    image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+    source:
+      repo: Qwen/Qwen3-30B-A3B-Instruct-2507-FP8
+      revision: 5a5a776300a41aaa681dd7ff0106608ef2bc90db
+      include: [config.json, generation_config.json, merges.txt, vocab.json, tokenizer.json, tokenizer_config.json,
+                model.safetensors.index.json, "model-*.safetensors"]
+    vram_estimate_mib: 45056
+    standby_mib: 2048
+    args: [--max-model-len, "32768"]
+    load_timeout: 15m
+
+  - id: olmocr-2-7b
+    modality: ocr
+    runtime: vllm
+    image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+    source:
+      repo: allenai/olmOCR-2-7B-1025-FP8
+      revision: 6d05654f9a6b3e1de067653bd42ec962c48909ec
+      include: [config.json, generation_config.json, preprocessor_config.json, chat_template.json, chat_template.jinja,
+                added_tokens.json, special_tokens_map.json, merges.txt, vocab.json, tokenizer.json, tokenizer_config.json,
+                model.safetensors.index.json, "model-*.safetensors"]
+    vram_estimate_mib: 20480
+    standby_mib: 2048
+    args: [--max-model-len, "16384"]
+    load_timeout: 10m
+
+  - id: multilingual-e5-large-instruct
+    modality: embed
+    runtime: tei
+    image: ghcr.io/huggingface/text-embeddings-inference:120-1.10.1@sha256:c5336282ecbe204387cdc9f869caf9484f7949efb10ba17671ee80abc7022f0c
+    source:
+      repo: intfloat/multilingual-e5-large-instruct
+      revision: 274baa43b0e13e37fafa6428dbc7938e62e5c439
+      include: [config.json, tokenizer.json, tokenizer_config.json, special_tokens_map.json, sentencepiece.bpe.model,
+                model.safetensors, modules.json, 1_Pooling/config.json, config_sentence_transformers.json,
+                sentence_xlm-roberta_config.json]
+    vram_estimate_mib: 3072
+
+  - id: bge-reranker-v2-m3
+    modality: rerank
+    runtime: tei
+    image: ghcr.io/huggingface/text-embeddings-inference:120-1.10.1@sha256:c5336282ecbe204387cdc9f869caf9484f7949efb10ba17671ee80abc7022f0c
+    source:
+      repo: BAAI/bge-reranker-v2-m3
+      revision: 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e
+      include: [config.json, tokenizer.json, tokenizer_config.json, special_tokens_map.json, sentencepiece.bpe.model,
+                model.safetensors]
+    vram_estimate_mib: 4096
+
+  - id: whisper-large-v3
+    modality: asr
+    runtime: speaches
+    image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda@sha256:f4eb14d1c53b19c5bd1f76d10ea9fc10288ceaf82dca09506d3f0ef92ee943de
+    source:
+      repo: Systran/faster-whisper-large-v3
+      revision: edaa852ec7e145841d8ffdb056a99866b5f0a478
+      include: [README.md, config.json, preprocessor_config.json, tokenizer.json, vocabulary.json, model.bin]
+    vram_estimate_mib: 5120

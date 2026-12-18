@@ -29,6 +29,7 @@ type Controller interface {
 	Activate(ctx context.Context, id string, mode state.Mode) error
 	Deactivate(ctx context.Context, id string) error
 	Swap(ctx context.Context, alias, from, to string) error
+	Standby(ctx context.Context, id string) error
 }
 
 // Listen creates the admin socket at path with mode 0660. A stale socket
@@ -126,6 +127,12 @@ func newHandler(c Controller, log *slog.Logger) http.Handler {
 		id := r.PathValue("id")
 		err := c.Deactivate(r.Context(), id)
 		audit.Record(log, uid(r), "deactivate", id, err)
+		writeResult(w, err)
+	})
+	mux.HandleFunc("POST /v1/models/{id}/standby", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		err := c.Standby(r.Context(), id)
+		audit.Record(log, uid(r), "standby", id, err)
 		writeResult(w, err)
 	})
 	mux.HandleFunc("POST /v1/aliases/{alias}/swap", func(w http.ResponseWriter, r *http.Request) {

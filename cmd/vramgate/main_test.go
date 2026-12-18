@@ -47,6 +47,30 @@ func writeCatalog(t *testing.T) string {
 	return p
 }
 
+// TestShippedCatalogs parses the catalogs in catalog/ and dry-runs every
+// model through its adapter, as serve does at startup. prod.yaml is never
+// pulled in tests; this is its only check.
+func TestShippedCatalogs(t *testing.T) {
+	for file, totalMiB := range map[string]int{"dev.yaml": 6144, "prod.yaml": 98304} {
+		cat, err := catalog.Load(filepath.Join("..", "..", "catalog", file))
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if err := validateCatalog(cat, runtimeAdapters(), adapter.Params{TotalMiB: totalMiB}); err != nil {
+			t.Errorf("%s: %v", file, err)
+		}
+		if file != "prod.yaml" {
+			continue
+		}
+		for _, alias := range []string{"chat", "embed", "rerank", "asr", "ocr"} {
+			m, ok := cat.Get(cat.Aliases[alias])
+			if !ok || string(m.Modality) != alias {
+				t.Errorf("prod.yaml: alias %s -> %q (%s)", alias, cat.Aliases[alias], m.Modality)
+			}
+		}
+	}
+}
+
 func TestRunUsageAndVersion(t *testing.T) {
 	for _, args := range [][]string{nil, {"bogus"}, {"models"}, {"models", "bogus"}} {
 		if err := run(context.Background(), func() {}, args, &bytes.Buffer{}, discard); !errors.Is(err, errUsage) {

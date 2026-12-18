@@ -32,6 +32,7 @@ func (f *fakeController) Status() scheduler.Snapshot {
 	return scheduler.Snapshot{BudgetMiB: 5632, Aliases: map[string]string{"chat": "a"}, Models: []scheduler.ModelStatus{
 		{ID: "a", Mode: state.Pinned, Phase: "ready", ReservedMiB: 1024, NeedMiB: 1024, LearnedMiB: 900},
 		{ID: "b", Mode: state.OnDemand, Phase: "idle", NeedMiB: 2048},
+		{ID: "c", Mode: state.OnDemand, Phase: "sleeping", ReservedMiB: 300, NeedMiB: 3000, StandbyMiB: 300},
 	}}
 }
 
@@ -43,6 +44,9 @@ func (f *fakeController) Deactivate(_ context.Context, id string) error {
 }
 func (f *fakeController) Swap(_ context.Context, alias, from, to string) error {
 	return f.add("swap " + alias + " " + from + " " + to)
+}
+func (f *fakeController) Standby(_ context.Context, id string) error {
+	return f.add("standby " + id)
 }
 
 func adminServer(t *testing.T) (*fakeController, string) {
@@ -70,7 +74,7 @@ func TestAdminCommands(t *testing.T) {
 		return out.String()
 	}
 	out := runOK("models", "status", "--admin-socket", sock)
-	for _, want := range []string{"MODEL", "pinned", "ready", "VRAM reserved 1024 of 5632 MiB", "alias chat -> a"} {
+	for _, want := range []string{"MODEL", "STANDBY", "pinned", "ready", "sleeping", "VRAM reserved 1324 of 5632 MiB", "alias chat -> a"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status output lacks %q:\n%s", want, out)
 		}
@@ -78,8 +82,11 @@ func TestAdminCommands(t *testing.T) {
 	runOK("models", "activate", "--admin-socket", sock, "a")
 	runOK("models", "activate", "--admin-socket", sock, "--on-demand", "b")
 	runOK("models", "swap", "--admin-socket", sock, "chat", "a", "b")
+	if out := runOK("models", "standby", "--admin-socket", sock, "b", "c"); out != "b: sleeping\nc: sleeping\n" {
+		t.Errorf("standby output = %q", out)
+	}
 	runOK("models", "deactivate", "--admin-socket", sock, "--all")
-	want := "activate a pinned|activate b on-demand|swap chat a b|deactivate a|deactivate b"
+	want := "activate a pinned|activate b on-demand|swap chat a b|standby b|standby c|deactivate a|deactivate b|deactivate c"
 	if got := strings.Join(fc.calls, "|"); got != want {
 		t.Fatalf("calls = %s, want %s", got, want)
 	}
@@ -124,6 +131,7 @@ func TestFlagValidation(t *testing.T) {
 		{[]string{"models", "activate", "--timeout", "0s", "a"}, "--timeout"},
 		{[]string{"models", "deactivate", "--timeout", "-1s", "--all"}, "--timeout"},
 		{[]string{"models", "swap", "--timeout", "0s", "c", "a", "b"}, "--timeout"},
+		{[]string{"models", "standby", "--timeout", "0s", "a"}, "--timeout"},
 	}
 	for _, c := range cases {
 		err := run(context.Background(), func() {}, c.args, &bytes.Buffer{}, discard)

@@ -144,9 +144,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	adapters := adapter.Registry{
-		"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}, "vllm": vllm.Adapter{},
-	}
+	adapters := runtimeAdapters()
 	if err := validateCatalog(cat, adapters, params); err != nil {
 		return err
 	}
@@ -239,6 +237,13 @@ func newMux(api http.Handler, models http.HandlerFunc) http.Handler {
 		proxy.WriteError(w, http.StatusNotFound, "not_found", "unknown endpoint")
 	})
 	return mux
+}
+
+// runtimeAdapters returns the adapter of every catalog runtime.
+func runtimeAdapters() adapter.Registry {
+	return adapter.Registry{
+		"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}, "vllm": vllm.Adapter{},
+	}
 }
 
 // validateCatalog dry-runs every model through its adapter so that settings

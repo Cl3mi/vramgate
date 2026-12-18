@@ -51,6 +51,10 @@ func (f *fakeController) Swap(_ context.Context, alias, from, to string) error {
 	return f.record(fmt.Sprintf("swap %s %s %s", alias, from, to))
 }
 
+func (f *fakeController) Standby(_ context.Context, id string) error {
+	return f.record("standby " + id)
+}
+
 // syncBuffer is a log sink the server goroutine and the test both touch.
 type syncBuffer struct {
 	mu  sync.Mutex
@@ -101,7 +105,10 @@ func TestAdminRoundTripAndAudit(t *testing.T) {
 	if err := cl.Swap(ctx, "chat", "a", "b"); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"activate a pinned", "deactivate b", "swap chat a b"}
+	if err := cl.Standby(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"activate a pinned", "deactivate b", "swap chat a b", "standby a"}
 	if strings.Join(fc.calls, "|") != strings.Join(want, "|") {
 		t.Fatalf("calls = %v", fc.calls)
 	}
@@ -114,7 +121,7 @@ func TestAdminRoundTripAndAudit(t *testing.T) {
 		}
 		events = append(events, ev)
 	}
-	if len(events) != 3 {
+	if len(events) != 4 || events[3]["action"] != "standby" || events[3]["target"] != "a" {
 		t.Fatalf("audit events = %v", events)
 	}
 	wantUID := float64(os.Getuid())

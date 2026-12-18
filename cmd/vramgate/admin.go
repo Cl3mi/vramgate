@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -127,6 +128,38 @@ func cmdModelsDeactivate(ctx context.Context, args []string, out io.Writer) erro
 	return errors.Join(errs...)
 }
 
+func cmdModelsStandby(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("models standby", flag.ContinueOnError)
+	var af adminFlags
+	af.register(fs)
+	af.registerTimeout(fs)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := af.validate(); err != nil {
+		return err
+	}
+	ids, err := modelArgs(fs)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return fmt.Errorf("%w: name the models to put to sleep", errUsage)
+	}
+	ctx, cancel := context.WithTimeout(ctx, af.timeout)
+	defer cancel()
+	cl := admin.NewClient(af.socket)
+	var errs []error
+	for _, id := range ids {
+		if err := cl.Standby(ctx, id); err != nil {
+			errs = append(errs, fmt.Errorf("standby %s: %w", id, err))
+			continue
+		}
+		fmt.Fprintf(out, "%s: sleeping\n", id)
+	}
+	return errors.Join(errs...)
+}
+
 func cmdModelsSwap(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("models swap", flag.ContinueOnError)
 	var af adminFlags
@@ -173,11 +206,15 @@ func cmdModelsStatus(ctx context.Context, args []string, out io.Writer) error {
 	}
 	reserved := 0
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "MODEL\tMODE\tPHASE\tRESERVED\tNEED\tLEARNED\tIN-FLIGHT\tQUEUED\tREASON")
+	fmt.Fprintln(tw, "MODEL\tMODE\tPHASE\tRESERVED\tNEED\tLEARNED\tSTANDBY\tIN-FLIGHT\tQUEUED\tREASON")
 	for _, m := range st.Models {
 		reserved += m.ReservedMiB
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n", m.ID, m.Mode, m.Phase,
-			m.ReservedMiB, m.NeedMiB, m.LearnedMiB, m.InFlight, m.Queued, m.Reason)
+		standby := "-"
+		if m.StandbyMiB > 0 {
+			standby = strconv.Itoa(m.StandbyMiB)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%s\t%d\t%d\t%s\n", m.ID, m.Mode, m.Phase,
+			m.ReservedMiB, m.NeedMiB, m.LearnedMiB, standby, m.InFlight, m.Queued, m.Reason)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
