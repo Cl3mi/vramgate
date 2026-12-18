@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/gpu"
 	"github.com/Cl3mi/vramgate/internal/proxy"
@@ -29,6 +28,9 @@ import (
 
 const rev = "0123456789012345678901234567890123456789"
 
+// uploadLimit is the stack's limit for multipart uploads.
+const uploadLimit = 1 << 20
+
 type stack struct {
 	t     testing.TB
 	cfg   scheduler.Config
@@ -38,28 +40,46 @@ type stack struct {
 	front *httptest.Server
 }
 
+// defaultArgs are the fake runtime's settings unless a test sets others.
+var defaultArgs = []string{"FAKE_LOAD_DELAY=50ms", "FAKE_TOKEN_DELAY=10ms", "FAKE_VRAM_MIB=900"}
+
+// fakeModel returns a catalog entry for the stack: estimate 1000 MiB,
+// default fake settings.
+func fakeModel(id string, modality catalog.Modality, runtime string) catalog.Model {
+	return catalog.Model{
+		ID: id, Modality: modality, Runtime: runtime, Image: "fake@sha256:x", VRAMEstimateMiB: 1000, Args: defaultArgs,
+		Source:      catalog.Source{Repo: "org/" + id, Revision: rev},
+		LoadTimeout: 2 * time.Second, RequestTimeout: 30 * time.Second, MaxQueue: 32, QueueTimeout: 5 * time.Second,
+	}
+}
+
 // newStack serves models a, b and c (estimate 1000 MiB each) behind the
 // proxy, with alias chat -> a. args sets the fake runtime's settings per
 // model; models missing from args use defaults.
 func newStack(t testing.TB, budget int, args map[string][]string) *stack {
 	t.Helper()
+	var models []catalog.Model
+	for _, id := range []string{"a", "b", "c"} {
+		m := fakeModel(id, catalog.ModalityChat, "fake")
+		if a, ok := args[id]; ok {
+			m.Args = a
+		}
+		models = append(models, m)
+	}
+	return newStackWith(t, budget, models)
+}
+
+// newStackWith serves models behind the proxy, with alias chat -> a.
+func newStackWith(t testing.TB, budget int, models []catalog.Model) *stack {
+	t.Helper()
 	cat := &catalog.Catalog{Version: 1, Aliases: map[string]string{"chat": "a"}}
 	st := store.New(t.TempDir())
-	for _, id := range []string{"a", "b", "c"} {
-		a, ok := args[id]
-		if !ok {
-			a = []string{"FAKE_LOAD_DELAY=50ms", "FAKE_TOKEN_DELAY=10ms", "FAKE_VRAM_MIB=900"}
-		}
-		m := catalog.Model{
-			ID: id, Modality: catalog.ModalityChat, Runtime: "fake", Image: "fake@sha256:x", VRAMEstimateMiB: 1000, Args: a,
-			Source:      catalog.Source{Repo: "org/" + id, Revision: rev},
-			LoadTimeout: 2 * time.Second, RequestTimeout: 30 * time.Second, MaxQueue: 32, QueueTimeout: 5 * time.Second,
-		}
+	for _, m := range models {
 		cat.Models = append(cat.Models, m)
 		if err := os.MkdirAll(st.Dir(m), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		data, _ := json.Marshal(store.Manifest{ModelID: id, Repo: m.Source.Repo, Revision: rev})
+		data, _ := json.Marshal(store.Manifest{ModelID: m.ID, Repo: m.Source.Repo, Revision: rev})
 		if err := os.WriteFile(filepath.Join(st.Dir(m), "manifest.json"), data, 0o644); err != nil { //nolint:gosec // G306: test fixture
 			t.Fatal(err)
 		}
@@ -67,7 +87,7 @@ func newStack(t testing.TB, budget int, args map[string][]string) *stack {
 	g := gpu.NewFake(8192)
 	s := &stack{t: t, be: newMemBackend(g), gpu: g}
 	s.cfg = scheduler.Config{
-		Catalog: cat, Store: st, Backend: s.be, Adapters: adapter.Registry{"fake": fakeAdapter{}}, GPU: g,
+		Catalog: cat, Store: st, Backend: s.be, Adapters: fakeAdapters, GPU: g,
 		BudgetMiB: budget, StatePath: filepath.Join(t.TempDir(), "state.json"), Instance: "it",
 		DrainTimeout: 5 * time.Second, ReconcileInterval: 50 * time.Millisecond,
 		Log: slog.New(slog.DiscardHandler),
@@ -92,7 +112,7 @@ func (s *stack) start() {
 	}
 	s.mgr = mgr
 	mux := http.NewServeMux()
-	mux.Handle("POST /v1/", proxy.New(mgr, s.cfg.Log))
+	mux.Handle("POST /v1/", proxy.New(mgr, s.cfg.Log).WithUploadLimit(uploadLimit))
 	s.front = httptest.NewServer(mux)
 }
 
@@ -331,6 +351,7 @@ type apiError struct {
 	Error struct {
 		Message string `json:"message"`
 		Type    string `json:"type"`
+		Code    string `json:"code"`
 	} `json:"error"`
 }
 

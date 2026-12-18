@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
+	"github.com/Cl3mi/vramgate/internal/adapter/tei"
+	"github.com/Cl3mi/vramgate/internal/adapter/vllm"
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/gpu"
@@ -161,4 +164,44 @@ func (fakeAdapter) ContainerSpec(m catalog.Model, dir string, _ adapter.Params) 
 
 func (fakeAdapter) Ready(ctx context.Context, hc *http.Client, endpoint string) bool {
 	return adapter.HealthOK(ctx, hc, endpoint+"/health")
+}
+
+// fakeAdapters are the stack's runtimes: fake runtimes driven like the
+// real ones, through the real adapters' sleep, wake and rewrite code.
+var fakeAdapters = adapter.Registry{
+	"fake": fakeAdapter{}, "fake-vllm": vllmFake{}, "fake-tei": teiFake{}, "fake-speaches": speachesFake{},
+}
+
+// vllmFake sleeps and wakes like vLLM: the fake serves vLLM's sleep-mode
+// endpoints.
+type vllmFake struct{ fakeAdapter }
+
+var _ adapter.Sleeper = vllmFake{}
+
+func (vllmFake) Ready(ctx context.Context, hc *http.Client, endpoint string) bool {
+	return vllm.Adapter{}.Ready(ctx, hc, endpoint)
+}
+
+func (vllmFake) Sleep(ctx context.Context, hc *http.Client, endpoint string) error {
+	return vllm.Adapter{}.Sleep(ctx, hc, endpoint)
+}
+
+func (vllmFake) Wake(ctx context.Context, hc *http.Client, endpoint string) error {
+	return vllm.Adapter{}.Wake(ctx, hc, endpoint)
+}
+
+// teiFake translates rerank requests like TEI's adapter; the fake serves
+// TEI's /rerank.
+type teiFake struct{ fakeAdapter }
+
+func (teiFake) Rewrite(route string, m catalog.Model, r *http.Request, body []byte) (adapter.Upstream, error) {
+	return tei.Adapter{}.Rewrite(route, m, r, body)
+}
+
+// speachesFake rewrites the transcription model field like speaches'
+// adapter.
+type speachesFake struct{ fakeAdapter }
+
+func (speachesFake) Rewrite(route string, m catalog.Model, r *http.Request, body []byte) (adapter.Upstream, error) {
+	return speaches.Adapter{}.Rewrite(route, m, r, body)
 }

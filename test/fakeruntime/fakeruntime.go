@@ -1,15 +1,20 @@
 // Package fakeruntime is an OpenAI-compatible stand-in for an inference
 // server, for tests without a GPU. It reports healthy after a configurable
-// load delay, answers chat completions (optionally streamed) and embeddings,
-// and can be told never to become ready.
+// load delay, answers chat completions (optionally streamed), embeddings,
+// TEI's /rerank and multipart transcriptions, sleeps and wakes like vLLM in
+// sleep mode, and can be told never to become ready.
 package fakeruntime
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -20,10 +25,12 @@ type Config struct {
 	TokenDelay time.Duration // pause between streamed chunks
 	FailReady  bool          // never become healthy
 	VRAMMiB    int           // simulated GPU memory claim (read by test backends)
+	WakeDelay  time.Duration // how long POST /wake_up takes
 }
 
-// ParseEnv reads FAKE_LOAD_DELAY, FAKE_TOKEN_DELAY (Go durations),
-// FAKE_FAIL_READY (1/true) and FAKE_VRAM_MIB from KEY=VALUE pairs.
+// ParseEnv reads FAKE_LOAD_DELAY, FAKE_TOKEN_DELAY, FAKE_WAKE_DELAY (Go
+// durations), FAKE_FAIL_READY (1/true) and FAKE_VRAM_MIB from KEY=VALUE
+// pairs.
 func ParseEnv(env []string) (Config, error) {
 	var c Config
 	for _, kv := range env {
@@ -38,6 +45,8 @@ func ParseEnv(env []string) (Config, error) {
 			c.FailReady, err = strconv.ParseBool(v)
 		case "FAKE_VRAM_MIB":
 			c.VRAMMiB, err = strconv.Atoi(v)
+		case "FAKE_WAKE_DELAY":
+			c.WakeDelay, err = time.ParseDuration(v)
 		}
 		if err != nil {
 			return Config{}, fmt.Errorf("fakeruntime: %s: %w", k, err)
@@ -49,7 +58,35 @@ func ParseEnv(env []string) (Config, error) {
 // New returns the fake's HTTP handler; its load delay starts now.
 func New(c Config) http.Handler {
 	start := time.Now()
+	var asleep atomic.Bool
 	mux := http.NewServeMux()
+	// The sleep-mode endpoints of vLLM (dev mode). While asleep, /health stays
+	// 200 and inference requests fail: the scheduler must never send any.
+	mux.HandleFunc("POST /sleep", func(w http.ResponseWriter, _ *http.Request) {
+		asleep.Store(true)
+		writeJSON(w, map[string]any{"status": "sleeping", "level": 1})
+	})
+	mux.HandleFunc("POST /wake_up", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(c.WakeDelay):
+		case <-r.Context().Done():
+			return
+		}
+		asleep.Store(false)
+		writeJSON(w, map[string]any{"status": "awake", "tags": nil})
+	})
+	mux.HandleFunc("GET /is_sleeping", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]bool{"is_sleeping": asleep.Load()})
+	})
+	awake := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if asleep.Load() {
+				http.Error(w, "asleep", http.StatusServiceUnavailable)
+				return
+			}
+			next(w, r)
+		}
+	}
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		if c.FailReady || time.Since(start) < c.LoadDelay {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -57,7 +94,7 @@ func New(c Config) http.Handler {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/chat/completions", awake(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Stream bool `json:"stream"`
 		}
@@ -91,13 +128,66 @@ func New(c Config) http.Handler {
 			}
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
-	})
-	mux.HandleFunc("POST /v1/embeddings", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
+	}))
+	mux.HandleFunc("POST /v1/embeddings", awake(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{
 			"object": "list", "model": c.Name,
 			"data": []any{map[string]any{"object": "embedding", "index": 0, "embedding": []float64{0.1, 0.2, 0.3}}},
 		})
-	})
+	}))
+	mux.HandleFunc("POST /rerank", awake(rerank))
+	mux.HandleFunc("POST /v1/audio/transcriptions", awake(transcribe))
 	return mux
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// rerank answers like TEI's /rerank: an array of {index, score}, best first.
+// The score is the share of query words found in the text.
+func rerank(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query string   `json:"query"`
+		Texts []string `json:"texts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Query == "" || len(req.Texts) == 0 {
+		http.Error(w, `{"error":"query and texts are required"}`, http.StatusUnprocessableEntity)
+		return
+	}
+	type rank struct {
+		Index int     `json:"index"`
+		Score float64 `json:"score"`
+	}
+	words := strings.Fields(strings.ToLower(req.Query))
+	ranks := make([]rank, len(req.Texts))
+	for i, text := range req.Texts {
+		found := 0
+		for _, word := range words {
+			if slices.Contains(strings.Fields(strings.ToLower(text)), word) {
+				found++
+			}
+		}
+		ranks[i] = rank{Index: i, Score: float64(found) / float64(len(words))}
+	}
+	slices.SortStableFunc(ranks, func(a, b rank) int { return cmp.Compare(b.Score, a.Score) })
+	writeJSON(w, ranks)
+}
+
+// transcribe answers a multipart transcription with the size and name of
+// the uploaded file and the model field it got.
+func transcribe(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		http.Error(w, "multipart/form-data required", http.StatusBadRequest)
+		return
+	}
+	f, fh, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "file required", http.StatusBadRequest)
+		return
+	}
+	defer f.Close()
+	n, _ := io.Copy(io.Discard, f)
+	writeJSON(w, map[string]string{"text": fmt.Sprintf("%d bytes of %s for %s", n, fh.Filename, r.FormValue("model"))})
 }
