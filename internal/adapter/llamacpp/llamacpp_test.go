@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,7 +54,7 @@ func TestContainerSpecNeedsExactlyOneLiteralGGUF(t *testing.T) {
 		}
 	}
 	if _, err := (Adapter{}).ContainerSpec(model("m.gguf", "mmproj-m.gguf"), "/d", adapter.Params{}); err != nil {
-		t.Errorf("mmproj file should be ignored: %v", err)
+		t.Errorf("mmproj file is the projector, not a second model: %v", err)
 	}
 }
 
@@ -75,6 +76,18 @@ func TestContainerSpecAddsProjector(t *testing.T) {
 		if _, err := (Adapter{}).ContainerSpec(model(include...), "/d", adapter.Params{}); err == nil || !strings.Contains(err.Error(), "mmproj") {
 			t.Errorf("include %v: err = %v, want a projector error", include, err)
 		}
+	}
+}
+
+func TestProjectorRuleIsTheSameForModelAndProjector(t *testing.T) {
+	// A projector whose base name does not start with "mmproj" is a second model file.
+	if _, err := (Adapter{}).ContainerSpec(model("m.gguf", "Qwen-VL-mmproj-f16.gguf"), "/d", adapter.Params{}); err == nil {
+		t.Error("Qwen-VL-mmproj-f16.gguf was silently ignored")
+	}
+	// In a subdirectory the base name decides.
+	spec, err := Adapter{}.ContainerSpec(model("m.gguf", "sub/mmproj-f16.gguf"), "/d", adapter.Params{})
+	if err != nil || !slices.Contains(spec.Cmd, "/models/sub/mmproj-f16.gguf") {
+		t.Errorf("sub/mmproj-f16.gguf: %v, %q", err, spec.Cmd)
 	}
 }
 
@@ -101,7 +114,7 @@ func TestReady(t *testing.T) {
 func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 	for _, arg := range []string{"--port", "--port=9000", "--hf-repo=x/y", "-hf", "--model-url=http://x", "-m",
 		"-hfd", "-hfrd", "--hf-repo-draft=x", "--spec-draft-hf", "-hft", "--hf-token=t", "--mmproj-url=u", "--offline",
-		"-mu", "-mmu", "--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls", "--mmproj", "-mm=x.gguf"} {
+		"-mu", "-mmu", "--media-allow-private-urls", "--ui-mcp-proxy-allow-private-urls", "--mmproj", "-mm=x.gguf", "--model-url", "--mmproj-url"} {
 		m := model("m.gguf")
 		m.Args = []string{arg, "9000"}
 		if _, err := (Adapter{}).ContainerSpec(m, "/d", adapter.Params{}); err == nil {

@@ -86,11 +86,11 @@ func (Adapter) Ready(ctx context.Context, hc *http.Client, endpoint string) bool
 
 // modelFile picks the weights file from the include list. llama.cpp takes
 // exactly one model file, so the catalog must name it literally; multimodal
-// projector files (mmproj) are not the model.
+// projector files (see isProjector) are not the model.
 func modelFile(include []string) (string, error) {
 	var found []string
 	for _, p := range include {
-		if strings.HasSuffix(p, ".gguf") && !strings.Contains(p, "mmproj") {
+		if strings.HasSuffix(p, ".gguf") && !isProjector(p) {
 			found = append(found, p)
 		}
 	}
@@ -108,7 +108,7 @@ func modelFile(include []string) (string, error) {
 func projectorFile(include []string) (string, error) {
 	var found []string
 	for _, p := range include {
-		if base := path.Base(p); strings.HasPrefix(base, "mmproj") && strings.HasSuffix(base, ".gguf") {
+		if isProjector(p) {
 			found = append(found, p)
 		}
 	}
@@ -122,6 +122,12 @@ func projectorFile(include []string) (string, error) {
 		return "", fmt.Errorf("mmproj: %w", err)
 	}
 	return found[0], nil
+}
+
+// isProjector is the one rule for a multimodal projector: a .gguf file whose
+// base name starts with "mmproj". modelFile and projectorFile both use it.
+func isProjector(p string) bool {
+	return strings.HasPrefix(path.Base(p), "mmproj") && strings.HasSuffix(p, ".gguf")
 }
 
 // checkPath rejects include entries that would leave the model directory.

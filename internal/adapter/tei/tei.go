@@ -23,16 +23,22 @@ import (
 const (
 	port      = 8080
 	modelsDir = "/models"
+
+	// maxClientBatch is Cohere's documented maximum documents per rerank call.
+	maxClientBatch = "1000"
 )
 
 // reservedArg reports whether a catalog arg (compared on the part before
 // "=") overrides vramgate's settings, makes the router fetch weights itself,
-// or sends data off the host (OpenTelemetry export).
+// sends data off the host (OpenTelemetry export), or turns on API-key auth
+// (the proxy strips Authorization, so every call would fail). The client batch
+// size is fixed too: TEI defaults to 32, Cohere allows 1000 documents.
 func reservedArg(arg string) bool {
 	name, _, _ := strings.Cut(arg, "=")
 	switch name {
 	case "--model-id", "--revision", "--hostname", "--port", "-p", "--uds-path",
-		"--huggingface-hub-cache", "--hf-api-token", "--hf-token", "--otlp-endpoint":
+		"--huggingface-hub-cache", "--hf-api-token", "--hf-token", "--otlp-endpoint",
+		"--api-key", "--max-client-batch-size":
 		return true
 	}
 	return false
@@ -62,6 +68,7 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params)
 		"--hostname", "0.0.0.0",
 		"--port", strconv.Itoa(port),
 		"--json-output",
+		"--max-client-batch-size", maxClientBatch,
 	}
 	return backend.Spec{
 		Image: m.Image,
@@ -90,11 +97,14 @@ type rerankRequest struct {
 	ReturnDocuments bool              `json:"return_documents"`
 }
 
-// teiRerankRequest is the body of TEI's POST /rerank.
+// teiRerankRequest is the body of TEI's POST /rerank. Truncate is always set,
+// like Cohere cuts long documents silently; the texts are not echoed back
+// because the adapter takes them from the request by index.
 type teiRerankRequest struct {
 	Query      string   `json:"query"`
 	Texts      []string `json:"texts"`
 	RawScores  bool     `json:"raw_scores"`
+	Truncate   bool     `json:"truncate"`
 	ReturnText bool     `json:"return_text"`
 }
 
@@ -146,7 +156,7 @@ func (Adapter) Rewrite(route string, m catalog.Model, _ *http.Request, body []by
 		}
 		texts[i] = t
 	}
-	out, err := json.Marshal(teiRerankRequest{Query: req.Query, Texts: texts, ReturnText: req.ReturnDocuments})
+	out, err := json.Marshal(teiRerankRequest{Query: req.Query, Texts: texts, Truncate: true})
 	if err != nil {
 		return adapter.Upstream{}, err
 	}

@@ -24,7 +24,7 @@ func model() catalog.Model {
 		ID:       "bge-reranker",
 		Modality: catalog.ModalityRerank,
 		Image:    "ghcr.io/huggingface/text-embeddings-inference@sha256:abc",
-		Args:     []string{"--max-client-batch-size", "64"},
+		Args:     []string{"--max-batch-tokens", "8192"},
 	}
 }
 
@@ -36,7 +36,7 @@ func TestContainerSpec(t *testing.T) {
 	want := backend.Spec{
 		Image: "ghcr.io/huggingface/text-embeddings-inference@sha256:abc",
 		Cmd: []string{"--model-id", "/models", "--hostname", "0.0.0.0", "--port", "8080", "--json-output",
-			"--max-client-batch-size", "64"},
+			"--max-client-batch-size", "1000", "--max-batch-tokens", "8192"},
 		Env: []string{
 			"HOME=/tmp", "XDG_CACHE_HOME=/tmp/.cache", "HF_HOME=/tmp/hf", "HUGGINGFACE_HUB_CACHE=/tmp/hf/hub",
 			"HF_HUB_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1", "DO_NOT_TRACK=1",
@@ -52,7 +52,7 @@ func TestContainerSpec(t *testing.T) {
 
 func TestContainerSpecRejectsReservedArgs(t *testing.T) {
 	for _, arg := range []string{"--model-id", "--model-id=x/y", "--revision", "--port", "-p", "--hostname",
-		"--uds-path", "--huggingface-hub-cache", "--hf-api-token", "--hf-token=t", "--otlp-endpoint=http://x"} {
+		"--uds-path", "--huggingface-hub-cache", "--hf-api-token", "--hf-token=t", "--otlp-endpoint=http://x", "--api-key", "--api-key=k", "--max-client-batch-size", "--max-client-batch-size=64"} {
 		m := model()
 		m.Args = []string{arg, "v"}
 		if _, err := (Adapter{}).ContainerSpec(m, "/d", adapter.Params{}); err == nil {
@@ -103,7 +103,7 @@ func TestRerankRequestTranslation(t *testing.T) {
 	if err := json.Unmarshal(up.Body, &got); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]any{"query": "q", "texts": []any{"a", "b"}, "raw_scores": false, "return_text": true}
+	want := map[string]any{"query": "q", "texts": []any{"a", "b"}, "raw_scores": false, "truncate": true, "return_text": false}
 	if up.Path != "/rerank" || up.ContentType != "application/json" || !reflect.DeepEqual(got, want) {
 		t.Fatalf("upstream = %s %s %v\nwant body %v", up.Path, up.ContentType, got, want)
 	}
@@ -192,7 +192,7 @@ func TestRerankThroughTheProxy(t *testing.T) {
 	if !reflect.DeepEqual(got.Results, want) {
 		t.Fatalf("results = %+v, want %+v", got.Results, want)
 	}
-	if gotPath != "/rerank" || gotBody.Query != "capital of France?" || len(gotBody.Texts) != 2 || !gotBody.ReturnText {
+	if gotPath != "/rerank" || gotBody.Query != "capital of France?" || len(gotBody.Texts) != 2 || gotBody.ReturnText || !gotBody.Truncate {
 		t.Fatalf("TEI got %s %+v", gotPath, gotBody)
 	}
 }
