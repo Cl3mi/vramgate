@@ -26,11 +26,14 @@ type Config struct {
 	FailReady  bool          // never become healthy
 	VRAMMiB    int           // simulated GPU memory claim (read by test backends)
 	WakeDelay  time.Duration // how long POST /wake_up takes
+	// ServedName, if set, is the only model name chat completions accept;
+	// any other gets 404, as from vLLM's --served-model-name.
+	ServedName string
 }
 
 // ParseEnv reads FAKE_LOAD_DELAY, FAKE_TOKEN_DELAY, FAKE_WAKE_DELAY (Go
-// durations), FAKE_FAIL_READY (1/true) and FAKE_VRAM_MIB from KEY=VALUE
-// pairs.
+// durations), FAKE_FAIL_READY (1/true), FAKE_VRAM_MIB and FAKE_SERVED_NAME
+// from KEY=VALUE pairs.
 func ParseEnv(env []string) (Config, error) {
 	var c Config
 	for _, kv := range env {
@@ -47,6 +50,8 @@ func ParseEnv(env []string) (Config, error) {
 			c.VRAMMiB, err = strconv.Atoi(v)
 		case "FAKE_WAKE_DELAY":
 			c.WakeDelay, err = time.ParseDuration(v)
+		case "FAKE_SERVED_NAME":
+			c.ServedName = v
 		}
 		if err != nil {
 			return Config{}, fmt.Errorf("fakeruntime: %s: %w", k, err)
@@ -96,10 +101,20 @@ func New(c Config) http.Handler {
 	})
 	mux.HandleFunc("POST /v1/chat/completions", awake(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Stream bool `json:"stream"`
+			Model  string `json:"model"`
+			Stream bool   `json:"stream"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if c.ServedName != "" && req.Model != c.ServedName {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"object": "error", "type": "NotFoundError", "code": http.StatusNotFound,
+				"message": fmt.Sprintf("The model `%s` does not exist.", req.Model),
+			})
 			return
 		}
 		if !req.Stream {

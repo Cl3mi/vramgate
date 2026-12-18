@@ -2,6 +2,7 @@ package vllm
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -282,5 +283,55 @@ func TestSleepAndWakeErrors(t *testing.T) {
 	defer cancel()
 	if err := (Adapter{}).Wake(ctx, srv.Client(), srv.URL); err == nil {
 		t.Fatal("Wake returned while still asleep")
+	}
+}
+
+func TestRewriteSetsTheServedModelName(t *testing.T) {
+	m := model()
+	body := `{"model":"chat","stream":true,"messages":[{"role":"user","content":"<b>hi</b>"}],"x":{"y": [1, 2]}}`
+	for _, route := range []string{"/v1/chat/completions", "/v1/completions"} {
+		r := httptest.NewRequest(http.MethodPost, route, strings.NewReader(body))
+		up, err := Adapter{}.Rewrite(route, m, r, []byte(body))
+		if err != nil {
+			t.Fatalf("%s: %v", route, err)
+		}
+		if up.Path != "" || up.ContentType != "application/json" || up.Response != nil {
+			t.Errorf("%s: upstream = %+v, want the route's path, JSON and no response rewrite", route, up)
+		}
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(up.Body, &got); err != nil {
+			t.Fatalf("%s: body %s: %v", route, up.Body, err)
+		}
+		want := map[string]string{
+			"model":    `"qwen3-30b"`,
+			"stream":   `true`,
+			"messages": `[{"role":"user","content":"<b>hi</b>"}]`,
+			"x":        `{"y":[1,2]}`,
+		}
+		if len(got) != len(want) {
+			t.Errorf("%s: body %s, want keys %v", route, up.Body, want)
+		}
+		for k, v := range want {
+			if string(got[k]) != v {
+				t.Errorf("%s: %s = %s, want %s", route, k, got[k], v)
+			}
+		}
+	}
+}
+
+func TestRewriteLeavesOtherRoutes(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/embeddings", strings.NewReader(`{"model":"chat"}`))
+	up, err := Adapter{}.Rewrite("/v1/embeddings", model(), r, []byte(`{"model":"chat"}`))
+	if err != nil || up.Body != nil || up.Path != "" || up.ContentType != "" || up.Response != nil {
+		t.Fatalf("Rewrite = %+v, %v; want the request unchanged", up, err)
+	}
+}
+
+func TestRewriteRejectsNonObjects(t *testing.T) {
+	for _, body := range []string{``, `[]`, `"x"`, `{"model":`} {
+		r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		if _, err := (Adapter{}).Rewrite("/v1/chat/completions", model(), r, []byte(body)); err == nil {
+			t.Errorf("body %q: no error", body)
+		}
 	}
 }

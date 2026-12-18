@@ -111,41 +111,54 @@ func TestForwardsRequestAndStripsCredentials(t *testing.T) {
 	}
 }
 
-func TestStreamsServerSentEvents(t *testing.T) {
-	release := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: 1\n\n")
-		w.(http.Flusher).Flush()
-		select {
-		case <-release:
-		case <-r.Context().Done():
-			return
-		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer upstream.Close()
-	defer close(release)
-	front := httptest.NewServer(New(&fakeResolver{target: Target{Endpoint: upstream.URL, Timeout: time.Minute}}, discard))
-	defer front.Close()
+// bodyRewriter replaces the request body only, like the vLLM adapter.
+type bodyRewriter struct{}
 
-	resp, err := http.Post(front.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"qwen","stream":true}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	first := make(chan string, 1)
-	go func() {
-		line, _ := bufio.NewReader(resp.Body).ReadString('\n')
-		first <- line
-	}()
-	select {
-	case line := <-first:
-		if line != "data: 1\n" {
-			t.Fatalf("first line = %q", line)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("first event not flushed before the upstream finished")
+func (bodyRewriter) Rewrite(_ string, _ catalog.Model, _ *http.Request, body []byte) (adapter.Upstream, error) {
+	return adapter.Upstream{Body: body, ContentType: "application/json"}, nil
+}
+
+func TestStreamsServerSentEvents(t *testing.T) {
+	// A rewriter without a response transform must not buffer the stream.
+	for name, rw := range map[string]adapter.Rewriter{"unchanged": nil, "body rewritten": bodyRewriter{}} {
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, "data: 1\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+				fmt.Fprint(w, "data: [DONE]\n\n")
+			}))
+			defer upstream.Close()
+			defer close(release)
+			res := &fakeResolver{target: Target{Endpoint: upstream.URL, Timeout: time.Minute}, rewriter: rw}
+			front := httptest.NewServer(New(res, discard))
+			defer front.Close()
+
+			resp, err := http.Post(front.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"qwen","stream":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			first := make(chan string, 1)
+			go func() {
+				line, _ := bufio.NewReader(resp.Body).ReadString('\n')
+				first <- line
+			}()
+			select {
+			case line := <-first:
+				if line != "data: 1\n" {
+					t.Fatalf("first line = %q", line)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("first event not flushed before the upstream finished")
+			}
+		})
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -194,5 +195,22 @@ func TestRouteAndModalityErrors(t *testing.T) {
 	}
 	if n := s.be.startCount(); n != 1 {
 		t.Fatalf("started %d runtimes, want 1: rejected requests must not load models", n)
+	}
+}
+
+func TestVLLMServesRequestsByAlias(t *testing.T) {
+	// vLLM knows the model only by its id (--served-model-name); the fake
+	// vLLM answers 404 for any other name, alias included.
+	s := newStackWith(t, 4096, []catalog.Model{fakeModel("a", catalog.ModalityChat, "fake-vllm")})
+	for _, name := range []string{"chat", "a"} {
+		if served, code, err := s.chat(name); err != nil || code != http.StatusOK || served != "a" {
+			t.Fatalf("streamed chat %s: served by %q, code %d, err %v", name, served, code, err)
+		}
+		var got struct {
+			Model string `json:"model"`
+		}
+		if code := s.postJSON("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[]}`, name), &got); code != http.StatusOK || got.Model != "a" {
+			t.Fatalf("chat %s: %d %+v", name, code, got)
+		}
 	}
 }

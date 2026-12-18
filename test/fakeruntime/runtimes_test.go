@@ -114,3 +114,21 @@ func TestTranscription(t *testing.T) {
 		t.Fatalf("JSON transcription: %d, want 400", code)
 	}
 }
+
+func TestServedNameRejectsOtherModels(t *testing.T) {
+	c, err := ParseEnv([]string{"FAKE_SERVED_NAME=qwen"})
+	if err != nil || c.ServedName != "qwen" {
+		t.Fatalf("config = %+v, %v", c, err)
+	}
+	srv := httptest.NewServer(New(Config{Name: "qwen", ServedName: "qwen"}))
+	defer srv.Close()
+	// vLLM answers 404 for any model but its --served-model-name.
+	for _, body := range []string{`{"model":"chat"}`, `{"model":"chat","stream":true}`, `{}`} {
+		if code, got := post(t, srv.URL+"/v1/chat/completions", "application/json", body); code != http.StatusNotFound {
+			t.Errorf("%s: %d %s, want 404", body, code, got)
+		}
+	}
+	if code, got := post(t, srv.URL+"/v1/chat/completions", "application/json", `{"model":"qwen"}`); code != http.StatusOK {
+		t.Fatalf("served name: %d %s", code, got)
+	}
+}

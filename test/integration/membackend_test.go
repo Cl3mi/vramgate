@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -172,11 +173,18 @@ var fakeAdapters = adapter.Registry{
 	"fake": fakeAdapter{}, "fake-vllm": vllmFake{}, "fake-tei": teiFake{}, "fake-speaches": speachesFake{},
 }
 
-// vllmFake sleeps and wakes like vLLM: the fake serves vLLM's sleep-mode
-// endpoints.
-type vllmFake struct{ fakeAdapter }
+// vllmFake sleeps, wakes and names its model like vLLM: the fake serves
+// vLLM's sleep-mode endpoints and, like --served-model-name, answers only to
+// the model id.
+type vllmFake struct{}
 
 var _ adapter.Sleeper = vllmFake{}
+
+func (vllmFake) ContainerSpec(m catalog.Model, dir string, p adapter.Params) (backend.Spec, error) {
+	spec, err := fakeAdapter{}.ContainerSpec(m, dir, p)
+	spec.Env = append(slices.Clip(spec.Env), "FAKE_SERVED_NAME="+m.ID)
+	return spec, err
+}
 
 func (vllmFake) Ready(ctx context.Context, hc *http.Client, endpoint string) bool {
 	return vllm.Adapter{}.Ready(ctx, hc, endpoint)
@@ -188,6 +196,10 @@ func (vllmFake) Sleep(ctx context.Context, hc *http.Client, endpoint string) err
 
 func (vllmFake) Wake(ctx context.Context, hc *http.Client, endpoint string) error {
 	return vllm.Adapter{}.Wake(ctx, hc, endpoint)
+}
+
+func (vllmFake) Rewrite(route string, m catalog.Model, r *http.Request, body []byte) (adapter.Upstream, error) {
+	return vllm.Adapter{}.Rewrite(route, m, r, body)
 }
 
 // teiFake translates rerank requests like TEI's adapter; the fake serves

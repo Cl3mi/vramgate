@@ -3,8 +3,10 @@
 package vllm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -55,13 +57,15 @@ func reservedArg(arg string) bool {
 	return slices.ContainsFunc(reservedFlags, func(flag string) bool { return strings.HasPrefix(flag, name) })
 }
 
-// Adapter is the vLLM adapter. vLLM speaks the OpenAI API, so requests pass
-// unchanged.
+// Adapter is the vLLM adapter. vLLM speaks the OpenAI API, but knows the
+// model only by its --served-model-name, the catalog id: requests get the id
+// in place of the alias they may name.
 type Adapter struct{}
 
 var (
-	_ adapter.Adapter = Adapter{}
-	_ adapter.Sleeper = Adapter{}
+	_ adapter.Adapter  = Adapter{}
+	_ adapter.Sleeper  = Adapter{}
+	_ adapter.Rewriter = Adapter{}
 )
 
 // ContainerSpec runs `vllm serve` (the image's entrypoint) on the verified
@@ -116,6 +120,29 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, p adapter.Params)
 		ShmMiB:    2048,
 		MemoryMiB: m.MemoryMiB,
 	}, nil
+}
+
+// Rewrite sets the "model" of a completion request to m.ID, the name vLLM
+// serves the model under; vLLM answers 404 for any other, such as an alias.
+// The other keys keep their values (re-encoded compactly). The response is
+// passed through unchanged, so streams stay unbuffered.
+func (Adapter) Rewrite(route string, m catalog.Model, _ *http.Request, body []byte) (adapter.Upstream, error) {
+	if route != "/v1/chat/completions" && route != "/v1/completions" {
+		return adapter.Upstream{}, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		return adapter.Upstream{}, errors.New("request body must be a JSON object")
+	}
+	id, _ := json.Marshal(m.ID) // a string: cannot fail
+	fields["model"] = id
+	var out bytes.Buffer
+	enc := json.NewEncoder(&out)
+	enc.SetEscapeHTML(false) // keep the client's text as it is
+	if err := enc.Encode(fields); err != nil {
+		return adapter.Upstream{}, fmt.Errorf("encode request: %w", err)
+	}
+	return adapter.Upstream{Body: bytes.TrimSuffix(out.Bytes(), []byte("\n")), ContentType: "application/json"}, nil
 }
 
 // Ready is true once /health answers 200 and the runtime is not asleep. A
