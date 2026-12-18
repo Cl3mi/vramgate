@@ -17,6 +17,7 @@ import (
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
+	"github.com/Cl3mi/vramgate/internal/adapter/tei"
 	"github.com/Cl3mi/vramgate/internal/admin"
 	"github.com/Cl3mi/vramgate/internal/backend/docker"
 	"github.com/Cl3mi/vramgate/internal/catalog"
@@ -141,7 +142,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
+	adapters := adapter.Registry{"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}}
 	if err := validateCatalog(cat, adapters, params); err != nil {
 		return err
 	}
