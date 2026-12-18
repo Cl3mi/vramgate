@@ -290,7 +290,10 @@ models:
     vram_estimate_mib: 2048
     args: [--ctx-size, "4096"]
     load_timeout: 3m                    # queue_timeout defaults to load_timeout + 1m
+    # memory_mib: 16384                 # optional container RAM limit (default 16 GiB)
 ```
+
+`memory_mib` caps the runtime container's host RAM. vLLM models with `standby_mib` need more than the default (see [Limitations](#limitations)).
 
 See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog, and [`catalog/prod.yaml`](catalog/prod.yaml) for a ~96 GB GPU (vLLM chat and OCR with standby, TEI, speaches large-v3).
 
@@ -364,6 +367,10 @@ make e2e-gpu   # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime
 - Bind mounts are not SELinux-relabelled, so hosts with SELinux in enforcing mode are not supported yet.
 - The prod profile has not run on prod hardware yet. `catalog/prod.yaml` is parsed and dry-run in CI, and vLLM is covered by adapter tests against a fake. Two assumptions stay open until it runs (design §13): vLLM sleep mode works for the chosen models in the pinned vLLM version, and several vLLM instances share one GPU with their computed `--gpu-memory-utilization`.
 - A runtime found asleep when the gateway starts is not adopted: it is removed, and its model is loaded again when needed.
+- Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
+- A wake that is running when `serve` stops is aborted and its runtime removed. Sleeping runtimes are not adopted after a restart; they are removed and load cold.
+- A sleep that keeps failing does not open the circuit breaker: the model is unloaded instead and reloads on its next request.
+- vLLM catalog `args` can't override vramgate's flags. Abbreviations of reserved flags are rejected, but unknown `*-url`/`*-endpoint` flags are blocked only by their full names.
 
 ## Roadmap
 

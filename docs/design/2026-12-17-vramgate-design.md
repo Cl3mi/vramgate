@@ -118,6 +118,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
    - runtime image **pinned by digest**
    - Hugging Face repo **pinned to a commit SHA**, plus an optional file include list
    - `vram_estimate_mib`, runtime args, per-model `load_timeout`, `request_timeout`, `max_queue`, `queue_timeout` (default `load_timeout` + 1m, must be >= `load_timeout`)
+   - `memory_mib` (optional container RAM limit, default 16 GiB; needed for vLLM standby, because level-1 sleep keeps the weights in CPU memory)
    - `allow_pickle` (default `false`)
    - top-level `aliases`: role name to model id (for example `chat`), the defaults for the alias mapping (§4.3). An alias name must be a valid id, must not shadow a model id and must name a catalog model.
 2. **Model store** (`/var/lib/vramgate/models/<id>@<revision>/`, on local NVMe). Verified weights plus a `manifest.json` (file list, SHA-256, size, pull time). Runtimes mount their model directory **read-only**.

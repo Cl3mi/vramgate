@@ -130,6 +130,12 @@ echo "--- rerank"
 curl -fsS --max-time 300 "http://$ADDR/v1/rerank" -H 'Content-Type: application/json' \
   -d '{"model":"rerank","query":"What is the capital of France?","documents":["Berlin is the capital of Germany.","Paris is the capital of France.","Bananas are rich in potassium."]}' \
   | jq -e '.results[0].index == 1' >/dev/null
+# 40 documents (more than TEI's default batch size of 32), one longer than 512 tokens
+LONG=$(printf 'Paris is a large city with many old streets and bridges. %.0s' $(seq 1 120))
+jq -n --arg long "$LONG" '{model:"rerank",query:"What is the capital of France?",
+  documents:([range(0;39)|"Filler document number \(.) about bananas and potassium."] + [$long])}' \
+  | curl -fsS --max-time 300 "http://$ADDR/v1/rerank" -H 'Content-Type: application/json' -d @- \
+  | jq -e '(.results | length == 40) and .results[0].index == 39' >/dev/null
 admin deactivate "$EMBED" "$RERANK"
 
 echo "--- transcription ($TTS)"
