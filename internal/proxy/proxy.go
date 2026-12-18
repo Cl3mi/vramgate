@@ -32,6 +32,10 @@ type Target struct {
 	// the whole streamed response. The resolver counts the request as in
 	// flight until then. It runs on the handler goroutine and must not block.
 	Release func()
+	// Model, if set, is the model the request was admitted to. An alias can
+	// be swapped between Lookup and Ensure; the request is then rewritten
+	// again for this model.
+	Model catalog.Model
 }
 
 // Resolver makes a model ready to serve and says where it is served.
@@ -135,14 +139,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var up adapter.Upstream
-	if src, ok := h.resolver.(RewriterSource); ok {
-		if rw := src.RewriterFor(model); rw != nil {
-			if up, err = rw.Rewrite(route.Path, model, r, body); err != nil {
-				WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
-				return
-			}
-		}
+	up, err := h.rewrite(route, model, r, body)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
 	}
 
 	target, err := h.resolver.Ensure(r.Context(), name)
@@ -157,6 +157,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if target.Release != nil {
 		defer target.Release()
+	}
+	// The alias may have been swapped since Lookup: the request goes to the
+	// admitted model, so it is rewritten for that one. Swaps keep the
+	// modality, so the route check holds; it is guarded all the same.
+	if target.Model.ID != "" && target.Model.ID != model.ID {
+		if !slices.Contains(route.Modalities, target.Model.Modality) {
+			h.log.Error("model admitted for another modality", "model", name, "admitted", target.Model.ID)
+			WriteError(w, http.StatusServiceUnavailable, "model_unavailable", fmt.Sprintf("model %s changed while the request waited; retry", name))
+			return
+		}
+		model = target.Model
+		if up, err = h.rewrite(route, model, r, body); err != nil {
+			WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
 	}
 	upstream, err := url.Parse(target.Endpoint)
 	if err != nil {
@@ -231,6 +246,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	rp.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// rewrite adapts the request to the runtime of model, if its adapter
+// rewrites requests. A zero Upstream sends the request unchanged.
+func (h *Handler) rewrite(route Route, model catalog.Model, r *http.Request, body []byte) (adapter.Upstream, error) {
+	src, ok := h.resolver.(RewriterSource)
+	if !ok {
+		return adapter.Upstream{}, nil
+	}
+	rw := src.RewriterFor(model)
+	if rw == nil {
+		return adapter.Upstream{}, nil
+	}
+	return rw.Rewrite(route.Path, model, r, body)
 }
 
 // rewriteResponse replaces the body of resp with what rewrite makes of it.

@@ -331,7 +331,7 @@ func (m *Manager) target(r result) (proxy.Target, error) {
 	model, _ := m.cfg.Catalog.Get(r.model)
 	var once sync.Once
 	release := func() { once.Do(func() { m.post(msg{ev: Done{Model: r.model}}) }) }
-	return proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release}, nil
+	return proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release, Model: model}, nil
 }
 
 var _ proxy.RewriterSource = (*Manager)(nil)

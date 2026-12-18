@@ -300,7 +300,7 @@ func TestEnsureLoadsOnceForConcurrentRequests(t *testing.T) {
 				t.Errorf("Ensure: %v", err)
 				return
 			}
-			if tgt.Endpoint != "http://vramgate-test-a" || tgt.Timeout != time.Minute {
+			if tgt.Endpoint != "http://vramgate-test-a" || tgt.Timeout != time.Minute || tgt.Model.ID != "a" {
 				t.Errorf("target = %+v", tgt)
 			}
 			tgt.Release()

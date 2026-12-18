@@ -51,6 +51,7 @@ var (
 	errAmbiguousJSONModel = errors.New(`request body has more than one "model" key`)
 	errDuplicateModel     = errors.New("multipart body has more than one model field")
 	errModelEncoding      = errors.New("the model field must not use a Content-Transfer-Encoding")
+	errBadDisposition     = errors.New("multipart body has a part without a valid Content-Disposition")
 )
 
 // maxModelField bounds the multipart "model" value; model ids and aliases
@@ -82,8 +83,10 @@ func (rt Route) model(contentType string, body []byte) (string, error) {
 }
 
 // multipartModel returns the value of the "model" form field. A body with
-// more than one such field, or one with a transfer encoding that other
-// parsers decode differently from Go, is rejected.
+// more than one such field, one with a transfer encoding that other parsers
+// decode differently from Go, or one with a part whose Content-Disposition
+// is repeated or that Go cannot parse (Go then sees no field name, where another parser may
+// read "model") is rejected.
 func multipartModel(contentType string, body []byte) (string, error) {
 	mt, params, err := mime.ParseMediaType(contentType)
 	if err != nil || mt != "multipart/form-data" || params["boundary"] == "" {
@@ -101,6 +104,14 @@ func multipartModel(contentType string, body []byte) (string, error) {
 		}
 		if err != nil {
 			return "", errNoMultipartModel
+		}
+		// ParseMediaType also fails on a repeated parameter.
+		cd := part.Header.Values("Content-Disposition")
+		if len(cd) != 1 {
+			return "", errBadDisposition
+		}
+		if _, _, err := mime.ParseMediaType(cd[0]); err != nil {
+			return "", errBadDisposition
 		}
 		if part.FormName() != "model" || part.FileName() != "" {
 			continue

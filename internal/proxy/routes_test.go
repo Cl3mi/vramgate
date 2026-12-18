@@ -363,6 +363,12 @@ func TestMultipartModelFieldIsUnambiguous(t *testing.T) {
 		"8bit is fine":         {[][2]string{{field + "\r\nContent-Transfer-Encoding: 8bit", "a"}}, "a"},
 		"after a large file":   {[][2]string{file, {field, "a"}}, "a"},
 		"filename is no field": {[][2]string{{field + `; filename="x"`, "b"}, {field, "a"}}, "a"},
+		// Go cannot parse these dispositions, so it sees no name; another
+		// parser may read the part as the model field.
+		"unparseable disposition": {[][2]string{{field + "; @@", "b"}, {field, "a"}}, ""},
+		"duplicate name param":    {[][2]string{{`Content-Disposition: form-data; name="x"; name="model"`, "b"}, {field, "a"}}, ""},
+		"no disposition":          {[][2]string{{"Content-Type: text/plain", "b"}, {field, "a"}}, ""},
+		"two dispositions":        {[][2]string{{`Content-Disposition: form-data; name="x"` + "\r\n" + field, "b"}, {field, "a"}}, ""},
 	} {
 		body, ct := multipartBody(tc.parts...)
 		got, err := multipartModel(ct, body)
@@ -380,5 +386,54 @@ func TestMultipartModelFieldIsUnambiguous(t *testing.T) {
 	rec := postTo(t, New(&fakeResolver{}, discard), "/v1/audio/transcriptions", ct, body)
 	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_request" || !strings.Contains(rec.Body.String(), "more than one model field") {
 		t.Errorf("duplicate over HTTP: %d %s", rec.Code, rec.Body)
+	}
+	body, ct = multipartBody([2]string{field + "; @@", "b"}, [2]string{field, "a"})
+	rec = postTo(t, New(&fakeResolver{}, discard), "/v1/audio/transcriptions", ct, body)
+	if rec.Code != http.StatusBadRequest || errorCode(t, rec) != "invalid_request" || !strings.Contains(rec.Body.String(), "Content-Disposition") {
+		t.Errorf("unparseable disposition over HTTP: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// idRewriter sends the id of the model it rewrites for as the body.
+type idRewriter struct{}
+
+func (idRewriter) Rewrite(_ string, m catalog.Model, _ *http.Request, _ []byte) (adapter.Upstream, error) {
+	return adapter.Upstream{Body: []byte(m.ID)}, nil
+}
+
+func TestRequestIsRewrittenForTheAdmittedModel(t *testing.T) {
+	// A swap between Lookup and Ensure: the alias named "old" when the
+	// request was checked, and "new" when it was admitted.
+	var gotBody string
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+	}))
+	defer upstream.Close()
+	var released atomic.Int32
+	res := &fakeResolver{
+		model:    catalog.Model{ID: "old", Modality: catalog.ModalityChat},
+		rewriter: idRewriter{},
+		target: Target{
+			Endpoint: upstream.URL, Timeout: time.Minute, Release: func() { released.Add(1) },
+			Model: catalog.Model{ID: "new", Modality: catalog.ModalityChat},
+		},
+	}
+	h := New(res, discard)
+	rec := postTo(t, h, "/v1/chat/completions", "application/json", []byte(`{"model":"chat"}`))
+	if rec.Code != http.StatusOK || gotBody != "new" {
+		t.Fatalf("got %d %s, upstream got %q; want the request rewritten for the admitted model", rec.Code, rec.Body, gotBody)
+	}
+
+	// Swaps keep the modality; if the admitted model served another, the
+	// request could not go to it.
+	gotBody = ""
+	res.target.Model.Modality = catalog.ModalityEmbed
+	rec = postTo(t, h, "/v1/chat/completions", "application/json", []byte(`{"model":"chat"}`))
+	if rec.Code != http.StatusServiceUnavailable || errorCode(t, rec) != "model_unavailable" || gotBody != "" {
+		t.Fatalf("modality changed: %d %s, upstream got %q", rec.Code, rec.Body, gotBody)
+	}
+	if n := released.Load(); n != 2 {
+		t.Fatalf("released %d times, want 2", n)
 	}
 }
