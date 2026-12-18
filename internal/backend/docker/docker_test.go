@@ -300,6 +300,17 @@ func TestStartRejectsBadTmpfs(t *testing.T) {
 		"no size":        {"/cache": ""},
 		"negative size":  {"/cache": "-1g"},
 		"unknown suffix": {"/cache": "1t"},
+		"zero size":      {"/cache": "0"},
+		"zero g":         {"/cache": "0g"},
+		"dev":            {"/dev": "1g"},
+		"dev below":      {"/dev/shm": "1g"},
+		"proc":           {"/proc": "1g"},
+		"sys below":      {"/sys/fs": "1g"},
+		"etc":            {"/etc": "1g"},
+		"etc below":      {"/etc/ssl": "1g"},
+		"mount target":   {"/models": "1g"},
+		"below mount":    {"/models/cache": "1g"},
+		"above mount":    {"/": "1g"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, c := newEngine(t)
@@ -312,6 +323,20 @@ func TestStartRejectsBadTmpfs(t *testing.T) {
 				t.Fatal("engine was contacted")
 			}
 		})
+	}
+}
+
+func TestStartRejectsBadShmMiB(t *testing.T) {
+	for _, n := range []int{-1, 65537} {
+		e, c := newEngine(t)
+		spec := testSpec()
+		spec.ShmMiB = n
+		if _, err := New(c, "").Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "ShmMiB") {
+			t.Fatalf("ShmMiB %d: Start err = %v, want ShmMiB rejection", n, err)
+		}
+		if len(e.created) != 0 {
+			t.Fatal("engine was contacted")
+		}
 	}
 }
 

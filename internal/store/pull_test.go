@@ -76,7 +76,7 @@ var discard = slog.New(slog.DiscardHandler)
 
 func newHub() *fakeHub {
 	return &fakeHub{
-		files: map[string][]byte{"w.gguf": []byte("weights-weights-weights"), "README.md": []byte("readme")},
+		files: map[string][]byte{"w.gguf": []byte("GGUF-weights-weights-weights"), "README.md": []byte("readme")},
 		lfs:   map[string]bool{"w.gguf": true},
 	}
 }

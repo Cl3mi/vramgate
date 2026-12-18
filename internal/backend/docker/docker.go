@@ -89,12 +89,23 @@ type createRequest struct {
 // swap beyond the limit.
 const runtimeMemoryLimit = 16 << 30
 
+// tmpfsDenied are directories a tmpfs must not replace or sit below.
+var tmpfsDenied = []string{"/dev", "/proc", "/sys", "/etc"}
+
+// maxShmMiB bounds /dev/shm (64 GiB).
+const maxShmMiB = 65536
+
+// within reports whether p is dir or below it.
+func within(p, dir string) bool {
+	return p == dir || strings.HasPrefix(p, strings.TrimSuffix(dir, "/")+"/")
+}
+
 // tmpfsOpts are the mount options of every tmpfs; only the size varies.
 const tmpfsOpts = "rw,nosuid,nodev,size="
 
 // tmpfsSize is a tmpfs size the Spec may ask for: a number with an optional
 // k, m or g suffix, and nothing else, so no mount option can be smuggled in.
-var tmpfsSize = regexp.MustCompile(`^[0-9]+[kmg]?$`)
+var tmpfsSize = regexp.MustCompile(`^[1-9][0-9]*[kmg]?$`)
 
 // hardenedHostConfig is the security baseline of every runtime container.
 // Spec cannot loosen it: the only spec-controlled additions are read-only
@@ -132,9 +143,22 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		if !filepath.IsAbs(target) || filepath.Clean(target) != target || target == "/" || target == "/tmp" {
 			return backend.Instance{}, fmt.Errorf("start %s: tmpfs target %q must be a clean absolute path other than / and /tmp", spec.Name, target)
 		}
-		if !tmpfsSize.MatchString(size) {
-			return backend.Instance{}, fmt.Errorf("start %s: tmpfs %s: size %q must be a number with an optional k, m or g suffix", spec.Name, target, size)
+		for _, d := range tmpfsDenied {
+			if within(target, d) {
+				return backend.Instance{}, fmt.Errorf("start %s: tmpfs target %q must not be %s or below it", spec.Name, target, d)
+			}
 		}
+		for _, m := range spec.Mounts {
+			if t := filepath.Clean(m.Target); within(target, t) || within(t, target) {
+				return backend.Instance{}, fmt.Errorf("start %s: tmpfs target %q overlaps mount %s", spec.Name, target, m.Target)
+			}
+		}
+		if !tmpfsSize.MatchString(size) {
+			return backend.Instance{}, fmt.Errorf("start %s: tmpfs %s: size %q must be a positive number with an optional k, m or g suffix", spec.Name, target, size)
+		}
+	}
+	if spec.ShmMiB < 0 || spec.ShmMiB > maxShmMiB {
+		return backend.Instance{}, fmt.Errorf("start %s: ShmMiB %d must be 0 or between 1 and %d", spec.Name, spec.ShmMiB, maxShmMiB)
 	}
 	image := canonicalRef(spec.Image)
 	if err := b.ensureImage(ctx, image); err != nil {

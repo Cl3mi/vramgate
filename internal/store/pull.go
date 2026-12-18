@@ -23,9 +23,8 @@ var ErrPickleRefused = errors.New("refusing pickle-format weights (set allow_pic
 // ErrPullInProgress is returned when another pull of the same model holds the lock.
 var ErrPullInProgress = errors.New("a pull of this model is already in progress")
 
-// pickleExts are refused before the download. Other files, notably .bin
-// (CTranslate2 or PyTorch), are refused after it if their content is pickle
-// data (sniffPickle).
+// pickleExts are refused before the download. Every other file must match an
+// allowed format after it (sniffFormat).
 var pickleExts = map[string]bool{".pt": true, ".pth": true, ".pkl": true, ".pickle": true, ".ckpt": true}
 
 // Pull downloads and verifies the files of m into the store. Files land in a
@@ -70,12 +69,16 @@ func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Lo
 			return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
 		}
 		if !m.AllowPickle {
-			pickle, err := sniffPickle(filepath.Join(dir, filepath.FromSlash(f.Path)))
-			if err != nil {
-				return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
-			}
-			if pickle {
-				return Manifest{}, fmt.Errorf("%w: %s contains pickle data", ErrPickleRefused, f.Path)
+			ok, err := sniffFormat(filepath.Join(dir, filepath.FromSlash(f.Path)), f.Path)
+			if err != nil || !ok {
+				// Do not leave untrusted data in the partial directory.
+				if rmErr := os.RemoveAll(dir); rmErr != nil {
+					log.Warn("remove refused download", "dir", dir, "error", rmErr)
+				}
+				if err != nil {
+					return Manifest{}, fmt.Errorf("%s: %w", f.Path, err)
+				}
+				return Manifest{}, errFormat(f.Path)
 			}
 		}
 		man.Files = append(man.Files, FileEntry{Path: f.Path, Size: f.Size, SHA256: sum})
