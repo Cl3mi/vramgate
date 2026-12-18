@@ -51,8 +51,12 @@ type Manager struct {
 	params adapter.Params // set by Start, read-only afterwards
 	log    *slog.Logger
 	health *http.Client
+	ops    *http.Client // sleep and wake; bounded by their context
 	poll   time.Duration
 	tick   time.Duration
+	// gpu is the one slot for GPU lifecycle operations (load, unload, sleep,
+	// wake): see acquireGPU.
+	gpu chan struct{}
 
 	msgs    chan msg
 	stop    chan struct{}
@@ -70,7 +74,8 @@ type Manager struct {
 	insts       map[string]backend.Instance
 	instEpoch   map[string]uint64 // epoch at which insts[id] was set
 	epoch       uint64
-	outstanding int // background goroutines that will post a result
+	outstanding int      // background goroutines that will post a result
+	answers     []answer // replies of the event being applied; sent after publish
 	reconciling bool
 	removing    map[string]bool // container IDs being removed in the background
 }
@@ -97,6 +102,11 @@ type result struct {
 	err      error
 }
 
+type answer struct {
+	to  chan result
+	res result
+}
+
 // Snapshot is a read-only view of the scheduler for status pages.
 type Snapshot struct {
 	BudgetMiB int               `json:"budget_mib"`
@@ -115,6 +125,7 @@ type ModelStatus struct {
 	LearnedMiB  int        `json:"learned_mib"`
 	InFlight    int        `json:"in_flight"`
 	Queued      int        `json:"queued"`
+	StandbyMiB  int        `json:"standby_mib,omitempty"`
 	Reason      string     `json:"reason,omitempty"`
 }
 
@@ -155,11 +166,18 @@ func New(cfg Config) (*Manager, error) {
 	}
 	var models []ModelConfig
 	for _, cm := range cfg.Catalog.Models {
+		standby := 0 // only runtimes that can sleep get a standby
+		if ad, err := cfg.Adapters.For(cm); err == nil {
+			if _, ok := ad.(adapter.Sleeper); ok {
+				standby = cm.StandbyMiB
+			}
+		}
 		models = append(models, ModelConfig{
 			ID:          cm.ID,
 			Mode:        st.Modes[cm.ID],
 			EstimateMiB: cm.VRAMEstimateMiB,
 			LearnedMiB:  st.LearnedMiB[state.LearnedKey(cm.ID, cm.Source.Revision)],
+			StandbyMiB:  standby,
 			MaxQueue:    cm.MaxQueue,
 		})
 	}
@@ -204,6 +222,8 @@ func New(cfg Config) (*Manager, error) {
 		cfg:     cfg,
 		log:     cfg.Log,
 		health:  &http.Client{Timeout: 2 * time.Second, Transport: proxy.DirectTransport()},
+		ops:     &http.Client{Transport: proxy.DirectTransport()},
+		gpu:     make(chan struct{}, 1),
 		poll:    500 * time.Millisecond,
 		tick:    time.Second,
 		msgs:    make(chan msg, 64),
@@ -385,6 +405,13 @@ func (m *Manager) Deactivate(ctx context.Context, id string) error {
 	return m.call(ctx, SetMode{Req: m.reqID(), Model: id, Mode: state.Disabled})
 }
 
+// Standby puts an idle, ready, on-demand model to sleep (vLLM sleep mode),
+// so that it keeps only its standby_mib of VRAM. It returns once the model is
+// asleep. The next request wakes it.
+func (m *Manager) Standby(ctx context.Context, id string) error {
+	return m.call(ctx, SetStandby{Req: m.reqID(), Model: id})
+}
+
 // Swap points alias at to instead of from (§4.4 of the design). It returns
 // once the swap has finished or rolled back, or when ctx expires.
 func (m *Manager) Swap(ctx context.Context, alias, from, to string) error {
@@ -514,7 +541,7 @@ func (m *Manager) handle(ms msg) {
 	}
 	if m.closing.Load() {
 		switch ms.ev.(type) {
-		case Request, SetMode, Swap:
+		case Request, SetMode, Swap, SetStandby:
 			ms.reply <- result{err: errShuttingDown}
 			return
 		}
@@ -525,6 +552,8 @@ func (m *Manager) handle(ms msg) {
 	case SetMode:
 		m.waiters[ev.Req] = ms.reply
 	case Swap:
+		m.waiters[ev.Req] = ms.reply
+	case SetStandby:
 		m.waiters[ev.Req] = ms.reply
 	case Cancel:
 		delete(m.waiters, ev.Req)
@@ -566,6 +595,11 @@ func (m *Manager) apply(ev Event) {
 				delete(m.insts, ev.Model)
 				delete(m.instEpoch, ev.Model)
 			}
+		case Woken:
+			if ev.Err != nil { // the runtime was removed
+				delete(m.insts, ev.Model)
+				delete(m.instEpoch, ev.Model)
+			}
 		case Crashed:
 			if inst, ok := m.insts[ev.Model]; ok {
 				delete(m.insts, ev.Model)
@@ -576,6 +610,12 @@ func (m *Manager) apply(ev Event) {
 		}
 	}
 	m.publish()
+	// Answer only now, so that a caller sees the state its call left in
+	// Status (the phase after Standby, the alias after Swap).
+	for _, a := range m.answers {
+		a.to <- a.res
+	}
+	m.answers = nil
 }
 
 // execute carries out one action and returns a follow-up event, if any.
@@ -590,7 +630,7 @@ func (m *Manager) execute(a Action) Event {
 			return nil
 		}
 		delete(m.waiters, a.Req)
-		w <- result{model: a.Model, endpoint: m.insts[a.Model].Endpoint, err: a.Err}
+		m.answers = append(m.answers, answer{to: w, res: result{model: a.Model, endpoint: m.insts[a.Model].Endpoint, err: a.Err}})
 	case Load:
 		if m.closing.Load() {
 			return Loaded{Model: a.Model, Err: errShuttingDown}
@@ -613,6 +653,21 @@ func (m *Manager) execute(a Action) Event {
 			}
 			return msg{ev: Unloaded{Model: a.Model, Err: err}}
 		})
+	case Sleep:
+		if m.closing.Load() {
+			return Slept{Model: a.Model, Err: errShuttingDown}
+		}
+		model, _ := m.cfg.Catalog.Get(a.Model)
+		inst := m.insts[a.Model]
+		m.background(func() msg { return msg{ev: Slept{Model: a.Model, Err: m.sleep(model, inst)}} })
+	case Wake:
+		if m.closing.Load() {
+			// The runtime stays asleep; the next Start does not adopt it.
+			return Woken{Model: a.Model, Err: errShuttingDown}
+		}
+		model, _ := m.cfg.Catalog.Get(a.Model)
+		inst := m.insts[a.Model]
+		m.background(func() msg { return msg{ev: Woken{Model: a.Model, Err: m.wake(model, inst)}} })
 	case StartDrainTimer:
 		time.AfterFunc(m.cfg.DrainTimeout, func() { m.post(msg{ev: DrainTimeout(a)}) })
 	case Save:
@@ -653,7 +708,7 @@ func (m *Manager) publish() {
 		s.Models = append(s.Models, ModelStatus{
 			ID: mod.ID, Mode: mod.Mode, Phase: mod.Phase.String(), ReservedMiB: mod.ReservedMiB,
 			NeedMiB: mod.NeedMiB(), LearnedMiB: mod.LearnedMiB, InFlight: mod.InFlight,
-			Queued: len(mod.Queue), Reason: mod.Reason,
+			Queued: len(mod.Queue), StandbyMiB: mod.StandbyMiB, Reason: mod.Reason,
 		})
 	}
 	slices.SortFunc(s.Models, func(a, b ModelStatus) int {

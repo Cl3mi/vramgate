@@ -68,12 +68,33 @@ func (m *Manager) containerName(id string) string {
 	return "vramgate-" + m.cfg.Instance + "-" + id
 }
 
+// acquireGPU waits for the GPU slot and returns its release. Loads, unloads,
+// sleeps and wakes run one at a time (decision 10 of the M3 plan): vLLM
+// sizes its KV cache from the memory it finds free while it starts, so
+// another runtime must not allocate or free GPU memory meanwhile. Crash
+// cleanup and log capture do not take the slot.
+func (m *Manager) acquireGPU(ctx context.Context) (release func(), err error) {
+	select {
+	case m.gpu <- struct{}{}:
+		return func() { <-m.gpu }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // load starts the model's runtime and waits until it is ready. It reports
-// the VRAM the runtime uses, or 0 if that cannot be measured.
+// the VRAM the runtime uses, or 0 if that cannot be measured. The image pull
+// does not hold the GPU slot; the wait for the slot does not count against
+// the load timeout.
 func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instance, int, error) {
 	if err := m.pullImage(ctx, model); err != nil {
 		return backend.Instance{}, 0, err
 	}
+	release, err := m.acquireGPU(ctx)
+	if err != nil {
+		return backend.Instance{}, 0, err
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(ctx, model.LoadTimeout)
 	defer cancel()
 	ad, err := m.cfg.Adapters.For(model)
@@ -164,6 +185,8 @@ func (m *Manager) waitReady(ctx context.Context, ad adapter.Adapter, inst backen
 }
 
 func (m *Manager) unload(id string, inst backend.Instance) error {
+	release, _ := m.acquireGPU(context.Background()) // cannot fail
+	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), removeTimeout+stopGrace)
 	defer cancel()
 	m.log.Info("unloading model", "model", id, "container", inst.Name)
@@ -171,6 +194,71 @@ func (m *Manager) unload(id string, inst backend.Instance) error {
 		m.log.Error("unload failed", "model", id, "err", err)
 		return err
 	}
+	return nil
+}
+
+// sleeper returns the adapter of model as a Sleeper.
+func (m *Manager) sleeper(model catalog.Model) (adapter.Sleeper, error) {
+	ad, err := m.cfg.Adapters.For(model)
+	if err != nil {
+		return nil, err
+	}
+	sl, ok := ad.(adapter.Sleeper)
+	if !ok {
+		return nil, fmt.Errorf("runtime %s of %s cannot sleep", model.Runtime, model.ID)
+	}
+	return sl, nil
+}
+
+// sleep puts the model's runtime to sleep. It is bounded by the load
+// timeout: sleeping moves the weights out of VRAM.
+func (m *Manager) sleep(model catalog.Model, inst backend.Instance) error {
+	sl, err := m.sleeper(model)
+	if err != nil {
+		return err
+	}
+	release, err := m.acquireGPU(m.runCtx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(m.runCtx, model.LoadTimeout)
+	defer cancel()
+	began := time.Now()
+	if err := sl.Sleep(ctx, m.ops, inst.Endpoint); err != nil {
+		m.log.Error("putting model to sleep failed", "model", model.ID, "err", err)
+		return err
+	}
+	m.log.Info("model asleep", "model", model.ID, "sleep_seconds", time.Since(began).Seconds())
+	return nil
+}
+
+// wake wakes the model's runtime up. If that fails, the runtime is removed
+// before wake returns: the scheduler counts a failed wake as a crash.
+func (m *Manager) wake(model catalog.Model, inst backend.Instance) error {
+	sl, err := m.sleeper(model)
+	if err != nil {
+		return err
+	}
+	release, err := m.acquireGPU(m.runCtx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(m.runCtx, model.LoadTimeout)
+	defer cancel()
+	began := time.Now()
+	if err := sl.Wake(ctx, m.ops, inst.Endpoint); err != nil {
+		rctx, rcancel := context.WithTimeout(context.Background(), removeTimeout)
+		defer rcancel()
+		logs, _ := m.cfg.Backend.Logs(rctx, inst.ID, 30)
+		m.log.Error("waking model failed; removing its runtime", "model", model.ID, "err", err, "runtime_logs", logs)
+		if rmErr := m.cfg.Backend.Remove(rctx, inst.ID, 0); rmErr != nil {
+			m.log.Error("removing runtime that did not wake", "model", model.ID, "err", rmErr)
+		}
+		return err
+	}
+	m.log.Info("model awake", "model", model.ID, "wake_seconds", time.Since(began).Seconds())
 	return nil
 }
 

@@ -34,7 +34,8 @@ type fakeBackend struct {
 	next       int
 	block      chan struct{} // if set, Start waits for it
 	startErr   error
-	dieOnStart bool // containers stop right after Start
+	dieOnStart bool     // containers stop right after Start
+	meter      *opMeter // if set, Start and Remove are metered GPU operations
 }
 
 func newFakeBackend() *fakeBackend {
@@ -44,6 +45,9 @@ func newFakeBackend() *fakeBackend {
 func (b *fakeBackend) Pull(context.Context, string) error { return nil }
 
 func (b *fakeBackend) Start(ctx context.Context, spec backend.Spec) (backend.Instance, error) {
+	if b.meter != nil {
+		b.meter.op()
+	}
 	if b.block != nil {
 		select {
 		case <-b.block:
@@ -67,6 +71,9 @@ func (b *fakeBackend) Start(ctx context.Context, spec backend.Spec) (backend.Ins
 }
 
 func (b *fakeBackend) Remove(_ context.Context, id string, _ time.Duration) error {
+	if b.meter != nil {
+		b.meter.op()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.removed = append(b.removed, id)

@@ -113,8 +113,8 @@ func (m *Manager) reconcile(observed []backend.Instance, epoch uint64) {
 	}
 	for _, id := range slices.Sorted(maps.Keys(m.insts)) {
 		mod := m.core.Models[id]
-		if mod == nil || (mod.Phase != Ready && mod.Phase != Draining) || m.instEpoch[id] > epoch {
-			continue // not loaded, or loaded after the listing began
+		if mod == nil || (mod.Phase != Ready && mod.Phase != Draining && mod.Phase != Sleeping) || m.instEpoch[id] > epoch {
+			continue // not running steadily, or loaded after the listing began
 		}
 		if cur, ok := byID[m.insts[id].ID]; !ok || !cur.Running {
 			m.log.Error("runtime crashed", "model", id, "container", m.insts[id].Name)
