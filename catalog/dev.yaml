@@ -64,6 +64,10 @@ models:
       revision: 536b0662742c02347bc0e980a01041f333bce120
       include: [README.md, config.json, model.bin, tokenizer.json, vocabulary.txt]
     vram_estimate_mib: 1536
+    # speaches defaults to float16 on CUDA, which yields NaN logits (an
+    # all-"!" transcript) on the GTX 1660 SUPER (TU116, no tensor cores).
+    # int8 weights with float32 compute transcribe correctly in ~450 MiB.
+    args: [WHISPER__COMPUTE_TYPE=int8_float32]
     load_timeout: 3m
 
   # OCR is a vision-language model behind /v1/chat/completions (image input).
