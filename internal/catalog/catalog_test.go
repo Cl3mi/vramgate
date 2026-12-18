@@ -104,6 +104,40 @@ func TestValidate(t *testing.T) {
 		{"queue shorter than load", func(c *Catalog) { c.Models[0].QueueTimeout = time.Second }, "must be at least load_timeout"},
 		{"zero queue", func(c *Catalog) { c.Models[0].MaxQueue = 0 }, "max_queue"},
 		{"negative queue", func(c *Catalog) { c.Models[0].MaxQueue = -1 }, "max_queue"},
+		{"llamacpp embed", func(c *Catalog) { c.Models[0].Modality = ModalityEmbed }, `runtime llamacpp serves [chat ocr], not "embed"`},
+		{"llamacpp ocr", func(c *Catalog) {
+			c.Models[0].Modality = ModalityOCR
+			c.Models[0].Source.Include = []string{"m.gguf", "mmproj-m-f16.gguf"}
+		}, ""},
+		{"ocr without mmproj", func(c *Catalog) {
+			c.Models[0].Modality = ModalityOCR
+			c.Models[0].Source.Include = []string{"m.gguf"}
+		}, "exactly one mmproj*.gguf"},
+		{"ocr with two mmproj", func(c *Catalog) {
+			c.Models[0].Modality = ModalityOCR
+			c.Models[0].Source.Include = []string{"m.gguf", "mmproj-a.gguf", "sub/mmproj-b.gguf"}
+		}, "exactly one mmproj*.gguf"},
+		{"tei embed", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityEmbed }, ""},
+		{"tei rerank", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityRerank }, ""},
+		{"tei chat", func(c *Catalog) { c.Models[0].Runtime = "tei" }, `runtime tei serves [embed rerank], not "chat"`},
+		{"speaches asr", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "speaches", ModalityASR
+			c.Models[0].Source.Include = []string{"README.md", "model.bin"}
+		}, ""},
+		{"speaches without readme", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "speaches", ModalityASR
+			c.Models[0].Source.Include = []string{"model.bin"}
+		}, "include must contain README.md"},
+		{"speaches embed", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "speaches", ModalityEmbed
+			c.Models[0].Source.Include = []string{"README.md"}
+		}, `runtime speaches serves [asr], not "embed"`},
+		{"vllm ocr", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].Modality = "vllm", ModalityOCR }, ""},
+		{"vllm rerank", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].Modality = "vllm", ModalityRerank }, `runtime vllm serves [chat ocr], not "rerank"`},
+		{"vllm standby", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", 256 }, ""},
+		{"standby on llamacpp", func(c *Catalog) { c.Models[0].StandbyMiB = 256 }, "standby_mib: runtime llamacpp has no standby"},
+		{"negative standby", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", -1 }, "standby_mib must be positive"},
+		{"standby not below estimate", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", 1024 }, "standby_mib (1024) must be less than vram_estimate_mib (1024)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -120,6 +154,17 @@ func TestValidate(t *testing.T) {
 				t.Fatalf("err = %v, want it to contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseStandby(t *testing.T) {
+	y := strings.Replace(validYAML, "runtime: llamacpp", "runtime: vllm", 1) + "    standby_mib: 300\n"
+	c, err := Parse([]byte(y))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if m, _ := c.Get("qwen-chat"); m.StandbyMiB != 300 {
+		t.Errorf("StandbyMiB = %d, want 300", m.StandbyMiB)
 	}
 }
 

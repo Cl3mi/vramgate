@@ -240,6 +240,9 @@ func validateCatalog(cat *catalog.Catalog, reg adapter.Registry, p adapter.Param
 		if _, err := a.ContainerSpec(m, "/validate", p); err != nil {
 			return fmt.Errorf("model %s: %w", m.ID, err)
 		}
+		if _, ok := a.(adapter.Sleeper); m.StandbyMiB > 0 && !ok {
+			return fmt.Errorf("model %s: standby_mib is set, but runtime %s cannot sleep", m.ID, m.Runtime)
+		}
 	}
 	return nil
 }

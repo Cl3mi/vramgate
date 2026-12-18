@@ -137,6 +137,11 @@ func TestValidateCatalogRejectsAdapterErrors(t *testing.T) {
 	if err := validateCatalog(cat, adapter.Registry{}, adapter.Params{TotalMiB: 6144}); err == nil {
 		t.Fatal("missing adapter accepted")
 	}
+	// standby_mib needs an adapter that can put its runtime to sleep.
+	cat.Models[0].StandbyMiB = 100
+	if err := validateCatalog(cat, reg, adapter.Params{TotalMiB: 6144}); err == nil || !strings.Contains(err.Error(), "standby") {
+		t.Fatalf("err = %v, want a standby error", err)
+	}
 }
 
 func TestRunRejectsBadArguments(t *testing.T) {

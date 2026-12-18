@@ -12,6 +12,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -30,6 +31,17 @@ const (
 
 // KnownRuntimes are the runtime adapters a catalog entry may reference.
 var KnownRuntimes = []string{"llamacpp", "vllm", "tei", "speaches"}
+
+// runtimeModalities lists what each runtime serves.
+var runtimeModalities = map[string][]Modality{
+	"llamacpp": {ModalityChat, ModalityOCR},
+	"vllm":     {ModalityChat, ModalityOCR},
+	"tei":      {ModalityEmbed, ModalityRerank},
+	"speaches": {ModalityASR},
+}
+
+// standbyRuntimes can put a model to sleep (standby_mib).
+var standbyRuntimes = []string{"vllm"}
 
 const (
 	defaultLoadTimeout    = 5 * time.Minute
@@ -66,6 +78,9 @@ type Model struct {
 	// including its load. Defaults to load_timeout plus one minute. Must be at least load_timeout.
 	QueueTimeout time.Duration `yaml:"queue_timeout"`
 	AllowPickle  bool          `yaml:"allow_pickle"`
+	// StandbyMiB is the VRAM a sleeping model keeps (vLLM sleep mode). 0
+	// means the model is unloaded instead of put to sleep.
+	StandbyMiB int `yaml:"standby_mib"`
 }
 
 // Source pins the model weights to a Hugging Face Hub commit.
@@ -156,6 +171,25 @@ func (c *Catalog) Validate() error {
 		}
 		if !slices.Contains(KnownRuntimes, m.Runtime) {
 			bad("unknown runtime %q (known: %v)", m.Runtime, KnownRuntimes)
+		} else if mods := runtimeModalities[m.Runtime]; !slices.Contains(mods, m.Modality) {
+			bad("runtime %s serves %v, not %q", m.Runtime, mods, m.Modality)
+		}
+		if m.Runtime == "llamacpp" && m.Modality == ModalityOCR {
+			if n := countMMProj(m.Source.Include); n != 1 {
+				bad("ocr on llamacpp needs exactly one mmproj*.gguf in source.include, got %d", n)
+			}
+		}
+		if m.Runtime == "speaches" && !slices.Contains(m.Source.Include, "README.md") {
+			bad("speaches: source.include must contain README.md (speaches reads the model card)")
+		}
+		switch {
+		case m.StandbyMiB == 0:
+		case !slices.Contains(standbyRuntimes, m.Runtime):
+			bad("standby_mib: runtime %s has no standby (only %v)", m.Runtime, standbyRuntimes)
+		case m.StandbyMiB < 0:
+			bad("standby_mib must be positive")
+		case m.StandbyMiB >= m.VRAMEstimateMiB:
+			bad("standby_mib (%d) must be less than vram_estimate_mib (%d)", m.StandbyMiB, m.VRAMEstimateMiB)
 		}
 		if !digestPattern.MatchString(m.Image) {
 			bad("image must be pinned by digest (…@sha256:<64 hex>), got %q", m.Image)
@@ -196,6 +230,18 @@ func (c *Catalog) Validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// countMMProj counts the include entries that name a multimodal projector
+// file (mmproj*.gguf, in any directory).
+func countMMProj(include []string) int {
+	n := 0
+	for _, p := range include {
+		if base := path.Base(p); strings.HasPrefix(base, "mmproj") && strings.HasSuffix(base, ".gguf") {
+			n++
+		}
+	}
+	return n
 }
 
 // Get returns the model with the given id.
