@@ -361,6 +361,36 @@ func TestStartRejectsBadTmpfs(t *testing.T) {
 	}
 }
 
+func TestStartAddsGroups(t *testing.T) {
+	e, c := newEngine(t)
+	spec := testSpec()
+	spec.Groups = []int{1000}
+	if _, err := New(c, "").Start(context.Background(), spec); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	created := e.created[0]
+	if created.User != runtimeUser {
+		t.Errorf("User = %q, want %q: groups must not change the uid", created.User, runtimeUser)
+	}
+	if want := []string{"1000"}; !reflect.DeepEqual(created.HostConfig.GroupAdd, want) {
+		t.Errorf("GroupAdd = %v, want %v", created.HostConfig.GroupAdd, want)
+	}
+}
+
+func TestStartRejectsBadGroups(t *testing.T) {
+	for _, g := range []int{0, -1} {
+		e, c := newEngine(t)
+		spec := testSpec()
+		spec.Groups = []int{g}
+		if _, err := New(c, "").Start(context.Background(), spec); err == nil || !strings.Contains(err.Error(), "Groups") {
+			t.Fatalf("group %d: Start err = %v, want Groups rejection", g, err)
+		}
+		if len(e.created) != 0 {
+			t.Fatal("engine was contacted")
+		}
+	}
+}
+
 func TestStartRejectsBadShmMiB(t *testing.T) {
 	for _, n := range []int{-1, 65537} {
 		e, c := newEngine(t)

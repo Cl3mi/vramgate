@@ -70,6 +70,7 @@ func TestContainerSpec(t *testing.T) {
 			"WHISPER__COMPUTE_TYPE=int8",
 		},
 		Mounts: []backend.Mount{{Source: dir + ".hub", Target: "/hub", ReadOnly: true}},
+		Groups: []int{1000},
 		GPU:    true,
 		Port:   8000,
 	}

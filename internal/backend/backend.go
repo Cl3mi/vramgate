@@ -37,6 +37,10 @@ type Spec struct {
 	// MemoryMiB caps the container's RAM (swap stays off); 0 keeps the
 	// backend's default.
 	MemoryMiB int `json:",omitempty"`
+	// Groups are supplementary group ids for the runtime's fixed non-root
+	// user, for images whose files are readable only by their own group.
+	// The uid does not change; gid 0 is refused.
+	Groups []int `json:",omitempty"`
 }
 
 // Instance is a runtime container known to the backend.

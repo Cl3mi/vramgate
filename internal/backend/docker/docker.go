@@ -73,6 +73,7 @@ type hostConfig struct {
 	Memory         int64                    `json:"Memory"`
 	MemorySwap     int64                    `json:"MemorySwap"`
 	ShmSize        int64                    `json:"ShmSize,omitempty"`
+	GroupAdd       []string                 `json:"GroupAdd,omitempty"`
 }
 
 type createRequest struct {
@@ -166,6 +167,11 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 	if spec.MemoryMiB < 0 || spec.MemoryMiB > maxMemoryMiB {
 		return backend.Instance{}, fmt.Errorf("start %s: MemoryMiB %d must be 0 or between 1 and %d", spec.Name, spec.MemoryMiB, maxMemoryMiB)
 	}
+	for _, g := range spec.Groups {
+		if g <= 0 {
+			return backend.Instance{}, fmt.Errorf("start %s: Groups: group id %d must be positive (gid 0 is root's group)", spec.Name, g)
+		}
+	}
 	image := canonicalRef(spec.Image)
 	if err := b.ensureImage(ctx, image); err != nil {
 		return backend.Instance{}, err
@@ -189,6 +195,9 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 		req.HostConfig.Tmpfs[target] = tmpfsOpts + size
 	}
 	req.HostConfig.ShmSize = int64(spec.ShmMiB) << 20
+	for _, g := range spec.Groups {
+		req.HostConfig.GroupAdd = append(req.HostConfig.GroupAdd, strconv.Itoa(g))
+	}
 	if spec.MemoryMiB > 0 {
 		req.HostConfig.Memory = int64(spec.MemoryMiB) << 20
 		req.HostConfig.MemorySwap = req.HostConfig.Memory

@@ -25,6 +25,10 @@ import (
 const (
 	port   = 8000
 	hubDir = "/hub"
+	// imageGroup is the image's ubuntu group. The virtualenv with uvicorn
+	// lives under /home/ubuntu, which is mode 0750, so the runtime's fixed
+	// non-root user needs this group to reach it.
+	imageGroup = 1000
 )
 
 // settingArg is the only kind of catalog arg speaches takes: a Whisper
@@ -68,6 +72,7 @@ func (Adapter) ContainerSpec(m catalog.Model, modelDir string, _ adapter.Params)
 		Image:     m.Image,
 		Env:       append(env, m.Args...),
 		Mounts:    []backend.Mount{{Source: hub, Target: hubDir, ReadOnly: true}},
+		Groups:    []int{imageGroup},
 		GPU:       true,
 		Port:      port,
 		MemoryMiB: m.MemoryMiB,
