@@ -3,6 +3,7 @@ package scheduler
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -14,7 +15,8 @@ import (
 
 // world drives the core like the Manager does: it only sends events that
 // can happen (a Loaded only after a Load, a Done only for an admitted
-// request) and checks the invariants of §4.5 after every event.
+// request) and checks the invariants of §4.5 after every event, as extended
+// for standby by decision 9 of the M3 plan.
 type world struct {
 	s        *State
 	now      time.Time
@@ -24,6 +26,8 @@ type world struct {
 	inFlight map[string]int    // admitted requests not yet Done
 	loads    map[string]bool   // Load issued, Loaded not yet sent
 	unloads  map[string]bool   // Unload issued, Unloaded not yet sent
+	sleeps   map[string]bool   // Sleep issued, Slept not yet sent
+	wakes    map[string]bool   // Wake issued, Woken not yet sent
 	timers   []StartDrainTimer // drain timers set and not fired yet
 	swapReq  ReqID             // pending swap reply, 0 if none
 	admitted map[ReqID]string  // for duplicate-answer detection
@@ -36,9 +40,15 @@ func newWorld(t *rapid.T) *world {
 	for i := range n {
 		id := fmt.Sprintf("m%d", i)
 		ids = append(ids, id)
+		need := rapid.IntRange(100, 3000).Draw(t, "need")
+		standby := 0
+		if rapid.Bool().Draw(t, "can sleep") {
+			standby = rapid.IntRange(1, need-1).Draw(t, "standby")
+		}
 		cfg = append(cfg, ModelConfig{
 			ID:          id,
-			EstimateMiB: rapid.IntRange(100, 3000).Draw(t, "need"),
+			EstimateMiB: need,
+			StandbyMiB:  standby,
 			MaxQueue:    rapid.IntRange(1, 3).Draw(t, "queue"),
 		})
 	}
@@ -47,7 +57,7 @@ func newWorld(t *rapid.T) *world {
 		s:   NewState(budget, cfg, map[string]string{"alias": ids[0]}),
 		now: t0, ids: ids,
 		inFlight: map[string]int{}, loads: map[string]bool{}, unloads: map[string]bool{},
-		admitted: map[ReqID]string{},
+		sleeps: map[string]bool{}, wakes: map[string]bool{}, admitted: map[ReqID]string{},
 	}
 }
 
@@ -77,9 +87,7 @@ func (w *world) apply(t *rapid.T, ev Event) {
 				w.inFlight[a.Model]++
 			}
 		case Load:
-			if w.loads[a.Model] || w.unloads[a.Model] {
-				t.Fatalf("Load %s while a load or unload is outstanding (%v)", a.Model, ev)
-			}
+			w.checkNoOp(t, a, ev)
 			w.loads[a.Model] = true
 		case Unload:
 			p := pre[a.Model]
@@ -93,10 +101,25 @@ func (w *world) apply(t *rapid.T, ev Event) {
 			if w.inFlight[a.Model] > 0 && !forced && p.Phase != Failed {
 				t.Fatalf("Unload of %s with %d in flight (%v)", a.Model, w.inFlight[a.Model], ev)
 			}
-			if w.unloads[a.Model] {
-				t.Fatalf("second Unload of %s (%v)", a.Model, ev)
-			}
+			w.checkNoOp(t, a, ev)
 			w.unloads[a.Model] = true
+		case Sleep:
+			m := w.s.Models[a.Model]
+			// Invariant 3: never put a model with requests in flight to sleep;
+			// only idle, unpinned models that can sleep.
+			if m.Phase != Suspending || m.Mode == state.Pinned || !m.CanSleep() || m.InFlight > 0 || len(m.Queue) > 0 {
+				t.Fatalf("Sleep of %s: phase %v mode %s standby %d, %d in flight, %d queued (%v)",
+					a.Model, m.Phase, m.Mode, m.StandbyMiB, m.InFlight, len(m.Queue), ev)
+			}
+			w.checkNoOp(t, a, ev)
+			w.sleeps[a.Model] = true
+		case Wake:
+			// Only a runtime that is (or has just gone) asleep is woken.
+			if p := pre[a.Model]; p.Phase != Sleeping && p.Phase != Suspending {
+				t.Fatalf("Wake of %s, which was %v (%v)", a.Model, p.Phase, ev)
+			}
+			w.checkNoOp(t, a, ev)
+			w.wakes[a.Model] = true
 		case StartDrainTimer:
 			if m := w.s.Models[a.Model]; a.Gen != m.drainGen || m.Phase != Draining {
 				t.Fatalf("StartDrainTimer %+v for %s in phase %v gen %d (%v)", a, a.Model, m.Phase, m.drainGen, ev)
@@ -107,10 +130,31 @@ func (w *world) apply(t *rapid.T, ev Event) {
 	w.check(t, ev)
 }
 
+// checkNoOp asserts that a model has at most one runtime operation (load,
+// unload, sleep, wake) outstanding.
+func (w *world) checkNoOp(t *rapid.T, a Action, ev Event) {
+	id := reflect.ValueOf(a).Field(0).String()
+	if w.loads[id] || w.unloads[id] || w.sleeps[id] || w.wakes[id] {
+		t.Fatalf("%T%+v while another operation on %s is outstanding (%v)", a, a, id, ev)
+	}
+}
+
 func (w *world) check(t *rapid.T, ev Event) {
 	sum := 0
 	for id, m := range w.s.Models {
 		sum += m.ReservedMiB
+		// Invariant 1 for standby: a sleeping model holds exactly its standby
+		// VRAM, a waking one what a load would reserve.
+		if m.Phase == Sleeping && m.ReservedMiB != m.StandbyMiB {
+			t.Fatalf("%s sleeping with %d MiB reserved, standby is %d (%v)", id, m.ReservedMiB, m.StandbyMiB, ev)
+		}
+		if m.Phase == Waking && m.ReservedMiB != m.NeedMiB() {
+			t.Fatalf("%s waking with %d MiB reserved, needs %d (%v)", id, m.ReservedMiB, m.NeedMiB(), ev)
+		}
+		// Going to sleep or waking up: exactly while the operation runs.
+		if (m.Phase == Suspending) != w.sleeps[id] || (m.Phase == Waking) != w.wakes[id] {
+			t.Fatalf("%s in phase %v; sleep outstanding %v, wake outstanding %v (%v)", id, m.Phase, w.sleeps[id], w.wakes[id], ev)
+		}
 		// Invariant 5: an idle model (including after a failed load) holds no VRAM.
 		if m.Phase == Idle && m.ReservedMiB != 0 {
 			t.Fatalf("%s idle with %d MiB reserved (%v)", id, m.ReservedMiB, ev)
@@ -150,10 +194,12 @@ func (w *world) checkSwapProgress(t *rapid.T, ev Event) {
 	if w.swapReq != sw.req {
 		t.Fatalf("swap state %+v, world waits for %d (%v)", *sw, w.swapReq, ev)
 	}
-	pending := func(m *Model) bool { return m.Phase == Idle && slices.Contains(w.s.pending, m.ID) }
+	pending := func(m *Model) bool {
+		return (m.Phase == Idle || m.Phase == Sleeping) && slices.Contains(w.s.pending, m.ID)
+	}
 	if !sw.rolledBack {
 		to := w.s.Models[sw.to]
-		if !to.hold || (to.Phase != Loading && !pending(to)) {
+		if !to.hold || (to.Phase != Loading && to.Phase != Waking && !pending(to)) {
 			t.Fatalf("swap %+v stalled: target %s %v hold=%v pending=%v (%v)", *sw, to.ID, to.Phase, to.hold, w.s.pending, ev)
 		}
 		if w.s.Aliases[sw.alias] != sw.from && w.s.Aliases[sw.alias] != sw.to {
@@ -267,7 +313,7 @@ func TestCoreInvariants(t *testing.T) {
 			"crash": func(t *rapid.T) {
 				var live []string
 				for _, id := range w.ids {
-					if ph := w.s.Models[id].Phase; ph == Ready || ph == Draining {
+					if ph := w.s.Models[id].Phase; ph == Ready || ph == Draining || ph == Sleeping {
 						live = append(live, id)
 					}
 				}
@@ -306,6 +352,37 @@ func TestCoreInvariants(t *testing.T) {
 					t.Skip("never drained")
 				}
 				w.fireDrainTimer(t, DrainTimeout{Model: id, Gen: rapid.Uint64Range(0, gen-1).Draw(t, "gen")})
+			},
+			"standby": func(t *rapid.T) {
+				w.nextReq++
+				w.waiting = append(w.waiting, w.nextReq)
+				w.apply(t, SetStandby{Req: w.nextReq, Model: rapid.SampledFrom(append(slices.Clone(w.ids), "unknown")).Draw(t, "model")})
+			},
+			"slept": func(t *rapid.T) {
+				ss := keys(w.sleeps)
+				if len(ss) == 0 {
+					t.Skip("no sleep outstanding")
+				}
+				id := rapid.SampledFrom(ss).Draw(t, "model")
+				w.sleeps[id] = false
+				ev := Slept{Model: id}
+				if rapid.IntRange(0, 4).Draw(t, "fail") == 0 {
+					ev.Err = errors.New("sleep failed")
+				}
+				w.apply(t, ev)
+			},
+			"woken": func(t *rapid.T) {
+				ws := keys(w.wakes)
+				if len(ws) == 0 {
+					t.Skip("no wake outstanding")
+				}
+				id := rapid.SampledFrom(ws).Draw(t, "model")
+				w.wakes[id] = false
+				ev := Woken{Model: id}
+				if rapid.IntRange(0, 4).Draw(t, "fail") == 0 {
+					ev.Err = errors.New("wake failed")
+				}
+				w.apply(t, ev)
 			},
 			"tick": func(t *rapid.T) {
 				w.now = w.now.Add(time.Duration(rapid.IntRange(1, 600).Draw(t, "seconds")) * time.Second)

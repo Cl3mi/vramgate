@@ -1,0 +1,260 @@
+package scheduler
+
+import (
+	"errors"
+	"reflect"
+	"testing"
+
+	"github.com/Cl3mi/vramgate/internal/state"
+)
+
+// newStandbyCore builds a state with models a, b, c, d. standby gives the
+// standby_mib of the models that can sleep.
+func newStandbyCore(budget int, need, standby map[string]int) *State {
+	var cfg []ModelConfig
+	for _, id := range []string{"a", "b", "c", "d"} {
+		if n, ok := need[id]; ok {
+			cfg = append(cfg, ModelConfig{ID: id, EstimateMiB: n, StandbyMiB: standby[id], MaxQueue: 2})
+		}
+	}
+	return NewState(budget, cfg, map[string]string{"chat": "a"})
+}
+
+// sleep puts the ready model id to sleep through SetStandby.
+func sleep(t *testing.T, s *State, id string, req ReqID) {
+	t.Helper()
+	if acts := decide(s, SetStandby{Req: req, Model: id}); !reflect.DeepEqual(acts, []Action{Sleep{Model: id}}) {
+		t.Fatalf("standby %s: %v, want Sleep", id, acts)
+	}
+	if err := replyErr(t, decide(s, Slept{Model: id}), req); err != nil {
+		t.Fatalf("slept %s: %v", id, err)
+	}
+}
+
+func TestEvictionSleepsBeforeUnloading(t *testing.T) {
+	s := newStandbyCore(2500, map[string]int{"a": 1000, "b": 1000, "c": 1000}, map[string]int{"a": 200})
+	load(t, s, "b", 1)
+	load(t, s, "a", 2) // b is the least recently used, but a can sleep
+	if acts := decide(s, Request{Req: 3, Name: "c"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+		t.Fatalf("request c: %v, want Sleep a", acts)
+	}
+	if m := s.Models["a"]; m.Phase != Suspending || m.ReservedMiB != 1000 {
+		t.Fatalf("a while going to sleep: %+v, want suspending with 1000 MiB", m)
+	}
+	if acts := decide(s, Slept{Model: "a"}); !reflect.DeepEqual(acts, []Action{Load{Model: "c"}}) {
+		t.Fatalf("slept a: %v, want Load c", acts)
+	}
+	if m := s.Models["a"]; m.Phase != Sleeping || m.ReservedMiB != 200 {
+		t.Fatalf("a asleep: %+v, want sleeping with 200 MiB", m)
+	}
+}
+
+func TestRequestWakesSleepingModel(t *testing.T) {
+	s := newStandbyCore(2500, map[string]int{"a": 1000, "b": 1000, "c": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	load(t, s, "b", 3)
+	load(t, s, "c", 4)
+	// a needs 800 MiB more, 300 are free: b, the least recently used, goes.
+	if acts := decide(s, Request{Req: 5, Name: "chat"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+		t.Fatalf("request a: %v, want Unload b", acts)
+	}
+	if acts := decide(s, Unloaded{Model: "b"}); !reflect.DeepEqual(acts, []Action{Wake{Model: "a"}}) {
+		t.Fatalf("unloaded b: %v, want Wake a", acts)
+	}
+	if m := s.Models["a"]; m.Phase != Waking || m.ReservedMiB != 1000 {
+		t.Fatalf("a waking: %+v, want 1000 MiB reserved", m)
+	}
+	if acts := decide(s, Woken{Model: "a"}); !reflect.DeepEqual(acts, []Action{Reply{Req: 5, Model: "a"}}) {
+		t.Fatalf("woken a: %v, want request 5 admitted", acts)
+	}
+}
+
+func TestWokenAdmitsQueue(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	if acts := decide(s, Request{Req: 3, Name: "a"}); !reflect.DeepEqual(acts, []Action{Wake{Model: "a"}}) {
+		t.Fatalf("request: %v, want Wake a", acts)
+	}
+	if acts := decide(s, Request{Req: 4, Name: "a"}); len(acts) != 0 {
+		t.Fatalf("second request while waking: %v, want it queued", acts)
+	}
+	acts := decide(s, Woken{Model: "a"})
+	if !reflect.DeepEqual(acts, []Action{Reply{Req: 3, Model: "a"}, Reply{Req: 4, Model: "a"}}) {
+		t.Fatalf("woken: %v, want both admitted", acts)
+	}
+	if m := s.Models["a"]; m.Phase != Ready || m.ReservedMiB != 1000 || m.InFlight != 2 {
+		t.Fatalf("a after waking: %+v", m)
+	}
+}
+
+func TestUnloadsSleepingBeforeReady(t *testing.T) {
+	s := newStandbyCore(2200, map[string]int{"a": 1000, "b": 1000, "c": 1100}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	load(t, s, "b", 3)
+	if acts := decide(s, Request{Req: 4, Name: "c"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+		t.Fatalf("request c: %v, want Unload of sleeping a", acts)
+	}
+}
+
+func TestUnloadsInsteadOfSleepingWhenSleepIsNotEnough(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000, "b": 1800}, map[string]int{"a": 400})
+	load(t, s, "a", 1)
+	if acts := decide(s, Request{Req: 2, Name: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+		t.Fatalf("request b: %v, want Unload a (asleep it would still hold 400 MiB)", acts)
+	}
+}
+
+func TestSetStandby(t *testing.T) {
+	s := newStandbyCore(4000, map[string]int{"a": 1000, "b": 1000, "c": 1000}, map[string]int{"a": 200, "c": 200})
+	for name, tc := range map[string]struct {
+		model string
+		want  error
+	}{
+		"unknown":    {"zzz", ErrUnknown},
+		"no standby": {"b", ErrNoStandby},
+		"not loaded": {"a", ErrBusy},
+	} {
+		if err := replyErr(t, decide(s, SetStandby{Req: 1, Model: tc.model}), 1); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
+		}
+	}
+	decide(s, Request{Req: 2, Name: "a"})
+	decide(s, Loaded{Model: "a"}) // request 2 in flight
+	if err := replyErr(t, decide(s, SetStandby{Req: 3, Model: "a"}), 3); !errors.Is(err, ErrBusy) {
+		t.Fatalf("with a request in flight: err = %v, want ErrBusy", err)
+	}
+	decide(s, Done{Model: "a"})
+	if acts := decide(s, SetStandby{Req: 4, Model: "a"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+		t.Fatalf("standby: %v, want Sleep a and no reply yet", acts)
+	}
+	if acts := decide(s, SetStandby{Req: 5, Model: "a"}); len(acts) != 0 {
+		t.Fatalf("second standby while going to sleep: %v, want it to wait", acts)
+	}
+	acts := decide(s, Slept{Model: "a"})
+	if replyErr(t, acts, 4) != nil || replyErr(t, acts, 5) != nil {
+		t.Fatalf("slept: %v", acts)
+	}
+	if err := replyErr(t, decide(s, SetStandby{Req: 6, Model: "a"}), 6); err != nil {
+		t.Fatalf("standby while asleep: %v, want nil", err)
+	}
+	// Pinned models stay awake.
+	decide(s, SetMode{Req: 7, Model: "c", Mode: state.Pinned})
+	decide(s, Loaded{Model: "c"})
+	if err := replyErr(t, decide(s, SetStandby{Req: 8, Model: "c"}), 8); !errors.Is(err, ErrBusy) {
+		t.Fatalf("pinned: err = %v, want ErrBusy", err)
+	}
+}
+
+func TestRequestsDuringSleepWakeItAfterwards(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	decide(s, SetStandby{Req: 2, Model: "a"})
+	if acts := decide(s, Request{Req: 3, Name: "a"}); len(acts) != 0 {
+		t.Fatalf("request while going to sleep: %v, want it queued", acts)
+	}
+	acts := decide(s, Slept{Model: "a"})
+	if replyErr(t, acts, 2) != nil || !has(acts, Wake{Model: "a"}) {
+		t.Fatalf("slept: %v, want the standby answered and Wake a", acts)
+	}
+}
+
+func TestFailedSleepUnloads(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	decide(s, SetStandby{Req: 2, Model: "a"})
+	acts := decide(s, Slept{Model: "a", Err: errors.New("timeout")})
+	if err := replyErr(t, acts, 2); err == nil || !has(acts, Unload{Model: "a"}) {
+		t.Fatalf("failed sleep: %v, want an error reply and Unload a", acts)
+	}
+	if m := s.Models["a"]; m.Phase != Unloading || m.ReservedMiB != 1000 {
+		t.Fatalf("a: %+v, want unloading with its reservation", m)
+	}
+}
+
+func TestFailedWakeCountsAsCrash(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	decide(s, Request{Req: 3, Name: "a"})
+	acts := decide(s, Woken{Model: "a", Err: errors.New("cuda error")})
+	if err := replyErr(t, acts, 3); !errors.Is(err, ErrFailed) {
+		t.Fatalf("failed wake: err = %v, want ErrFailed", err)
+	}
+	if m := s.Models["a"]; m.Phase != Idle || m.ReservedMiB != 0 || m.Failures != 1 {
+		t.Fatalf("a: %+v, want idle with no reservation and one failure", m)
+	}
+}
+
+func TestCrashWhileAsleep(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	decide(s, Crashed{Model: "a"})
+	if m := s.Models["a"]; m.Phase != Idle || m.ReservedMiB != 0 {
+		t.Fatalf("a: %+v, want idle with no reservation", m)
+	}
+}
+
+func TestModeChangesOfSleepingModel(t *testing.T) {
+	s := newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	if acts := decide(s, SetMode{Req: 3, Model: "a", Mode: state.Pinned}); !has(acts, Wake{Model: "a"}) {
+		t.Fatalf("pin: %v, want Wake a", acts)
+	}
+	decide(s, Woken{Model: "a"})
+	decide(s, SetMode{Req: 4, Model: "a", Mode: state.OnDemand})
+	sleep(t, s, "a", 5)
+	if acts := decide(s, SetMode{Req: 6, Model: "a", Mode: state.Disabled}); !has(acts, Unload{Model: "a"}) {
+		t.Fatalf("deactivate: %v, want Unload a", acts)
+	}
+	// Deactivated while going to sleep: unloaded once asleep.
+	s = newStandbyCore(2000, map[string]int{"a": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	decide(s, SetStandby{Req: 2, Model: "a"})
+	if err := replyErr(t, decide(s, SetMode{Req: 3, Model: "a", Mode: state.Pinned}), 3); !errors.Is(err, ErrBusy) {
+		t.Fatalf("pin while going to sleep: %v, want ErrBusy", err)
+	}
+	decide(s, SetMode{Req: 4, Model: "a", Mode: state.Disabled})
+	if acts := decide(s, Slept{Model: "a"}); !has(acts, Unload{Model: "a"}) {
+		t.Fatalf("slept while disabled: %v, want Unload a", acts)
+	}
+}
+
+func TestSwapWithSleepingModels(t *testing.T) {
+	// To a sleeping model: it is woken, then the alias flips.
+	s := newStandbyCore(4000, map[string]int{"a": 1000, "b": 1000}, map[string]int{"b": 200})
+	load(t, s, "a", 1)
+	load(t, s, "b", 2)
+	sleep(t, s, "b", 3)
+	if acts := decide(s, Swap{Req: 4, Alias: "chat", From: "a", To: "b"}); !reflect.DeepEqual(acts, []Action{Wake{Model: "b"}}) {
+		t.Fatalf("swap to sleeping b: %v, want Wake b", acts)
+	}
+	acts := decide(s, Woken{Model: "b"})
+	if replyErr(t, acts, 4) != nil || s.Aliases["chat"] != "b" || !has(acts, Unload{Model: "a"}) {
+		t.Fatalf("woken b: %v, alias %s", acts, s.Aliases["chat"])
+	}
+	// From a sleeping model: the alias flips at once and it stays asleep.
+	s = newStandbyCore(4000, map[string]int{"a": 1000, "b": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	sleep(t, s, "a", 2)
+	if err := replyErr(t, decide(s, Swap{Req: 3, Alias: "chat", From: "a", To: "b"}), 3); err != nil || s.Aliases["chat"] != "b" {
+		t.Fatalf("swap from sleeping a: %v, alias %s", err, s.Aliases["chat"])
+	}
+	if s.Models["a"].Phase != Sleeping {
+		t.Fatalf("a %v, want still sleeping", s.Models["a"].Phase)
+	}
+	// A failed wake of the target rolls the swap back.
+	s = newStandbyCore(4000, map[string]int{"a": 1000, "b": 1000}, map[string]int{"b": 200})
+	load(t, s, "a", 1)
+	load(t, s, "b", 2)
+	sleep(t, s, "b", 3)
+	decide(s, Swap{Req: 4, Alias: "chat", From: "a", To: "b"})
+	acts = decide(s, Woken{Model: "b", Err: errors.New("cuda error")})
+	if err := replyErr(t, acts, 4); !errors.Is(err, ErrSwapFailed) || s.Aliases["chat"] != "a" {
+		t.Fatalf("failed wake: %v, alias %s", err, s.Aliases["chat"])
+	}
+}
