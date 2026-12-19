@@ -217,6 +217,7 @@ func TestAdminStatusCodes(t *testing.T) {
 		{fmt.Errorf("%w: a", scheduler.ErrNotLoaded), http.StatusConflict},
 		{errors.New("does not fit"), http.StatusConflict},
 		{fmt.Errorf("%w: a", scheduler.ErrFailed), http.StatusBadGateway},
+		{fmt.Errorf("%w: a", scheduler.ErrSleepFailed), http.StatusBadGateway},
 		{fmt.Errorf("%w: chat", scheduler.ErrSwapFailed), http.StatusBadGateway},
 		{proxy.ErrUnavailable, http.StatusServiceUnavailable},
 		{scheduler.ErrQueueFull, http.StatusServiceUnavailable},

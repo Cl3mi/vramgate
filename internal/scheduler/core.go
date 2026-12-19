@@ -45,17 +45,18 @@ const (
 
 // Errors returned to requests and admin operations.
 var (
-	ErrUnknown    = errors.New("unknown model")
-	ErrDisabled   = errors.New("model is disabled")
-	ErrNoFit      = errors.New("model does not fit in the VRAM budget")
-	ErrQueueFull  = errors.New("too many requests waiting for the model")
-	ErrFailed     = errors.New("model failed to load")
-	ErrDraining   = errors.New("model is being unloaded")
-	ErrBusy       = errors.New("model is busy changing state, retry later")
-	ErrSwapBusy   = errors.New("another swap is in progress")
-	ErrSwapFailed = errors.New("swap failed")
-	ErrNoStandby  = errors.New("model has no standby (standby_mib)")
-	ErrNotLoaded  = errors.New("model is not loaded")
+	ErrUnknown     = errors.New("unknown model")
+	ErrDisabled    = errors.New("model is disabled")
+	ErrNoFit       = errors.New("model does not fit in the VRAM budget")
+	ErrQueueFull   = errors.New("too many requests waiting for the model")
+	ErrFailed      = errors.New("model failed to load")
+	ErrSleepFailed = errors.New("model failed to go to sleep")
+	ErrDraining    = errors.New("model is being unloaded")
+	ErrBusy        = errors.New("model is busy changing state, retry later")
+	ErrSwapBusy    = errors.New("another swap is in progress")
+	ErrSwapFailed  = errors.New("swap failed")
+	ErrNoStandby   = errors.New("model has no standby (standby_mib)")
+	ErrNotLoaded   = errors.New("model is not loaded")
 )
 
 // ReqID identifies a waiting request or admin operation.
@@ -547,7 +548,7 @@ func (d *decider) slept(ev Slept) {
 	for _, req := range m.sleepReqs {
 		err := ev.Err
 		if err != nil {
-			err = fmt.Errorf("%w: %s could not be put to sleep and is unloaded: %w", ErrFailed, m.ID, err)
+			err = fmt.Errorf("%w: %s is unloaded: %w", ErrSleepFailed, m.ID, err)
 		}
 		d.emit(Reply{Req: req, Err: err})
 	}

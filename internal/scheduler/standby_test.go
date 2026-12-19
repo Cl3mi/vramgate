@@ -166,8 +166,8 @@ func TestFailedSleepUnloads(t *testing.T) {
 	load(t, s, "a", 1)
 	decide(s, SetStandby{Req: 2, Model: "a"})
 	acts := decide(s, Slept{Model: "a", Err: errors.New("timeout")})
-	if err := replyErr(t, acts, 2); err == nil || !has(acts, Unload{Model: "a"}) {
-		t.Fatalf("failed sleep: %v, want an error reply and Unload a", acts)
+	if err := replyErr(t, acts, 2); !errors.Is(err, ErrSleepFailed) || errors.Is(err, ErrFailed) || !has(acts, Unload{Model: "a"}) {
+		t.Fatalf("failed sleep: %v, want an ErrSleepFailed reply and Unload a", acts)
 	}
 	if m := s.Models["a"]; m.Phase != Unloading || m.ReservedMiB != 1000 {
 		t.Fatalf("a: %+v, want unloading with its reservation", m)

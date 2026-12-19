@@ -142,8 +142,8 @@ func TestManagerFailedSleepUnloads(t *testing.T) {
 	h, ad := newSleepHarness(t, 4096)
 	ensure(t, h.mgr, "a").Release()
 	ad.sleepErr.Store(true)
-	if err := h.mgr.Standby(context.Background(), "a"); !errors.Is(err, ErrFailed) {
-		t.Fatalf("Standby: %v, want ErrFailed", err)
+	if err := h.mgr.Standby(context.Background(), "a"); !errors.Is(err, ErrSleepFailed) {
+		t.Fatalf("Standby: %v, want ErrSleepFailed", err)
 	}
 	waitFor(t, "a unloaded", func() bool { return phase(h.mgr, "a") == "idle" })
 	if run := h.be.running(); len(run) != 0 {

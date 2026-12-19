@@ -162,7 +162,7 @@ func writeResult(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusNotFound, errorBody{Error: err.Error()})
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		writeJSON(w, http.StatusGatewayTimeout, errorBody{Error: err.Error()})
-	case errors.Is(err, scheduler.ErrFailed), errors.Is(err, scheduler.ErrSwapFailed):
+	case errors.Is(err, scheduler.ErrFailed), errors.Is(err, scheduler.ErrSleepFailed), errors.Is(err, scheduler.ErrSwapFailed):
 		writeJSON(w, http.StatusBadGateway, errorBody{Error: err.Error()})
 	case errors.Is(err, proxy.ErrUnavailable), errors.Is(err, scheduler.ErrQueueFull):
 		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: err.Error()})
