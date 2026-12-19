@@ -162,6 +162,32 @@ func TestEmbeddings(t *testing.T) {
 	}
 }
 
+func TestCompletions(t *testing.T) {
+	srv := httptest.NewServer(New(Config{Name: "m1"}))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/completions", "application/json", strings.NewReader(`{"model":"x","prompt":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	var got struct {
+		Object  string `json:"object"`
+		Model   string `json:"model"`
+		Choices []struct {
+			Text string `json:"text"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Object != "text_completion" || got.Model != "m1" || len(got.Choices) != 1 || got.Choices[0].Text != "pong" {
+		t.Fatalf("response %+v", got)
+	}
+}
+
 func TestChatMalformedJSON(t *testing.T) {
 	srv := httptest.NewServer(New(Config{}))
 	defer srv.Close()

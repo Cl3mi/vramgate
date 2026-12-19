@@ -1,6 +1,6 @@
 // Package fakeruntime is an OpenAI-compatible stand-in for an inference
 // server, for tests without a GPU. It reports healthy after a configurable
-// load delay, answers chat completions (optionally streamed), embeddings,
+// load delay, answers chat completions (optionally streamed), completions, embeddings,
 // TEI's /rerank and multipart transcriptions, sleeps and wakes like vLLM in
 // sleep mode, and can be told never to become ready.
 package fakeruntime
@@ -143,6 +143,12 @@ func New(c Config) http.Handler {
 			}
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	mux.HandleFunc("POST /v1/completions", awake(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, map[string]any{
+			"object": "text_completion", "model": c.Name,
+			"choices": []any{map[string]any{"index": 0, "text": "pong", "finish_reason": "stop"}},
+		})
 	}))
 	mux.HandleFunc("POST /v1/embeddings", awake(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{

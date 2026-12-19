@@ -1,0 +1,7 @@
+# Used instead of the repository's .dockerignore when building
+# test/fakeruntime/Dockerfile: the module files and the fake runtime only.
+*
+!go.mod
+!go.sum
+!test/fakeruntime/
+**/*_test.go

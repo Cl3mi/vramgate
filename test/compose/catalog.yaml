@@ -1,0 +1,59 @@
+# Catalog of the compose test (test/compose/run.sh): one fake model per
+# modality on the real adapters, all served by the fake runtime image
+# (test/fakeruntime/Dockerfile). The weights are written by test/compose/seed.
+#
+# The image digest is a placeholder (64 zeros): run.sh pushes the fake
+# runtime to the throwaway registry on 127.0.0.1:5000 and replaces the
+# zeros with the pushed digest in its copy of this file.
+version: 1
+aliases:
+  chat: fake-chat
+  embed: fake-embed
+  rerank: fake-rerank
+  asr: fake-asr
+models:
+  - id: fake-chat
+    modality: chat
+    runtime: llamacpp
+    image: 127.0.0.1:5000/vramgate-fakeruntime@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source:
+      repo: vramgate-test/fake-chat
+      revision: 0000000000000000000000000000000000000001
+      include: [fake-chat.gguf]
+    vram_estimate_mib: 1024
+    # Streamed chunks are paced, so the test sees SSE arrive in pieces.
+    args: [FAKE_TOKEN_DELAY=50ms]
+    load_timeout: 1m
+
+  - id: fake-embed
+    modality: embed
+    runtime: tei
+    image: 127.0.0.1:5000/vramgate-fakeruntime@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source:
+      repo: vramgate-test/fake-embed
+      revision: 0000000000000000000000000000000000000002
+      include: [config.json, model.safetensors, tokenizer.json]
+    vram_estimate_mib: 512
+    load_timeout: 1m
+
+  - id: fake-rerank
+    modality: rerank
+    runtime: tei
+    image: 127.0.0.1:5000/vramgate-fakeruntime@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source:
+      repo: vramgate-test/fake-rerank
+      revision: 0000000000000000000000000000000000000003
+      include: [config.json, model.safetensors, tokenizer.json]
+    vram_estimate_mib: 512
+    load_timeout: 1m
+
+  - id: fake-asr
+    modality: asr
+    runtime: speaches
+    image: 127.0.0.1:5000/vramgate-fakeruntime@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source:
+      repo: vramgate-test/fake-asr
+      revision: 0000000000000000000000000000000000000004
+      include: [README.md, config.json, model.bin, vocabulary.txt]
+    vram_estimate_mib: 512
+    load_timeout: 1m
