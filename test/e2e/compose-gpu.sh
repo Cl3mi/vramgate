@@ -11,10 +11,11 @@
 # VRAMGATE_DATA (default: .data, as make e2e-gpu) holds the model store; the
 # models are pulled with the host CLI if missing. The stack writes
 # $VRAMGATE_DATA/state.json and the run's CA and leaves ($VRAMGATE_DATA/pki,
-# $VRAMGATE_DATA/certs), so the test refuses to run if one exists. It
-# uses the shipped network names, so it also refuses to run next to a
-# deployed stack; its image tag and published ports (free ports on
-# 127.0.0.1) are its own.
+# $VRAMGATE_DATA/certs), so the test refuses to run if one exists; the root
+# key goes to a temporary directory (VRAMGATE_CA_ROOT). It uses the shipped
+# network names and edge subnet (VRAMGATE_EDGE_SUBNET and VRAMGATE_EDGE_IP in
+# the environment move the latter), so it also refuses to run next to a deployed stack; its image tag and
+# published ports (free ports on 127.0.0.1) are its own.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -56,7 +57,7 @@ for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api v
 done
 
 TMP=$(mktemp -d)
-export VRAMGATE_DATA VRAMGATE_RUN=$TMP/run
+export VRAMGATE_DATA VRAMGATE_RUN=$TMP/run VRAMGATE_CA_ROOT=$TMP/ca-root
 # Port 0: Docker picks free ports, read back after compose up.
 export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0
 VRAMGATE_UID=$(id -u)
@@ -132,17 +133,18 @@ deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
 # The bind-mount sources of the ca service and the sidecars (deploy/compose/README.md, Setup).
 ca_created=1
-install -d -m 0700 "$VRAMGATE_DATA/pki"
-install -d -m 0750 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
+install -d -m 0700 "$VRAMGATE_DATA/pki" "$VRAMGATE_CA_ROOT"
+install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
 compose --profile tools run --rm -q ca >/dev/null
+[ -f "$VRAMGATE_CA_ROOT/root.key" ] && [ ! -e "$VRAMGATE_DATA/pki/root.key" ] || fail "ca init did not keep the root key apart"
 
 check "compose up (project $PROJECT, GPU, host PID namespace)"
 stack_started=1
 compose up -d --wait --wait-timeout 300 --quiet-pull
-admin_addr=$(compose port caddy 4001)
+admin_addr=$(compose port caddy-sidecar 4001)
 [[ $admin_addr == 127.0.0.1:* ]] || fail "caddy 4001 is published as $admin_addr"
 ADMIN=http://$admin_addr
-EDGE=https://localhost:$(compose port caddy 8443 | sed 's/.*://')
+EDGE=https://localhost:$(compose port caddy-sidecar 8443 | sed 's/.*://')
 compose exec -T vramgate nvidia-smi --query-gpu=name,memory.total --format=csv,noheader ||
   fail "nvidia-smi does not run in the vramgate container"
 "$BIN" health --admin-socket "$SOCK" || fail "vramgate health is not ok (mTLS required)"
