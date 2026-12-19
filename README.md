@@ -311,16 +311,20 @@ For a shared server, run the Docker Compose stack in [`deploy/compose`](deploy/c
 
 ```bash
 make image                                  # the orchestrator image, vramgate:local
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
+sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
+sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 cd deploy/compose
 ./init-secrets.sh && ./gen-dev-cert.sh      # or install the company certificate in tls/
-cp .env.example .env                        # data directory, uid/gid, Docker group, catalog
-docker compose --profile tools run --rm pull --all
+cp .env.example .env                        # then edit: data directory, vramgate's uid/gid, Docker group, catalog
+docker compose --profile tools run --rm pull --all    # every model of the configured catalog
 docker compose up -d --wait
 ```
 
 Keys are created through LiteLLM's key API on the admin listener (host loopback only, reached through an SSH tunnel):
 
 ```bash
+MASTER_KEY=$(cat secrets/litellm_master_key)
 curl -s http://127.0.0.1:4001/key/generate -H "Authorization: Bearer $MASTER_KEY" \
   -H 'Content-Type: application/json' -d '{"models":["chat","embed"],"rpm_limit":60}' | jq -r .key
 ```
@@ -396,8 +400,8 @@ alias chat -> qwen2.5-1.5b-instruct
 | **Runtime containers** | Unprivileged user (uid 65534; speaches also gets the image's group so it can reach its interpreter, never gid 0), read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory limits (16 GiB by default, `memory_mib` raises it per model), read-only model mounts, GPU via CDI, ports on `127.0.0.1` only. |
 | **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema. Runtime errors pass through for chat, completions, embeddings and vLLM; rerank and transcription are rewritten routes, where non-2xx runtime responses are converted to the OpenAI format. |
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
-| **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers stripped, LiteLLM's response headers removed. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
-| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres and the orchestrator have no internet access; only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file. |
+| **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only, matched on the exact raw path (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers and every client `X-Litellm-*` header stripped, LiteLLM's response headers removed, keys and query strings kept out of the access log. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
+| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres and the orchestrator have no internet access; only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file. |
 
 ## Testing
 
