@@ -4,7 +4,9 @@
 # file; settings: .env (see .env.example).
 #
 # Every service runs as a non-root user on a read-only root filesystem with
-# all capabilities dropped (checked by compose_test.go). The networks follow
+# all capabilities dropped (checked by compose_test.go). Bind mounts use the
+# long syntax with create_host_path: false, so a missing file fails the start
+# instead of becoming a root-owned directory on the host. The networks follow
 # design §3.2; their names are fixed so that vramgate can attach runtimes to
 # vramgate-runtime.
 name: vramgate
@@ -24,10 +26,10 @@ services:
       XDG_DATA_HOME: /tmp/data
       XDG_CONFIG_HOME: /tmp/config
     volumes:
-      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - {type: bind, source: ./caddy/Caddyfile, target: /etc/caddy/Caddyfile, read_only: true, bind: {create_host_path: false}}
       # Single files: the TLS directory itself is 0700 on the host.
-      - ${VRAMGATE_TLS_DIR:-./tls}/cert.pem:/certs/cert.pem:ro
-      - ${VRAMGATE_TLS_DIR:-./tls}/key.pem:/certs/key.pem:ro
+      - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/cert.pem", target: /certs/cert.pem, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/key.pem", target: /certs/key.pem, read_only: true, bind: {create_host_path: false}}
     ports:
       - "${VRAMGATE_HTTPS_PORT:-443}:8443"
       # The admin listener (LiteLLM key API): host loopback only.
@@ -60,8 +62,8 @@ services:
       NO_REDOC: "True"
       DISABLE_ADMIN_UI: "True"
     volumes:
-      - ./litellm/entrypoint.sh:/etc/litellm/entrypoint.sh:ro
-      - ${LITELLM_CONFIG:-./litellm/prod.yaml}:/etc/litellm/config.yaml:ro
+      - {type: bind, source: ./litellm/entrypoint.sh, target: /etc/litellm/entrypoint.sh, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: "${LITELLM_CONFIG:-./litellm/prod.yaml}", target: /etc/litellm/config.yaml, read_only: true, bind: {create_host_path: false}}
     secrets: [litellm_master_key, postgres_password]
     networks: [control]
     healthcheck:
@@ -132,10 +134,10 @@ services:
     volumes:
       # The same path inside and outside: the Docker daemon resolves the
       # model mounts of runtime containers on the host.
-      - ${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}:${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", target: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", bind: {create_host_path: false}}
       # The admin socket, for the host CLI.
-      - ${VRAMGATE_RUN:-/run/vramgate}:/run/vramgate
-      - ${VRAMGATE_CATALOG:-../../catalog/prod.yaml}:/etc/vramgate/catalog.yaml:ro
+      - {type: bind, source: "${VRAMGATE_RUN:-/run/vramgate}", target: /run/vramgate, bind: {create_host_path: false}}
+      - {type: bind, source: "${VRAMGATE_CATALOG:-../../catalog/prod.yaml}", target: /etc/vramgate/catalog.yaml, read_only: true, bind: {create_host_path: false}}
     networks: [control, runtime, docker-api]
     healthcheck:
       test: ["CMD", "/vramgate", "healthcheck"]
@@ -162,7 +164,7 @@ services:
     pids_limit: 50
     mem_limit: 64m
     volumes:
-      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - {type: bind, source: "${DOCKER_SOCKET:-/var/run/docker.sock}", target: /var/run/docker.sock, read_only: true, bind: {create_host_path: false}}
     command:
       - -loglevel=info
       - -logjson
@@ -198,8 +200,8 @@ services:
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
     volumes:
-      - ${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}:${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}
-      - ${VRAMGATE_CATALOG:-../../catalog/prod.yaml}:/etc/vramgate/catalog.yaml:ro
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", target: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", bind: {create_host_path: false}}
+      - {type: bind, source: "${VRAMGATE_CATALOG:-../../catalog/prod.yaml}", target: /etc/vramgate/catalog.yaml, read_only: true, bind: {create_host_path: false}}
     networks: [egress]
 
 networks:
