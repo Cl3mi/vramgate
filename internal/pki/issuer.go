@@ -177,10 +177,11 @@ func (i *Issuer) issue(name string, now time.Time, c *issued) error {
 	return nil
 }
 
-// Check adds the issued certificates to r: failing if one is expired or its
-// last issue failed, degraded if one has less than 48 h left (a quarter of
-// the lifetime when that is shorter than the renewal margin) or the
-// intermediate less than 30 days.
+// Check adds the issued certificates to r: failing if one is expired or was
+// never issued; degraded if a renewal failed while the previous leaf is
+// still valid, if one has less than 48 h left (a quarter of the lifetime
+// when that is shorter than the renewal margin) or the intermediate less
+// than 30 days.
 func (i *Issuer) Check(r *health.Report) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -196,14 +197,19 @@ func (i *Issuer) Check(r *health.Report) {
 		if c.cert != nil {
 			hc.NotAfter = c.cert.NotAfter
 		}
-		switch {
-		case c.err != nil:
+		if c.err != nil {
 			hc.Error = c.err.Error()
+		}
+		switch {
+		case c.cert == nil && c.err != nil:
 			r.Fail("certificate %s: issue failed: %v", c.name, c.err)
 		case c.cert == nil:
 			r.Fail("certificate %s: not issued yet", c.name)
 		case !now.Before(c.cert.NotAfter):
 			r.Fail("certificate %s expired at %s", c.name, c.cert.NotAfter.Format(time.RFC3339))
+		case c.err != nil:
+			// The previous leaf is still in service; the retry may fix it.
+			r.Degrade("certificate %s: renewal failed (valid until %s, retrying): %v", c.name, c.cert.NotAfter.Format(time.RFC3339), c.err)
 		case c.cert.NotAfter.Sub(now) < warn:
 			r.Degrade("certificate %s expires in %s", c.name, c.cert.NotAfter.Sub(now).Round(time.Second))
 		}

@@ -86,15 +86,24 @@ func TestIssuerRetriesFailures(t *testing.T) {
 	if wait := iss.renewDue(); wait != retryInterval(3*time.Hour) {
 		t.Fatalf("after a failure: next attempt in %v, want the retry interval %v", wait, retryInterval(3*time.Hour))
 	}
+	// The old leaf is still in service for an hour: degraded, not failing.
 	var r health.Report
 	iss.Check(&r)
+	if r.Level() != health.Degraded || !strings.Contains(strings.Join(r.Reasons, ";"), "caddy") || r.Certificates[1].Error == "" {
+		t.Fatalf("health after a failed renewal of a valid leaf: %+v", r)
+	}
+	// Once it expires without a successful renewal: failing.
+	clock.set(t0.Add(3 * time.Hour))
+	iss.renewDue()
+	r = health.Report{}
+	iss.Check(&r)
 	if r.Level() != health.Failing || !strings.Contains(strings.Join(r.Reasons, ";"), "caddy") {
-		t.Fatalf("health after a failed issue: %+v", r)
+		t.Fatalf("health with the leaf expired and renewal failing: %+v", r)
 	}
 	if err := os.Remove(filepath.Join(certs, "caddy")); err != nil {
 		t.Fatal(err)
 	}
-	clock.set(t0.Add(2*time.Hour + retryInterval(3*time.Hour)))
+	clock.set(t0.Add(3*time.Hour + retryInterval(3*time.Hour)))
 	iss.renewDue()
 	r = health.Report{}
 	iss.Check(&r)
@@ -179,10 +188,25 @@ func TestNewIssuerValidates(t *testing.T) {
 }
 
 func TestIssuerHealthBeforeStart(t *testing.T) {
-	iss, _ := newTestIssuer(t, time.Hour, &fakeClock{t: t0})
+	iss, certs := newTestIssuer(t, time.Hour, &fakeClock{t: t0})
 	var r health.Report
 	iss.Check(&r)
 	if r.Level() != health.Failing {
 		t.Fatalf("health before the first issue: %+v, want failing", r)
+	}
+	// A first issue that fails leaves no certificate: failing.
+	if err := os.MkdirAll(certs, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certs, "caddy"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := iss.Start(); err == nil {
+		t.Fatal("Start succeeded with caddy unpublishable")
+	}
+	r = health.Report{}
+	iss.Check(&r)
+	if r.Level() != health.Failing {
+		t.Fatalf("health after a failed first issue: %+v, want failing", r)
 	}
 }
