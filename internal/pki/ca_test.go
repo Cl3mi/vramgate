@@ -28,7 +28,7 @@ var (
 func newTestCA(t *testing.T) (*CA, string) {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "pki")
-	if err := InitCA(dir, rootOf(dir), rootPass, testPass, t0); err != nil {
+	if err := InitCA(dir, rootOf(dir), "", rootPass, testPass, t0); err != nil {
 		t.Fatal(err)
 	}
 	ca, err := LoadCA(dir, testPass)
@@ -77,7 +77,7 @@ func TestInitCA(t *testing.T) {
 	if _, ok := in.PublicKey.(*ecdsa.PublicKey); !ok {
 		t.Errorf("intermediate key %T, want ECDSA", in.PublicKey)
 	}
-	if err := InitCA(dir, rootOf(dir), rootPass, testPass, t0); err == nil {
+	if err := InitCA(dir, rootOf(dir), "", rootPass, testPass, t0); err == nil {
 		t.Fatal("second init overwrote the CA")
 	}
 	if _, err := LoadCA(dir, []byte("wrong")); !errors.Is(err, ErrPassphrase) {
@@ -114,7 +114,7 @@ func TestInitCARefusesPartialDirectory(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(base, existing.dir, existing.file), []byte("x"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := InitCA(dir, root, rootPass, testPass, t0); err == nil {
+			if err := InitCA(dir, root, "", rootPass, testPass, t0); err == nil {
 				t.Fatalf("init over an existing %s/%s succeeded", existing.dir, existing.file)
 			}
 			for _, f := range []string{filepath.Join(dir, RootFile), filepath.Join(dir, IntermediateFile), filepath.Join(root, RootKeyFile)} {
@@ -136,7 +136,7 @@ func TestInitCASeparatesRootCustody(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "pki")
 	for _, root := range []string{dir, filepath.Join(dir, "root"), filepath.Join(dir, "a", "..", "root"), dir + "/."} {
-		if err := InitCA(dir, root, rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "inside") {
+		if err := InitCA(dir, root, "", rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "inside") {
 			t.Errorf("root dir %s: %v, want a refusal", root, err)
 		}
 	}
@@ -148,18 +148,56 @@ func TestInitCASeparatesRootCustody(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := InitCA(dir, filepath.Join(link, "root"), rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "inside") {
+	if err := InitCA(dir, filepath.Join(link, "root"), "", rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "inside") {
 		t.Errorf("root dir through a link into the pki dir: %v, want a refusal", err)
 	}
-	if err := InitCA(dir, filepath.Join(base, "root"), testPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "passphrase") {
+	// The other way round: whoever is given the root key directory holds
+	// the pki directory too.
+	if err := InitCA(filepath.Join(base, "ca", "pki"), filepath.Join(base, "ca"), "", rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "inside") {
+		t.Errorf("pki dir inside the root dir: %v, want a refusal", err)
+	}
+	// Anywhere in the data directory (which the orchestrator mounts whole),
+	// also through a link, and the data directory itself.
+	data := filepath.Join(base, "data")
+	dataLink := filepath.Join(base, "data-link")
+	if err := os.MkdirAll(filepath.Join(data, "pki"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(data, dataLink); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{data, filepath.Join(data, "ca-root"), filepath.Join(data, "a", "b"), filepath.Join(dataLink, "ca-root"), data + "/../data/x"} {
+		if err := InitCA(filepath.Join(data, "pki"), root, data, rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "inside") {
+			t.Errorf("root dir %s in the data dir: %v, want a refusal", root, err)
+		}
+	}
+	// The pki dir must lie in the data dir it is checked against.
+	if err := InitCA(filepath.Join(base, "other", "pki"), filepath.Join(base, "x"), data, rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "data directory") {
+		t.Errorf("pki dir outside --data-dir: %v, want a refusal", err)
+	}
+	if err := RenewIntermediate(filepath.Join(data, "pki"), filepath.Join(data, "ca-root"), data, rootPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "data directory") {
+		t.Errorf("renewal with the root dir in the data dir: %v, want a refusal", err)
+	}
+	if entries, err := os.ReadDir(data); err != nil || len(entries) != 1 {
+		t.Fatalf("refused inits wrote %v into the data dir (%v)", entries, err)
+	}
+	if err := InitCA(dir, filepath.Join(base, "root"), "", testPass, testPass, t0); err == nil || !strings.Contains(err.Error(), "passphrase") {
 		t.Errorf("one passphrase for both keys: %v, want a refusal", err)
 	}
-	if err := InitCA(dir, filepath.Join(base, "root"), nil, testPass, t0); err == nil {
+	if err := InitCA(dir, filepath.Join(base, "root"), "", nil, testPass, t0); err == nil {
 		t.Error("empty root passphrase accepted")
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) > 0 {
 		t.Fatalf("refused inits wrote %v (%v)", entries, err)
+	}
+	// A root dir beside the data dir is fine, the data dir named through a
+	// link included.
+	if err := InitCA(filepath.Join(data, "pki"), filepath.Join(base, "ca-root"), dataLink, rootPass, testPass, t0); err != nil {
+		t.Fatalf("root dir outside the data dir: %v", err)
+	}
+	if err := RenewIntermediate(filepath.Join(data, "pki"), filepath.Join(base, "ca-root"), data, rootPass, testPass, t0); err != nil {
+		t.Fatalf("renewal with the root dir outside the data dir: %v", err)
 	}
 }
 
@@ -246,16 +284,16 @@ func TestNameConstraintRejectsForeignTrustDomain(t *testing.T) {
 func TestRenewIntermediate(t *testing.T) {
 	ca, dir := newTestCA(t)
 	later := t0.Add(300 * 24 * time.Hour)
-	if err := RenewIntermediate(dir, rootOf(dir), []byte("wrong"), testPass, later); !errors.Is(err, ErrPassphrase) {
+	if err := RenewIntermediate(dir, rootOf(dir), "", []byte("wrong"), testPass, later); !errors.Is(err, ErrPassphrase) {
 		t.Fatalf("wrong root passphrase: %v", err)
 	}
-	if err := RenewIntermediate(dir, rootOf(dir), testPass, testPass, later); !errors.Is(err, ErrPassphrase) {
+	if err := RenewIntermediate(dir, rootOf(dir), "", testPass, testPass, later); !errors.Is(err, ErrPassphrase) {
 		t.Fatalf("the intermediate passphrase for the root key: %v", err)
 	}
-	if err := RenewIntermediate(dir, dir, rootPass, testPass, later); err == nil || !strings.Contains(err.Error(), "inside") {
+	if err := RenewIntermediate(dir, dir, "", rootPass, testPass, later); err == nil || !strings.Contains(err.Error(), "inside") {
 		t.Fatalf("root dir = pki dir: %v, want a refusal", err)
 	}
-	if err := RenewIntermediate(dir, rootOf(dir), rootPass, testPass, later); err != nil {
+	if err := RenewIntermediate(dir, rootOf(dir), "", rootPass, testPass, later); err != nil {
 		t.Fatal(err)
 	}
 	renewed, err := LoadCA(dir, testPass)
@@ -274,13 +312,13 @@ func TestRenewIntermediate(t *testing.T) {
 	}
 	// A root key of another CA does not sign for this root.
 	_, other := newTestCA(t)
-	if err := RenewIntermediate(dir, rootOf(other), rootPass, testPass, later); err == nil || !strings.Contains(err.Error(), "does not belong") {
+	if err := RenewIntermediate(dir, rootOf(other), "", rootPass, testPass, later); err == nil || !strings.Contains(err.Error(), "does not belong") {
 		t.Fatalf("renewal with another CA's root key: %v", err)
 	}
 	if err := os.Remove(filepath.Join(rootOf(dir), RootKeyFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err := RenewIntermediate(dir, rootOf(dir), rootPass, testPass, later); err == nil {
+	if err := RenewIntermediate(dir, rootOf(dir), "", rootPass, testPass, later); err == nil {
 		t.Fatal("renewed without the root key")
 	}
 }
@@ -372,7 +410,7 @@ func TestRenewIntermediateCrashSafe(t *testing.T) {
 		t.Run(tc.step, func(t *testing.T) {
 			old, dir := newTestCA(t)
 			crashAt(t, tc.step)
-			if err := RenewIntermediate(dir, rootOf(dir), rootPass, testPass, later); err == nil {
+			if err := RenewIntermediate(dir, rootOf(dir), "", rootPass, testPass, later); err == nil {
 				t.Fatal("the crash hook did not fire")
 			}
 			renewStep = func(string) error { return nil }
@@ -392,7 +430,7 @@ func TestRenewIntermediateCrashSafe(t *testing.T) {
 					t.Fatalf("%s not completed on disk: %v", IntermediateFile, err)
 				}
 			}
-			err = RenewIntermediate(dir, rootOf(dir), rootPass, testPass, later)
+			err = RenewIntermediate(dir, rootOf(dir), "", rootPass, testPass, later)
 			if !tc.renewed {
 				// Prepared files are left for the operator: they may be
 				// another renewal's, running now.
@@ -404,7 +442,7 @@ func TestRenewIntermediateCrashSafe(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				err = RenewIntermediate(dir, rootOf(dir), rootPass, testPass, later)
+				err = RenewIntermediate(dir, rootOf(dir), "", rootPass, testPass, later)
 			}
 			if err != nil {
 				t.Fatalf("renewal after recovery: %v", err)
@@ -432,7 +470,7 @@ func TestInitCATightensAnExistingDirectory(t *testing.T) {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := InitCA(dir, rootOf(dir), rootPass, testPass, t0); err != nil {
+	if err := InitCA(dir, rootOf(dir), "", rootPass, testPass, t0); err != nil {
 		t.Fatal(err)
 	}
 	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {

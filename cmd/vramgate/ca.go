@@ -18,7 +18,7 @@ const caWarning = 30 * 24 * time.Hour
 
 // caFlags are the flags of the ca commands.
 type caFlags struct {
-	dir, rootDir, passFile, rootPassFile string
+	dir, rootDir, dataDir, passFile, rootPassFile string
 }
 
 func (f *caFlags) register(fs *flag.FlagSet, passphrase bool) {
@@ -28,6 +28,7 @@ func (f *caFlags) register(fs *flag.FlagSet, passphrase bool) {
 		return
 	}
 	fs.StringVar(&f.rootDir, "root-dir", "", "the root key directory (required): outside --pki-dir, never mounted into the orchestrator")
+	fs.StringVar(&f.dataDir, "data-dir", "", "the orchestrator's data directory, which holds --pki-dir: --root-dir must lie outside it")
 	fs.StringVar(&f.passFile, "passphrase-file", "", "file holding the CA passphrase of the intermediate key, the one serve gets (required; never pass it on the command line)")
 	fs.StringVar(&f.rootPassFile, "root-passphrase-file", "", "file holding the root key passphrase (required; a different one, kept off the box)")
 }
@@ -67,14 +68,14 @@ func cmdCA(_ context.Context, sub string, args []string, out io.Writer) error {
 	}
 	now := time.Now()
 	if sub == "init" {
-		if err := pki.InitCA(f.dir, f.rootDir, rootPass, pass, now); err != nil {
+		if err := pki.InitCA(f.dir, f.rootDir, f.dataDir, rootPass, pass, now); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "CA created: the intermediate in %s, the root key in %s.\n"+
 			"The root key and its passphrase are needed only to renew the intermediate (yearly); keep both off this machine.\n", f.dir, f.rootDir)
 		return caStatus(f.dir, f.rootDir, out)
 	}
-	if err := pki.RenewIntermediate(f.dir, f.rootDir, rootPass, pass, now); err != nil {
+	if err := pki.RenewIntermediate(f.dir, f.rootDir, f.dataDir, rootPass, pass, now); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "Intermediate CA renewed. Restart vramgate serve: it loads the CA at start, and leaves issued from now on chain to the new intermediate.")

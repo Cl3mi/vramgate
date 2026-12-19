@@ -47,10 +47,12 @@ type CA struct {
 
 // InitCA creates a root CA, whose key (encrypted with rootPass) goes to
 // rootDir, and an intermediate CA in dir (its key encrypted with pass).
-// rootDir must not be dir or lie inside it, and the two passphrases must
-// differ. It refuses to touch directories that already hold any CA file.
-func InitCA(dir, rootDir string, rootPass, pass []byte, now time.Time) error {
-	if err := checkRootDir(dir, rootDir); err != nil {
+// rootDir and dir must not nest, rootDir must lie outside dataDir (the
+// orchestrator's data directory, holding dir; "" skips that check), and the
+// two passphrases must differ. It refuses to touch directories that already
+// hold any CA file.
+func InitCA(dir, rootDir, dataDir string, rootPass, pass []byte, now time.Time) error {
+	if err := checkRootDir(dir, rootDir, dataDir); err != nil {
 		return err
 	}
 	if len(rootPass) == 0 || len(pass) == 0 {
@@ -114,9 +116,12 @@ func InitCA(dir, rootDir string, rootPass, pass []byte, now time.Time) error {
 	return nil
 }
 
-// checkRootDir refuses a root key directory that is dir or lies inside it
-// (also through symbolic links): whoever reads dir would read the root key.
-func checkRootDir(dir, rootDir string) error {
+// checkRootDir refuses a root key directory that is dir or lies inside it,
+// or holds dir, and, if dataDir is not empty, one that is dataDir or lies
+// inside it (also through symbolic links): the orchestrator mounts the
+// whole data directory, and whoever reads dir would read the root key. dir
+// must then lie inside dataDir.
+func checkRootDir(dir, rootDir, dataDir string) error {
 	if rootDir == "" {
 		return errors.New("no root key directory")
 	}
@@ -128,10 +133,32 @@ func checkRootDir(dir, rootDir string) error {
 	if err != nil {
 		return err
 	}
-	if rel, err := filepath.Rel(d, r); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	switch {
+	case within(r, d):
 		return fmt.Errorf("root key directory %s is inside the pki directory %s; keep the root key where the orchestrator cannot read it", rootDir, dir)
+	case within(d, r):
+		return fmt.Errorf("the pki directory %s is inside the root key directory %s; keep them apart", dir, rootDir)
+	case dataDir == "":
+		return nil
+	}
+	dd, err := resolve(dataDir)
+	if err != nil {
+		return err
+	}
+	if !within(d, dd) {
+		return fmt.Errorf("the pki directory %s is not inside the data directory %s", dir, dataDir)
+	}
+	if within(r, dd) {
+		return fmt.Errorf("root key directory %s is inside the data directory %s, which the orchestrator mounts; keep the root key outside it", rootDir, dataDir)
 	}
 	return nil
+}
+
+// within reports whether the clean absolute path p is parent or lies
+// inside it.
+func within(p, parent string) bool {
+	rel, err := filepath.Rel(parent, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // resolve returns the absolute form of p with the symbolic links in its
@@ -195,7 +222,8 @@ var renewStep = func(string) error { return nil }
 
 // RenewIntermediate replaces the intermediate CA in dir with a new one (same
 // root, new key, a fresh year), signed with the root key from rootDir
-// (decrypted with rootPass); pass encrypts the new intermediate key. Leaves issued by the old
+// (decrypted with rootPass; rootDir and dataDir as for InitCA); pass
+// encrypts the new intermediate key. Leaves issued by the old
 // intermediate stay valid until they expire: consumers trust the root.
 //
 // The key and certificate cannot be replaced together, so a crash must
@@ -206,8 +234,8 @@ var renewStep = func(string) error { return nil }
 // the key is renamed into place (step "key"); a crash here leaves only
 // intermediate.pem.new, which belongs to the key in place: LoadCA (and so
 // the next serve or renewal) renames it into place. Last the certificate.
-func RenewIntermediate(dir, rootDir string, rootPass, passphrase []byte, now time.Time) error {
-	if err := checkRootDir(dir, rootDir); err != nil {
+func RenewIntermediate(dir, rootDir, dataDir string, rootPass, passphrase []byte, now time.Time) error {
+	if err := checkRootDir(dir, rootDir, dataDir); err != nil {
 		return err
 	}
 	keyPath, certPath := filepath.Join(dir, IntermediateKeyFile), filepath.Join(dir, IntermediateFile)

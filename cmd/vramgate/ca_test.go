@@ -106,6 +106,20 @@ func TestCACommands(t *testing.T) {
 	if _, err := ca("status", "--pki-dir", t.TempDir()); err == nil {
 		t.Fatal("status of an empty directory succeeded")
 	}
+	// --data-dir: the root key directory must lie outside it.
+	data := t.TempDir()
+	if out, err := ca("init", "--pki-dir", filepath.Join(data, "pki"), "--root-dir", filepath.Join(data, "ca-root"), "--data-dir", data,
+		"--passphrase-file", passFile(t, "pw"), "--root-passphrase-file", passFile(t, "root pw")); err == nil || !strings.Contains(err.Error(), "data directory") {
+		t.Errorf("init with the root dir in --data-dir: %v, want a refusal\n%s", err, out)
+	}
+	if out, err := ca("init", "--pki-dir", filepath.Join(data, "pki"), "--root-dir", filepath.Join(t.TempDir(), "ca-root"), "--data-dir", data,
+		"--passphrase-file", passFile(t, "pw"), "--root-passphrase-file", passFile(t, "root pw")); err != nil {
+		t.Errorf("init with the root dir outside --data-dir: %v\n%s", err, out)
+	}
+	if out, err := ca("renew-intermediate", "--pki-dir", dir, "--root-dir", root+".offline", "--data-dir", filepath.Dir(dir),
+		"--passphrase-file", passFile(t, "pw"), "--root-passphrase-file", passFile(t, "root pw")); err == nil || !strings.Contains(err.Error(), "data directory") {
+		t.Errorf("renew with the root dir in --data-dir: %v, want a refusal\n%s", err, out)
+	}
 	other := t.TempDir()
 	for _, args := range [][]string{
 		{"init", "--pki-dir", other, "--root-dir", rootOf(other), "--root-passphrase-file", "y"},

@@ -73,7 +73,7 @@ func startMTLS(t *testing.T, mode string) (*mtlsServer, string, string) {
 	stateDir := t.TempDir()
 	pkiDir := filepath.Join(stateDir, "pki")
 	pass := passFile(t, "pw")
-	if err := pki.InitCA(pkiDir, filepath.Join(filepath.Dir(pkiDir), "root"), []byte("root pw"), []byte("pw"), time.Now()); err != nil {
+	if err := pki.InitCA(pkiDir, filepath.Join(filepath.Dir(pkiDir), "root"), "", []byte("root pw"), []byte("pw"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f, err := parseServeFlags(t, "--state", filepath.Join(stateDir, "state.json"), "--mtls", mode,
