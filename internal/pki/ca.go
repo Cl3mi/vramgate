@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -42,7 +43,7 @@ type CA struct {
 // InitCA creates a root and an intermediate CA in dir. It refuses to touch a
 // directory that already holds any CA file.
 func InitCA(dir string, passphrase []byte, now time.Time) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := mkdirMode(dir, 0o700); err != nil {
 		return fmt.Errorf("pki dir: %w", err)
 	}
 	for _, f := range []string{RootFile, RootKeyFile, IntermediateFile, IntermediateKeyFile} {
@@ -266,9 +267,13 @@ func newIntermediate(root *x509.Certificate, rootKey *ecdsa.PrivateKey, now time
 		NotBefore: now.Add(-Backdate), NotAfter: notAfter,
 		IsCA: true, BasicConstraintsValid: true, MaxPathLen: 0, MaxPathLenZero: true,
 		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		// Leaves of this CA may only name spiffe://vramgate/... (RFC 5280
-		// wants the extension critical; Go ties that to this field).
+		// Leaves of this CA may only name spiffe://vramgate/... and no IP
+		// (RFC 5280 wants the extension critical; Go ties that to this
+		// field). DNS names stay unconstrained: single-label service names
+		// cannot be expressed as a permitted subtree, and peers are
+		// authorized by URI only.
 		PermittedURIDomains: []string{TrustDomain}, PermittedDNSDomainsCritical: true,
+		ExcludedIPRanges: []*net.IPNet{{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}, {IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}},
 	}, root, &key.PublicKey, rootKey)
 	if err != nil {
 		return nil, nil, err

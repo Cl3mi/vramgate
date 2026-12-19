@@ -314,3 +314,16 @@ func TestLoadCAMismatchHint(t *testing.T) {
 		t.Fatalf("mismatched pair: %v, want a recovery hint", err)
 	}
 }
+
+func TestInitCATightensAnExistingDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "pki")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := InitCA(dir, testPass, t0); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("pre-existing pki dir: %v, mode %v; want 0700", err, fi.Mode().Perm())
+	}
+}

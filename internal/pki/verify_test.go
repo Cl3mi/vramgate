@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/url"
 	"testing"
 	"time"
@@ -72,6 +73,11 @@ func TestVerifyPeer(t *testing.T) {
 	signedByLeaf, _ := handLeaf(t, ca, &x509.Certificate{URIs: []*url.URL{spiffe(TrustDomain, "/litellm")}, ExtKeyUsage: both}, signer, signerKey)
 	foreignLeaf, _ := handLeaf(t, foreign, &x509.Certificate{URIs: []*url.URL{spiffe(TrustDomain, "/litellm")}, ExtKeyUsage: both}, nil, nil)
 
+	// Only the intermediate key holder could mint one; the name constraint
+	// excludes every IP all the same.
+	ipLeaf, _ := handLeaf(t, ca, &x509.Certificate{URIs: []*url.URL{spiffe(TrustDomain, "/litellm")}, ExtKeyUsage: both,
+		IPAddresses: []net.IP{net.IPv4(10, 0, 0, 1)}}, nil, nil)
+
 	server, client := x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth
 	for _, tc := range []struct {
 		name  string
@@ -91,6 +97,7 @@ func TestVerifyPeer(t *testing.T) {
 		{"port", []*x509.Certificate{leaf([]*url.URL{spiffe(TrustDomain+":1", "/litellm")}, both), ca.Intermediate}, client, at, false},
 		{"userinfo", []*x509.Certificate{leaf([]*url.URL{{Scheme: "spiffe", User: url.User("u"), Host: TrustDomain, Path: "/litellm"}}, both), ca.Intermediate}, client, at, false},
 		{"query", []*x509.Certificate{leaf([]*url.URL{{Scheme: "spiffe", Host: TrustDomain, Path: "/litellm", RawQuery: "a=b"}}, both), ca.Intermediate}, client, at, false},
+		{"IP SAN", []*x509.Certificate{ipLeaf, ca.Intermediate}, client, at, false},
 		{"https scheme", []*x509.Certificate{leaf([]*url.URL{{Scheme: "https", Host: TrustDomain, Path: "/litellm"}}, both), ca.Intermediate}, client, at, false},
 		{"nested path", []*x509.Certificate{leaf([]*url.URL{spiffe(TrustDomain, "/ns/litellm")}, both), ca.Intermediate}, client, at, false},
 		{"identity not allowed", []*x509.Certificate{leaf([]*url.URL{spiffe(TrustDomain, "/caddy")}, both), ca.Intermediate}, client, at, false},
