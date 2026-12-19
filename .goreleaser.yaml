@@ -1,0 +1,96 @@
+# GoReleaser v2.20.6. Releases run in .github/workflows/release.yml on a v*
+# tag; "make release-snapshot" tries the whole build locally (no push, no
+# signing).
+version: 2
+
+project_name: vramgate
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: vramgate
+    main: ./cmd/vramgate
+    binary: vramgate
+    env: [CGO_ENABLED=0]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X main.version={{ .Version }}"]
+    # File times come from the commit, not the build machine.
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: vramgate
+    ids: [vramgate]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - SECURITY.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+# One SPDX JSON SBOM per archive (syft must be on PATH).
+sboms:
+  - id: archives
+    artifacts: archive
+    documents: ["${artifact}.spdx.json"]
+    args: ["scan", "$artifact", "--output", "spdx-json=$document"]
+
+# cosign keyless (GitHub OIDC). checksums.txt lists every archive and SBOM,
+# so its signature bundle covers the whole release.
+signs:
+  - id: checksums
+    cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--bundle=${signature}", "--yes", "${artifact}"]
+
+# A multi-arch image, built and pushed in one buildx call; buildx attaches an
+# SBOM attestation to each platform image (sbom: true).
+dockers_v2:
+  - id: vramgate
+    ids: [vramgate]
+    dockerfile: build/release.Dockerfile
+    images: ["ghcr.io/cl3mi/vramgate"]
+    tags: ["{{ .Version }}", "latest"]
+    platforms: [linux/amd64, linux/arm64]
+    sbom: true
+    labels:
+      org.opencontainers.image.title: vramgate
+      org.opencontainers.image.description: "Many local AI models on one GPU, behind one OpenAI-compatible API"
+      org.opencontainers.image.source: https://github.com/Cl3mi/vramgate
+      org.opencontainers.image.licenses: Apache-2.0
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.created: "{{ .CommitDate }}"
+
+# Signs the pushed image by digest (keyless), never by tag.
+docker_signs:
+  - id: images
+    cmd: cosign
+    artifacts: manifests
+    args: ["sign", "--yes", "${artifact}@${digest}"]
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot-{{ .ShortCommit }}"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs"
+      - "^test"
+
+release:
+  github:
+    owner: Cl3mi
+    name: vramgate
+  prerelease: auto
+  footer: |
+    Verify the archives and the image before you use them: see [SECURITY.md](https://github.com/Cl3mi/vramgate/blob/{{ .Tag }}/SECURITY.md#verifying-a-release).
