@@ -1,0 +1,168 @@
+package pki
+
+import (
+	"context"
+	"log/slog"
+	"math/big"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+var discard = slog.New(slog.DiscardHandler)
+
+// publishNew issues a leaf for service at now and publishes it.
+func publishNew(t *testing.T, ca *CA, certs, service string, ttl time.Duration, now time.Time) *Leaf {
+	t.Helper()
+	l, err := ca.Issue(service, ttl, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Publish(certs, service, l); err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
+
+// fakeClock is a settable Clock.
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) now() time.Time  { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *fakeClock) set(t time.Time) { c.mu.Lock(); c.t = t; c.mu.Unlock() }
+
+func serialOf(w *Watcher) *big.Int { return w.Material().Cert.Leaf.SerialNumber }
+
+func TestWatcherReloadsAndKeepsLastGood(t *testing.T) {
+	ca, _ := newTestCA(t)
+	certs := t.TempDir()
+	first := publishNew(t, ca, certs, "caddy", time.Hour, t0)
+	clock := &fakeClock{t: t0}
+	w, err := NewWatcher(filepath.Join(certs, "caddy"), discard, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if serialOf(w).Cmp(first.Cert.SerialNumber) != 0 || w.Material().Identity != "caddy" {
+		t.Fatalf("loaded serial %v identity %q", serialOf(w), w.Material().Identity)
+	}
+	if err := w.Reload(); err != nil {
+		t.Fatalf("reload without change: %v", err)
+	}
+	second := publishNew(t, ca, certs, "caddy", time.Hour, t0)
+	if err := w.Reload(); err != nil || serialOf(w).Cmp(second.Cert.SerialNumber) != 0 {
+		t.Fatalf("after publish: serial %v, %v; want %v", serialOf(w), err, second.Cert.SerialNumber)
+	}
+
+	// A broken version keeps the last good material.
+	dir := filepath.Join(certs, "caddy")
+	if err := os.Mkdir(filepath.Join(dir, ".vbroken"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{CertFile, KeyFile, CAFile} {
+		if err := os.WriteFile(filepath.Join(dir, ".vbroken", f), []byte("garbage"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapLink(t, dir, ".vbroken")
+	if err := w.Reload(); err == nil {
+		t.Fatal("broken material reloaded without error")
+	}
+	if serialOf(w).Cmp(second.Cert.SerialNumber) != 0 {
+		t.Fatal("broken reload replaced the last good material")
+	}
+
+	// Another service's material in this directory is refused.
+	other := publishNew(t, ca, certs, "litellm", time.Hour, t0)
+	_ = other
+	if err := os.Symlink(filepath.Join("..", "litellm", mustReadlink(t, filepath.Join(certs, "litellm"))), filepath.Join(dir, ".vother")); err != nil {
+		t.Fatal(err)
+	}
+	swapLink(t, dir, ".vother")
+	if err := w.Reload(); err == nil || serialOf(w).Cmp(second.Cert.SerialNumber) != 0 {
+		t.Fatalf("identity change accepted: %v", err)
+	}
+}
+
+func swapLink(t *testing.T, dir, target string) {
+	t.Helper()
+	tmp := filepath.Join(dir, "link.tmp")
+	if err := os.Symlink(target, tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(dir, CurrentLink)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustReadlink(t *testing.T, dir string) string {
+	t.Helper()
+	target, err := os.Readlink(filepath.Join(dir, CurrentLink))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func TestWatcherNeedsMaterialAtStart(t *testing.T) {
+	if _, err := NewWatcher(t.TempDir(), discard, nil); err == nil {
+		t.Fatal("watcher started without material")
+	}
+}
+
+// TestWatcherReloadsNearExpiry: a handshake that finds the cached leaf
+// within a minute of expiry reloads at once instead of waiting for the poll,
+// at most once per second.
+func TestWatcherReloadsNearExpiry(t *testing.T) {
+	ca, _ := newTestCA(t)
+	certs := t.TempDir()
+	first := publishNew(t, ca, certs, "caddy", time.Hour, t0)
+	clock := &fakeClock{t: t0}
+	w, err := NewWatcher(filepath.Join(certs, "caddy"), discard, clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := publishNew(t, ca, certs, "caddy", time.Hour, t0.Add(30*time.Minute))
+	if serialOf(w).Cmp(first.Cert.SerialNumber) != 0 {
+		t.Fatal("reloaded long before expiry")
+	}
+	clock.set(first.Cert.NotAfter.Add(-30 * time.Second))
+	if serialOf(w).Cmp(second.Cert.SerialNumber) != 0 {
+		t.Fatal("no reload within a minute of expiry")
+	}
+	third := publishNew(t, ca, certs, "caddy", time.Hour, t0.Add(31*time.Minute))
+	clock.set(second.Cert.NotAfter.Add(-30 * time.Second))
+	if serialOf(w).Cmp(third.Cert.SerialNumber) != 0 {
+		t.Fatal("no reload near the second expiry")
+	}
+	fourth := publishNew(t, ca, certs, "caddy", time.Hour, t0.Add(32*time.Minute))
+	clock.set(second.Cert.NotAfter.Add(-29500 * time.Millisecond))
+	if serialOf(w).Cmp(fourth.Cert.SerialNumber) == 0 {
+		t.Fatal("reload attempts are not throttled")
+	}
+}
+
+func TestWatcherRunPolls(t *testing.T) {
+	ca, _ := newTestCA(t)
+	certs := t.TempDir()
+	publishNew(t, ca, certs, "caddy", time.Hour, t0)
+	w, err := NewWatcher(filepath.Join(certs, "caddy"), discard, func() time.Time { return t0 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Run(ctx, 10*time.Millisecond); close(done) }()
+	defer func() { cancel(); <-done }()
+	next := publishNew(t, ca, certs, "caddy", time.Hour, t0)
+	deadline := time.Now().Add(5 * time.Second)
+	for serialOf(w).Cmp(next.Cert.SerialNumber) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("poll did not pick up the new material")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
