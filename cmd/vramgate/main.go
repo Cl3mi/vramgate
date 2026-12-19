@@ -28,6 +28,7 @@ commands:
   models deactivate  stop serving models and unload them (--all: every model)
   models swap        point an alias at another model: swap <alias> <from> <to>
   models standby     put idle models to sleep (vLLM sleep mode); a request wakes them
+  litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   version            print the version
 
 Run "vramgate <command> -h" for the flags of a command.
@@ -112,6 +113,8 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 		case "standby":
 			return cmdModelsStandby(ctx, args[2:], out)
 		}
+	case "litellm-config":
+		return cmdLiteLLMConfig(args[1:], out)
 	case "version":
 		fmt.Fprintln(out, version)
 		return nil

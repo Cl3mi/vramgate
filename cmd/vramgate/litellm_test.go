@@ -1,0 +1,236 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// litellmCatalog has one model per modality, aliases that sort differently
+// from the model order, and a target with its own timeouts.
+const litellmCatalog = `
+version: 1
+aliases:
+  zz-chat: chat-b
+  asr: whisper
+models:
+  - id: chat-b
+    modality: chat
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-b, revision: 0000000000000000000000000000000000000000, include: [b.gguf]}
+    vram_estimate_mib: 1024
+    load_timeout: 1m
+    queue_timeout: 90s
+    request_timeout: 2m
+  - id: ocr-a
+    modality: ocr
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/ocr-a, revision: 0000000000000000000000000000000000000000, include: [a.gguf, mmproj-a.gguf]}
+    vram_estimate_mib: 1024
+  - id: embed-a
+    modality: embed
+    runtime: tei
+    image: example.org/tei@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/embed-a, revision: 0000000000000000000000000000000000000000}
+    vram_estimate_mib: 512
+  - id: rerank-a
+    modality: rerank
+    runtime: tei
+    image: example.org/tei@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/rerank-a, revision: 0000000000000000000000000000000000000000}
+    vram_estimate_mib: 512
+  - id: whisper
+    modality: asr
+    runtime: speaches
+    image: example.org/speaches@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/whisper, revision: 0000000000000000000000000000000000000000, include: [README.md, model.bin]}
+    vram_estimate_mib: 512
+    load_timeout: 30s
+    queue_timeout: 1m
+    request_timeout: 1.5s
+`
+
+// renderedConfig is the part of LiteLLM's config the tests look at.
+type renderedConfig struct {
+	ModelList []struct {
+		ModelName     string `yaml:"model_name"`
+		LiteLLMParams struct {
+			Model         string `yaml:"model"`
+			APIBase       string `yaml:"api_base"`
+			APIKey        string `yaml:"api_key"`
+			Timeout       int    `yaml:"timeout"`
+			StreamTimeout int    `yaml:"stream_timeout"`
+		} `yaml:"litellm_params"`
+		ModelInfo struct {
+			Mode string `yaml:"mode"`
+		} `yaml:"model_info"`
+	} `yaml:"model_list"`
+	LiteLLMSettings map[string]any `yaml:"litellm_settings"`
+	RouterSettings  map[string]any `yaml:"router_settings"`
+	GeneralSettings map[string]any `yaml:"general_settings"`
+}
+
+func renderLiteLLM(t *testing.T, catalogYAML string, extra ...string) (string, error) {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "catalog.yaml")
+	if err := os.WriteFile(p, []byte(catalogYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := run(context.Background(), func() {}, append([]string{"litellm-config", "--catalog", p}, extra...), &out, discard)
+	return out.String(), err
+}
+
+func TestLiteLLMConfigModelList(t *testing.T) {
+	out, err := renderLiteLLM(t, litellmCatalog, "--api-base", "http://gw:9000/v1")
+	if err != nil {
+		t.Fatalf("litellm-config: %v", err)
+	}
+	var cfg renderedConfig
+	if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatalf("output is not YAML: %v\n%s", err, out)
+	}
+	type entry struct {
+		model, mode string
+		timeout     int
+	}
+	want := map[string]entry{
+		"asr":      {"openai/asr", "audio_transcription", 62}, // 1m + 1.5s, rounded up
+		"zz-chat":  {"openai/zz-chat", "chat", 210},           // 90s + 2m
+		"chat-b":   {"openai/chat-b", "chat", 210},
+		"ocr-a":    {"openai/ocr-a", "chat", 960}, // defaults: 5m + 1m queue, 10m request
+		"embed-a":  {"openai/embed-a", "embedding", 960},
+		"rerank-a": {"hosted_vllm/rerank-a", "rerank", 960},
+		"whisper":  {"openai/whisper", "audio_transcription", 62},
+	}
+	var names []string
+	for _, e := range cfg.ModelList {
+		names = append(names, e.ModelName)
+		w, ok := want[e.ModelName]
+		p := e.LiteLLMParams
+		if !ok || p.Model != w.model || e.ModelInfo.Mode != w.mode || p.Timeout != w.timeout || p.StreamTimeout != w.timeout {
+			t.Errorf("%s: model %q mode %q timeout %d/%d, want %+v", e.ModelName, p.Model, e.ModelInfo.Mode, p.Timeout, p.StreamTimeout, w)
+		}
+		if p.APIBase != "http://gw:9000/v1" || p.APIKey != "none" {
+			t.Errorf("%s: api_base %q api_key %q", e.ModelName, p.APIBase, p.APIKey)
+		}
+	}
+	// Aliases sorted, then the models in catalog order.
+	if wantNames := []string{"asr", "zz-chat", "chat-b", "ocr-a", "embed-a", "rerank-a", "whisper"}; !slices.Equal(names, wantNames) {
+		t.Errorf("model names %v, want %v", names, wantNames)
+	}
+	// Rendering is deterministic.
+	again, err := renderLiteLLM(t, litellmCatalog, "--api-base", "http://gw:9000/v1")
+	if err != nil || again != out {
+		t.Errorf("second render differs (%v)", err)
+	}
+}
+
+func TestLiteLLMConfigFixedSettings(t *testing.T) {
+	out, err := renderLiteLLM(t, litellmCatalog)
+	if err != nil {
+		t.Fatalf("litellm-config: %v", err)
+	}
+	var cfg renderedConfig
+	if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.ModelList[0].LiteLLMParams.APIBase; got != "http://vramgate:8090/v1" {
+		t.Errorf("default api_base = %q", got)
+	}
+	checks := []struct {
+		section map[string]any
+		key     string
+		want    any
+	}{
+		{cfg.LiteLLMSettings, "num_retries", 0},
+		{cfg.LiteLLMSettings, "request_timeout", 3600},
+		{cfg.LiteLLMSettings, "turn_off_message_logging", true},
+		{cfg.LiteLLMSettings, "callbacks", []any{}},
+		{cfg.LiteLLMSettings, "drop_params", false},
+		{cfg.RouterSettings, "num_retries", 0},
+		{cfg.RouterSettings, "disable_cooldowns", true},
+		{cfg.GeneralSettings, "master_key", "os.environ/LITELLM_MASTER_KEY"},
+		{cfg.GeneralSettings, "database_url", "os.environ/DATABASE_URL"},
+		{cfg.GeneralSettings, "store_prompts_in_spend_logs", false},
+		{cfg.GeneralSettings, "disable_model_info_refresh", true},
+		{cfg.GeneralSettings, "background_health_checks", false},
+		{cfg.GeneralSettings, "forward_client_headers_to_llm_api", false},
+	}
+	for _, c := range checks {
+		got, ok := c.section[c.key]
+		if !ok || !equalYAML(got, c.want) {
+			t.Errorf("%s = %#v, want %#v", c.key, got, c.want)
+		}
+	}
+	if n := len(cfg.LiteLLMSettings) + len(cfg.RouterSettings) + len(cfg.GeneralSettings); n != len(checks) {
+		t.Errorf("%d settings rendered, want exactly the %d checked", n, len(checks))
+	}
+}
+
+// equalYAML compares a decoded YAML value with the wanted one; an empty
+// list decodes as []interface{}.
+func equalYAML(got, want any) bool {
+	if w, ok := want.([]any); ok {
+		g, ok := got.([]any)
+		return ok && len(g) == len(w)
+	}
+	return got == want
+}
+
+func TestLiteLLMConfigFlags(t *testing.T) {
+	for _, extra := range [][]string{
+		{"--api-base", ""},
+		{"--api-base", "vramgate:8090"},
+		{"--api-base", "ftp://vramgate/v1"},
+		{"--api-base", "http:///v1"},
+		{"--api-base", "http://vramgate:8090/v1?x=1"},
+		{"extra"},
+	} {
+		if _, err := renderLiteLLM(t, litellmCatalog, extra...); !errors.Is(err, errUsage) {
+			t.Errorf("%v: err = %v, want errUsage", extra, err)
+		}
+	}
+	if _, err := renderLiteLLM(t, "version: 2\n"); err == nil || errors.Is(err, errUsage) {
+		t.Errorf("invalid catalog: err = %v, want a catalog error", err)
+	}
+}
+
+// TestLiteLLMConfigShippedFilesAreCurrent fails when a catalog changed and
+// its rendered LiteLLM config in deploy/compose/litellm/ was not updated.
+func TestLiteLLMConfigShippedFilesAreCurrent(t *testing.T) {
+	for _, name := range []string{"dev", "prod"} {
+		var out bytes.Buffer
+		cat := filepath.Join("..", "..", "catalog", name+".yaml")
+		if err := run(context.Background(), func() {}, []string{"litellm-config", "--catalog", cat}, &out, discard); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		shipped, err := os.ReadFile(filepath.Join("..", "..", "deploy", "compose", "litellm", name+".yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(shipped, out.Bytes()) {
+			t.Errorf("deploy/compose/litellm/%s.yaml is stale; re-render it with:\n"+
+				"  go run ./cmd/vramgate litellm-config --catalog catalog/%[1]s.yaml > deploy/compose/litellm/%[1]s.yaml", name)
+		}
+	}
+}
+
+func TestLiteLLMConfigHeader(t *testing.T) {
+	out, err := renderLiteLLM(t, litellmCatalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out, "# Generated by vramgate litellm-config") {
+		t.Errorf("output starts with %q, want the generated-file header", strings.SplitN(out, "\n", 2)[0])
+	}
+}
