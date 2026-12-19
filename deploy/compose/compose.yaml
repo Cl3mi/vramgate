@@ -252,9 +252,10 @@ services:
     secrets: [ca_passphrase]
     networks: [control, runtime, docker-api]
     healthcheck:
-      # The health listener (127.0.0.1:8091); the API listener needs a
-      # client certificate.
-      test: ["CMD", "/vramgate", "healthcheck"]
+      # The aggregate status on the health listener (127.0.0.1:8091): 503
+      # while failing (a leaf expired or never issued, the intermediate
+      # expired). The API listener needs a client certificate.
+      test: ["CMD", "/vramgate", "healthcheck", "--url", "http://127.0.0.1:8091/readyz"]
       interval: 10s
       timeout: 5s
       retries: 3
