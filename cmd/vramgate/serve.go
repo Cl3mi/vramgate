@@ -189,7 +189,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		// No WriteTimeout: responses stream for as long as the model generates;
 		// per-model request timeouts bound them instead.
 	}
-	adminSrv := admin.NewServer(mgr, log)
+	adminSrv := admin.NewServer(mgr, nil, log)
 	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ln) }()
 	go func() { errc <- adminSrv.Serve(adminLn) }()

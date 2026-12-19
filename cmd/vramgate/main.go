@@ -32,6 +32,7 @@ commands:
   ca status          show the CA certificates; exit 1 if the intermediate has < 30 days left
   ca renew-intermediate  issue a new intermediate CA (needs the root key)
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
+  health             show the gateway's aggregate health; exit 0 ok, 1 degraded, 2 failing
   healthcheck        exit 0 if the gateway answers /healthz (container healthcheck)
   version            print the version
 
@@ -68,21 +69,50 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	err := run(ctx, stop, os.Args[1:], os.Stdout, log)
 	stop()
+	var ee *exitError
 	switch {
-	case err == nil, errors.Is(err, flag.ErrHelp):
-	case errors.Is(err, errReported):
-		os.Exit(2)
-	case errors.Is(err, errUsage):
-		if err == errUsage { //nolint:errorlint // bare sentinel: no message of its own
-			fmt.Fprint(os.Stderr, usage)
-		} else {
-			fmt.Fprintln(os.Stderr, "vramgate:", err)
+	case err == nil, errors.Is(err, flag.ErrHelp), errors.Is(err, errReported):
+	case errors.As(err, &ee):
+		if ee.err != nil {
+			fmt.Fprintln(os.Stderr, "vramgate:", ee.err)
 		}
-		os.Exit(2)
+	case err == errUsage: //nolint:errorlint // bare sentinel: no message of its own
+		fmt.Fprint(os.Stderr, usage)
 	default:
 		fmt.Fprintln(os.Stderr, "vramgate:", err)
-		os.Exit(1)
 	}
+	os.Exit(exitCode(err))
+}
+
+// exitError ends the process with a specific status (`vramgate health`),
+// printing err if there is one.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
+
+func (e *exitError) Unwrap() error { return e.err }
+
+// exitCode maps the result of run to the process exit status: 2 for usage
+// errors, 1 for other failures, or an exitError's own code.
+func exitCode(err error) int {
+	var ee *exitError
+	switch {
+	case err == nil, errors.Is(err, flag.ErrHelp):
+		return 0
+	case errors.As(err, &ee):
+		return ee.code
+	case errors.Is(err, errReported), errors.Is(err, errUsage):
+		return 2
+	}
+	return 1
 }
 
 // run executes one command. stop releases the signal handler so that a second
@@ -124,6 +154,8 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 		return cmdCA(ctx, args[1], args[2:], out)
 	case "litellm-config":
 		return cmdLiteLLMConfig(args[1:], out)
+	case "health":
+		return cmdHealth(ctx, args[1:], out)
 	case "healthcheck":
 		return cmdHealthcheck(ctx, args[1:])
 	case "version":

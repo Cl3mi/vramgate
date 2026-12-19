@@ -57,7 +57,7 @@ func adminServer(t *testing.T) (*fakeController, string) {
 		t.Fatal(err)
 	}
 	fc := &fakeController{}
-	srv := admin.NewServer(fc, discard)
+	srv := admin.NewServer(fc, nil, discard)
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return fc, sock

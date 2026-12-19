@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Cl3mi/vramgate/internal/health"
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/state"
@@ -81,7 +82,7 @@ func serve(t *testing.T, c Controller) (*Client, *syncBuffer, string) {
 		t.Fatal(err)
 	}
 	logs := &syncBuffer{}
-	srv := NewServer(c, slog.New(slog.NewJSONHandler(logs, nil)))
+	srv := NewServer(c, nil, slog.New(slog.NewJSONHandler(logs, nil)))
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { _ = srv.Close() })
 	return NewClient(path), logs, path
@@ -259,5 +260,31 @@ func TestAdminCancelledCallAuditedAsPending(t *testing.T) {
 	_ = cl.Swap(context.Background(), "chat", "a", "b")
 	if !strings.Contains(logs.String(), `"result":"pending"`) || strings.Contains(logs.String(), `"result":"error"`) {
 		t.Fatalf("logs: %s", logs.String())
+	}
+}
+
+type fakeHealth health.Report
+
+func (f fakeHealth) Health() health.Report { return health.Report(f) }
+
+func TestHealth(t *testing.T) {
+	ctx := context.Background()
+	cl, _, _ := serve(t, &fakeController{})
+	if r, err := cl.Health(ctx); err != nil || r.Status != health.OK {
+		t.Fatalf("no health source: %+v, %v; want ok", r, err)
+	}
+
+	path := filepath.Join(t.TempDir(), "admin.sock")
+	ln, err := Listen(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := health.Report{Status: health.Degraded, Reasons: []string{"mTLS is permissive"}, MTLS: "permissive"}
+	srv := NewServer(&fakeController{}, fakeHealth(want), slog.New(slog.DiscardHandler))
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	r, err := NewClient(path).Health(ctx)
+	if err != nil || r.Status != want.Status || r.MTLS != want.MTLS || len(r.Reasons) != 1 {
+		t.Fatalf("Health = %+v, %v; want %+v", r, err, want)
 	}
 }

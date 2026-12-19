@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"syscall"
 
+	"github.com/Cl3mi/vramgate/internal/health"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/state"
 )
@@ -98,6 +99,13 @@ func (c *Client) Status(ctx context.Context) (scheduler.Snapshot, error) {
 	var s scheduler.Snapshot
 	err := c.do(ctx, http.MethodGet, "/v1/status", nil, &s)
 	return s, err
+}
+
+// Health returns the aggregate health of the server.
+func (c *Client) Health(ctx context.Context) (health.Report, error) {
+	var r health.Report
+	err := c.do(ctx, http.MethodGet, "/v1/health", nil, &r)
+	return r, err
 }
 
 // Activate pins a model or makes it on-demand.

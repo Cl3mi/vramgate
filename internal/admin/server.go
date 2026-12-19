@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/audit"
+	"github.com/Cl3mi/vramgate/internal/health"
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/state"
@@ -30,6 +31,13 @@ type Controller interface {
 	Deactivate(ctx context.Context, id string) error
 	Swap(ctx context.Context, alias, from, to string) error
 	Standby(ctx context.Context, id string) error
+}
+
+// HealthSource computes the aggregate health that GET /v1/health reports.
+// It is separate from Controller: health spans more than the scheduler
+// (certificates, mTLS mode).
+type HealthSource interface {
+	Health() health.Report
 }
 
 // Listen creates the admin socket at path with mode 0660. A stale socket
@@ -71,10 +79,11 @@ const maxBody = 4 << 10
 
 type uidKey struct{}
 
-// NewServer returns the HTTP server for the admin socket.
-func NewServer(c Controller, log *slog.Logger) *http.Server {
+// NewServer returns the HTTP server for the admin socket. A nil h reports
+// health ok.
+func NewServer(c Controller, h HealthSource, log *slog.Logger) *http.Server {
 	return &http.Server{
-		Handler:           newHandler(c, log),
+		Handler:           newHandler(c, h, log),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -105,8 +114,15 @@ type errorBody struct {
 	Error string `json:"error"`
 }
 
-func newHandler(c Controller, log *slog.Logger) http.Handler {
+func newHandler(c Controller, h HealthSource, log *slog.Logger) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
+		r := health.Report{Status: health.OK}
+		if h != nil {
+			r = h.Health()
+		}
+		writeJSON(w, http.StatusOK, r)
+	})
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, c.Status())
 	})
