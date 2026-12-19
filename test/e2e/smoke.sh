@@ -160,7 +160,9 @@ jq -n --arg img "data:image/png;base64,$(base64 -w0 "$PNG")" '{model: "ocr", max
 answer=$(curl -fsS --max-time 600 "http://$ADDR/v1/chat/completions" -H 'Content-Type: application/json' \
   --data-binary "@$DATA/smoke-ocr.json" | jq -r '.choices[0].message.content')
 echo "OCR answer: $answer"
-if ! grep -qi VRAMGATE <<<"$answer" || ! grep -q 4711 <<<"$answer"; then
+# The VL model may vary case and spacing ("V RAMGATE"): compare without them.
+flat=$(tr -d '[:space:]' <<<"$answer")
+if ! grep -qi VRAMGATE <<<"$flat" || ! grep -q 4711 <<<"$flat"; then
   echo "OCR answer lacks VRAMGATE or 4711" >&2
   exit 1
 fi

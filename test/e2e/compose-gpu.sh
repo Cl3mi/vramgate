@@ -222,7 +222,9 @@ jq -n --arg img "data:image/png;base64,$(base64 -w0 "$PNG")" '{model: "ocr", max
   {type: "image_url", image_url: {url: $img}}]}]}' >"$TMP/ocr.json"
 answer=$(edge /v1/chat/completions -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json" | jq -r '.choices[0].message.content')
 echo "OCR answer: $answer"
-grep -qi VRAMGATE <<<"$answer" && grep -q 4711 <<<"$answer" || fail "OCR answer lacks VRAMGATE or 4711"
+# The VL model may vary case and spacing ("V RAMGATE"): compare without them.
+flat=$(tr -d '[:space:]' <<<"$answer")
+grep -qi VRAMGATE <<<"$flat" && grep -q 4711 <<<"$flat" || fail "OCR answer lacks VRAMGATE or 4711"
 
 check "full stop"
 admin status
