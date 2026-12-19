@@ -4,7 +4,7 @@ model_list:
   - model_name: asr
     litellm_params:
       model: openai/asr
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -13,7 +13,7 @@ model_list:
   - model_name: chat
     litellm_params:
       model: openai/chat
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -22,7 +22,7 @@ model_list:
   - model_name: embed
     litellm_params:
       model: openai/embed
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -31,7 +31,7 @@ model_list:
   - model_name: ocr
     litellm_params:
       model: openai/ocr
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -40,7 +40,7 @@ model_list:
   - model_name: rerank
     litellm_params:
       model: hosted_vllm/rerank
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -49,7 +49,7 @@ model_list:
   - model_name: qwen2.5-0.5b-instruct
     litellm_params:
       model: openai/qwen2.5-0.5b-instruct
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -58,7 +58,7 @@ model_list:
   - model_name: qwen2.5-1.5b-instruct
     litellm_params:
       model: openai/qwen2.5-1.5b-instruct
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -67,7 +67,7 @@ model_list:
   - model_name: bge-small-en-v1.5
     litellm_params:
       model: openai/bge-small-en-v1.5
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -76,7 +76,7 @@ model_list:
   - model_name: ms-marco-minilm-l6-v2
     litellm_params:
       model: hosted_vllm/ms-marco-minilm-l6-v2
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -85,7 +85,7 @@ model_list:
   - model_name: whisper-small
     litellm_params:
       model: openai/whisper-small
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845
@@ -94,7 +94,7 @@ model_list:
   - model_name: qwen2.5-vl-3b-instruct
     litellm_params:
       model: openai/qwen2.5-vl-3b-instruct
-      api_base: http://vramgate:8090/v1
+      api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 845
       stream_timeout: 845

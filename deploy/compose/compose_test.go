@@ -76,7 +76,9 @@ var serviceKeys = map[string]bool{
 
 // exceptions are the keys that only one service may set, each with its only
 // allowed value (design §6.4): vramgate needs the host PID namespace and the
-// GPU for nvidia-smi, docker-proxy the group of the Docker socket.
+// GPU for nvidia-smi, docker-proxy the group of the Docker socket; each mTLS
+// sidecar joins the network namespace of the one service it serves (design
+// §6.2), and the ca tool has no network.
 var exceptions = map[string]map[string]any{
 	"vramgate": {
 		"pid":     "host",
@@ -85,6 +87,9 @@ var exceptions = map[string]map[string]any{
 	"docker-proxy": {
 		"group_add": []any{"${DOCKER_GID:?set DOCKER_GID in .env}"},
 	},
+	"caddy-sidecar":   {"network_mode": "service:caddy"},
+	"litellm-sidecar": {"network_mode": "service:litellm"},
+	"ca":              {"network_mode": "none"},
 }
 
 // policyViolations checks the container policy of every service in a
@@ -183,13 +188,18 @@ func TestNetworks(t *testing.T) {
 	if !maps.Equal(f.Networks, want) {
 		t.Errorf("networks %+v, want %+v", f.Networks, want)
 	}
+	// The sidecars share the network namespace of caddy and litellm, the ca
+	// tool has none (network_mode, checked by the policy).
 	members := map[string][]string{
-		"caddy":        {"edge", "control"},
-		"litellm":      {"control"},
-		"postgres":     {"control"},
-		"vramgate":     {"control", "runtime", "docker-api"},
-		"docker-proxy": {"docker-api"},
-		"pull":         {"egress"},
+		"caddy":           {"edge", "control"},
+		"caddy-sidecar":   nil,
+		"litellm":         {"control"},
+		"litellm-sidecar": nil,
+		"postgres":        {"control"},
+		"vramgate":        {"control", "runtime", "docker-api"},
+		"docker-proxy":    {"docker-api"},
+		"pull":            {"egress"},
+		"ca":              nil,
 	}
 	if got := slices.Sorted(maps.Keys(f.Services)); !slices.Equal(got, slices.Sorted(maps.Keys(members))) {
 		t.Fatalf("services %v, want %v", got, slices.Sorted(maps.Keys(members)))
@@ -215,5 +225,52 @@ func TestOnlyCaddyPublishesPorts(t *testing.T) {
 	want := []string{"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"}
 	if got := f.Services["caddy"].Ports; !slices.Equal(got, want) {
 		t.Errorf("caddy ports %v, want %v (the admin listener on loopback only)", got, want)
+	}
+}
+
+// TestMTLSWiring pins the mTLS of design §6.2: vramgate requires client
+// certificates and issues the sidecars' leaves; each sidecar runs as
+// vramgate's user (the owner of the 0640 key files) and mounts only its own
+// certificate directory, read-only.
+func TestMTLSWiring(t *testing.T) {
+	data, err := os.ReadFile("compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := parse(t, data)
+	var raw struct {
+		Services map[string]map[string]any `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	vg := f.Services["vramgate"]
+	for _, flag := range []string{"--mtls=required", "--mtls-issue=caddy,litellm", "--mtls-allow=litellm,prometheus"} {
+		if !slices.Contains(vg.Command, flag) {
+			t.Errorf("vramgate command lacks %s", flag)
+		}
+	}
+	for _, svc := range []string{"caddy", "litellm"} {
+		name := svc + "-sidecar"
+		s := f.Services[name]
+		if s.Image != localImage || s.User != vg.User {
+			t.Errorf("%s: image %q user %q, want vramgate's %q %q", name, s.Image, s.User, localImage, vg.User)
+		}
+		if len(s.Command) == 0 || s.Command[0] != "sidecar" || !slices.Contains(s.Command, "--certs=/certs") {
+			t.Errorf("%s: command %v, want sidecar --certs=/certs ...", name, s.Command)
+		}
+		volumes, _ := raw.Services[name]["volumes"].([]any)
+		want := "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/" + svc
+		if len(volumes) != 1 {
+			t.Errorf("%s: volumes %v, want only %s", name, volumes, want)
+			continue
+		}
+		if source, readOnly := mount(volumes[0]); source != want || !readOnly {
+			t.Errorf("%s: volume %v, want %s read-only", name, volumes[0], want)
+		}
+	}
+	// The sidecar is the only way in: LiteLLM listens on its loopback.
+	if c := f.Services["litellm"].Command; !slices.Contains(c, "--host") || slices.Index(c, "--host") == len(c)-1 || c[slices.Index(c, "--host")+1] != "127.0.0.1" {
+		t.Errorf("litellm command %v, want --host 127.0.0.1", c)
 	}
 }

@@ -3,6 +3,12 @@
 # the model runtimes through a socket proxy. Setup: README.md next to this
 # file; settings: .env (see .env.example).
 #
+# Every hop behind the edge is mutual TLS (design §6.2): the orchestrator
+# serves its API with mTLS and issues the leaf certificates of caddy and
+# litellm into $VRAMGATE_DATA/certs; a vramgate sidecar in the network
+# namespace of each of the two terminates and originates mTLS for it, so
+# Caddy and LiteLLM speak plain HTTP on their own loopback only.
+#
 # Every service runs as a non-root user on a read-only root filesystem with
 # all capabilities dropped (checked by compose_test.go). Bind mounts use the
 # long syntax with create_host_path: false, so a missing file fails the start
@@ -36,7 +42,41 @@ services:
       - "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"
     networks: [edge, control]
     depends_on:
-      litellm:
+      litellm-sidecar:
+        condition: service_healthy
+
+  # Caddy's mTLS client: Caddy proxies to 127.0.0.1:14000 in its own network
+  # namespace; the sidecar forwards over mTLS to the litellm sidecar and
+  # accepts only the identity litellm.
+  caddy-sidecar:
+    image: ${VRAMGATE_IMAGE:-vramgate:local}
+    restart: unless-stopped
+    network_mode: service:caddy
+    # The owner of the certificate files (0640, published by vramgate).
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    stop_grace_period: 35s
+    command:
+      - sidecar
+      - --certs=/certs
+      - --client=127.0.0.1:14000=litellm:4443:litellm
+    volumes:
+      # Only its own directory, written by vramgate (it must exist before the
+      # first start: README.md, Setup).
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/caddy", target: /certs, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: ["CMD", "/vramgate", "healthcheck", "--url", "http://127.0.0.1:9901/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      # vramgate is healthy only after it has issued the certificates.
+      vramgate:
         condition: service_healthy
 
   litellm:
@@ -54,7 +94,9 @@ services:
     # them from the secret files.
     entrypoint: ["/bin/sh", "/etc/litellm/entrypoint.sh"]
     # One worker: rate-limit counters are kept in memory per process.
-    command: ["--config", "/etc/litellm/config.yaml", "--port", "4000", "--num_workers", "1"]
+    # Loopback only: the control network reaches LiteLLM through the mTLS
+    # listener of its sidecar (:4443).
+    command: ["--config", "/etc/litellm/config.yaml", "--host", "127.0.0.1", "--port", "4000", "--num_workers", "1"]
     environment:
       LITELLM_LOCAL_MODEL_COST_MAP: "True"
       LITELLM_TELEMETRY_DISABLED: "true"
@@ -74,6 +116,39 @@ services:
       start_period: 120s
     depends_on:
       postgres:
+        condition: service_healthy
+
+  # LiteLLM's mTLS server and client: :4443 accepts only caddy and forwards
+  # to LiteLLM on 127.0.0.1:4000; LiteLLM's api_base 127.0.0.1:18090 goes
+  # over mTLS to vramgate:8090, which must present the identity vramgate.
+  litellm-sidecar:
+    image: ${VRAMGATE_IMAGE:-vramgate:local}
+    restart: unless-stopped
+    network_mode: service:litellm
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    stop_grace_period: 35s
+    command:
+      - sidecar
+      - --certs=/certs
+      - --server=0.0.0.0:4443=127.0.0.1:4000:caddy
+      - --client=127.0.0.1:18090=vramgate:8090:vramgate
+    volumes:
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/litellm", target: /certs, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: ["CMD", "/vramgate", "healthcheck", "--url", "http://127.0.0.1:9901/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      litellm:
+        condition: service_healthy
+      vramgate:
         condition: service_healthy
 
   postgres:
@@ -131,6 +206,12 @@ services:
       - --docker-host=tcp://docker-proxy:2375
       - --runtime-network=vramgate-runtime
       - --instance=${VRAMGATE_INSTANCE:-compose}
+      # mTLS on --listen; plain /healthz and /readyz on 127.0.0.1:8091.
+      - --mtls=required
+      - --pki-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki
+      - --mtls-certs-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs
+      - --mtls-issue=caddy,litellm
+      - --mtls-allow=litellm,prometheus
     volumes:
       # The same path inside and outside: the Docker daemon resolves the
       # model mounts of runtime containers on the host.
@@ -138,8 +219,11 @@ services:
       # The admin socket, for the host CLI.
       - {type: bind, source: "${VRAMGATE_RUN:-/run/vramgate}", target: /run/vramgate, bind: {create_host_path: false}}
       - {type: bind, source: "${VRAMGATE_CATALOG:-../../catalog/prod.yaml}", target: /etc/vramgate/catalog.yaml, read_only: true, bind: {create_host_path: false}}
+    secrets: [ca_passphrase]
     networks: [control, runtime, docker-api]
     healthcheck:
+      # The health listener (127.0.0.1:8091); the API listener needs a
+      # client certificate.
       test: ["CMD", "/vramgate", "healthcheck"]
       interval: 10s
       timeout: 5s
@@ -204,6 +288,25 @@ services:
       - {type: bind, source: "${VRAMGATE_CATALOG:-../../catalog/prod.yaml}", target: /etc/vramgate/catalog.yaml, read_only: true, bind: {create_host_path: false}}
     networks: [egress]
 
+  # The CA, once (README.md, Setup): docker compose --profile tools run --rm ca
+  # Other subcommands: ... run --rm ca status --pki-dir=/pki (or
+  # renew-intermediate --pki-dir=/pki --passphrase-file=/run/secrets/ca_passphrase).
+  ca:
+    image: ${VRAMGATE_IMAGE:-vramgate:local}
+    profiles: [tools]
+    network_mode: none
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 50
+    mem_limit: 256m
+    entrypoint: [/vramgate, ca]
+    command: [init, --pki-dir=/pki, --passphrase-file=/run/secrets/ca_passphrase]
+    volumes:
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki", target: /pki, bind: {create_host_path: false}}
+    secrets: [ca_passphrase]
+
 networks:
   edge:
     name: vramgate-edge
@@ -224,6 +327,8 @@ secrets:
     file: ${VRAMGATE_SECRETS:-./secrets}/litellm_master_key
   postgres_password:
     file: ${VRAMGATE_SECRETS:-./secrets}/postgres_password
+  ca_passphrase:
+    file: ${VRAMGATE_SECRETS:-./secrets}/ca_passphrase
 
 volumes:
   pgdata:

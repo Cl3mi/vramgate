@@ -156,7 +156,8 @@ func TestLiteLLMConfigFixedSettings(t *testing.T) {
 	if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if got := cfg.ModelList[0].LiteLLMParams.APIBase; got != "http://vramgate:8090/v1" {
+	// The client route of the litellm sidecar (mTLS to vramgate:8090).
+	if got := cfg.ModelList[0].LiteLLMParams.APIBase; got != "http://127.0.0.1:18090/v1" {
 		t.Errorf("default api_base = %q", got)
 	}
 	checks := []struct {

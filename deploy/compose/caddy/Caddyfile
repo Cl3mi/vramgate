@@ -1,7 +1,9 @@
 # The TLS edge of the compose stack (design §6.1). Clients reach LiteLLM
 # only through the allowlisted routes of :8443; everything else is a 404 in
 # the OpenAI error format. :4001 is the admin listener (key API), published
-# on the host's loopback only and reached through an SSH tunnel.
+# on the host's loopback only and reached through an SSH tunnel. Both proxy
+# to 127.0.0.1:14000: the caddy sidecar in this network namespace, which
+# carries the requests over mTLS to LiteLLM (design §6.2).
 {
 	admin off
 	persist_config off
@@ -127,7 +129,7 @@
 		request_body {
 			max_size 10MB
 		}
-		reverse_proxy litellm:4000 {
+		reverse_proxy 127.0.0.1:14000 {
 			import upstream
 		}
 	}
@@ -135,12 +137,12 @@
 		request_body {
 			max_size 26MB
 		}
-		reverse_proxy litellm:4000 {
+		reverse_proxy 127.0.0.1:14000 {
 			import upstream
 		}
 	}
 	handle @models {
-		reverse_proxy litellm:4000 {
+		reverse_proxy 127.0.0.1:14000 {
 			import upstream
 		}
 	}
@@ -166,5 +168,5 @@
 # 127.0.0.1 only. LiteLLM checks the master key.
 :4001 {
 	import access_log
-	reverse_proxy litellm:4000
+	reverse_proxy 127.0.0.1:14000
 }

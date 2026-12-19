@@ -91,7 +91,9 @@ type generalSettings struct {
 func cmdLiteLLMConfig(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("litellm-config", flag.ContinueOnError)
 	catalogPath := fs.String("catalog", "catalog/dev.yaml", "model catalog file")
-	apiBase := fs.String("api-base", "http://vramgate:8090/v1", "the orchestrator's API as LiteLLM reaches it")
+	// The litellm sidecar's client route: plain HTTP on LiteLLM's loopback,
+	// mTLS from there to vramgate:8090.
+	apiBase := fs.String("api-base", "http://127.0.0.1:18090/v1", "the orchestrator's API as LiteLLM reaches it")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
