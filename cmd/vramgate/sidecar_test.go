@@ -47,6 +47,10 @@ func publishedCerts(t *testing.T, service string, ttl time.Duration) string {
 
 func TestSidecarFlags(t *testing.T) {
 	certs := publishedCerts(t, "litellm", time.Hour)
+	// Bounded: if a bad flag slipped through, the sidecar would run until
+	// the context ends and the case fails instead of hanging the package.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	for _, args := range [][]string{
 		{"--server", "0.0.0.0:4443=127.0.0.1:4000:caddy"}, // no --certs
 		{"--certs", certs}, // no route
@@ -57,12 +61,12 @@ func TestSidecarFlags(t *testing.T) {
 		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000:caddy", "--max-handshakes", "0"},
 		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000:caddy", "extra"},
 	} {
-		err := run(context.Background(), func() {}, append([]string{"sidecar"}, args...), &bytes.Buffer{}, discard)
+		err := run(ctx, func() {}, append([]string{"sidecar"}, args...), &bytes.Buffer{}, discard)
 		if exitCode(err) != 2 {
 			t.Errorf("%v: %v, want a usage error", args, err)
 		}
 	}
-	err := run(context.Background(), func() {}, []string{"sidecar", "--certs", t.TempDir(), "--server", "127.0.0.1:0=127.0.0.1:1:caddy"}, &bytes.Buffer{}, discard)
+	err := run(ctx, func() {}, []string{"sidecar", "--certs", t.TempDir(), "--server", "127.0.0.1:0=127.0.0.1:1:caddy"}, &bytes.Buffer{}, discard)
 	if err == nil || errors.Is(err, errUsage) {
 		t.Errorf("no certificates: %v, want a startup error", err)
 	}
