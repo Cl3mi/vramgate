@@ -127,7 +127,12 @@ func (s *stack) restart() {
 
 // chat sends a streamed chat request and returns the model that answered.
 func (s *stack) chat(model string) (string, int, error) {
-	resp, err := http.Post(s.front.URL+"/v1/chat/completions", "application/json",
+	return chatAt(http.DefaultClient, s.front.URL, model)
+}
+
+// chatAt sends a streamed chat request to the API at base with cl.
+func chatAt(cl *http.Client, base, model string) (string, int, error) {
+	resp, err := cl.Post(base+"/v1/chat/completions", "application/json",
 		strings.NewReader(fmt.Sprintf(`{"model":%q,"stream":true,"messages":[]}`, model)))
 	if err != nil {
 		return "", 0, err
