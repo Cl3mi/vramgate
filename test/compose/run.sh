@@ -4,8 +4,12 @@
 # throwaway registry on a free loopback port) and the test catalog, then
 # checks virtual keys, model allow-lists, rate limits, the edge allowlist and
 # header handling, the access log, network isolation, the socket proxy, mTLS
-# on every hop behind the edge (with leaves rotating under load) and that no
-# prompt is stored. Everything it starts is removed on exit, also on failure.
+# on Caddy → LiteLLM → orchestrator (with leaves rotating under load, and
+# new handshakes on every hop after the first leaves expired), that no
+# prompt is stored, and that Caddy and LiteLLM recover from a restart outside
+# compose. vramgate runs compose.yaml's own command; compose.test.yaml only
+# takes its GPU away. Everything it starts is removed on exit, also on
+# failure.
 #
 # Every run has its own id: the compose project, the networks, the runtime
 # label, the image tags, the registry and the published ports (free ports on
@@ -32,7 +36,7 @@ TMP=$(mktemp -d)
 chmod 0755 "$TMP"
 # Port 0: Docker picks free ports, read back after compose up.
 export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0
-export VRAMGATE_DATA=$TMP/data VRAMGATE_RUN=$TMP/run
+export VRAMGATE_DATA=$TMP/data VRAMGATE_RUN=$TMP/run VRAMGATE_CA_ROOT=$TMP/ca-root
 VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
 DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
@@ -41,8 +45,22 @@ export VRAMGATE_CATALOG=$TMP/catalog.yaml LITELLM_CONFIG=$TMP/litellm.yaml
 export VRAMGATE_TLS_DIR=$TMP/tls VRAMGATE_SECRETS=$TMP/secrets
 # Never vramgate:local: a deployed stack recreates its containers from it.
 export VRAMGATE_IMAGE=vramgate:test-$RUN_ID VRAMGATE_INSTANCE=composetest-$RUN_ID
-# The network names of compose.test.yaml.
-export VRAMGATE_TEST_ID=$RUN_ID
+# The network names of compose.test.yaml, and the runtime network's.
+export VRAMGATE_TEST_ID=$RUN_ID VRAMGATE_RUNTIME_NETWORK=vramgate-test-$RUN_ID-runtime
+# The variables of vramgate's command in compose.yaml: no GPU, a fixed VRAM
+# budget, fake runtimes without the GPU, leaves of one minute (renewed every
+# 40 s).
+export VRAMGATE_GPU=none VRAMGATE_VRAM_BUDGET_MIB=8192 VRAMGATE_RUNTIME_GPU=false VRAMGATE_LEAF_TTL=1m
+# An edge subnet of its own (10.231.X.0/24), not taken by another Docker
+# network or a route of this host.
+taken=$( (docker network ls -q | xargs -r docker network inspect -f '{{range .IPAM.Config}}{{.Subnet}} {{end}}'; ip -4 route 2>/dev/null || true) | tr ' ' '\n')
+EDGE_NET=
+for _ in $(seq 1 50); do
+  n=$((RANDOM % 256))
+  grep -q "^10\.231\.$n\." <<<"$taken" || { EDGE_NET=10.231.$n; break; }
+done
+[ -n "$EDGE_NET" ] || { echo "no free edge subnet in 10.231.0.0/16" >&2; exit 1; }
+export VRAMGATE_EDGE_SUBNET=$EDGE_NET.0/24 VRAMGATE_EDGE_IP=$EDGE_NET.10
 EDGE= ADMIN= # once compose up has published the ports
 PROMPT="vramgate-compose-test-prompt-$RUN_ID"
 CALL_ID="vramgate-compose-test-call-$RUN_ID"
@@ -110,8 +128,8 @@ digest=$(docker push "$FAKE" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\
 check "data directory, catalog, LiteLLM config, secrets, certificate, CA"
 mkdir -p "$VRAMGATE_DATA/models" "$VRAMGATE_RUN"
 # The bind-mount sources of the ca service and the sidecars (README.md, Setup).
-install -d -m 0700 "$VRAMGATE_DATA/pki"
-install -d -m 0750 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
+install -d -m 0700 "$VRAMGATE_DATA/pki" "$VRAMGATE_CA_ROOT"
+install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
 sed -e "s|127\.0\.0\.1:5000/|$REGISTRY_ADDR/|" -e "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
 go run ./test/compose/seed --catalog "$VRAMGATE_CATALOG" --store "$VRAMGATE_DATA/models"
 go build -o "$TMP/vramgate" ./cmd/vramgate
@@ -121,15 +139,16 @@ deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
 compose --profile tools run --rm -q ca >/dev/null
 [ -f "$VRAMGATE_DATA/pki/intermediate.key" ] || fail "ca init wrote no intermediate key"
+[ -f "$VRAMGATE_CA_ROOT/root.key" ] && [ ! -e "$VRAMGATE_DATA/pki/root.key" ] || fail "ca init did not keep the root key apart"
 
 check "compose up (project $PROJECT)"
 compose up -d --wait --wait-timeout 300 --quiet-pull
 
 check "admin listener is published on 127.0.0.1 only"
-admin_addr=$(compose port caddy 4001)
+admin_addr=$(compose port caddy-sidecar 4001)
 [[ $admin_addr == 127.0.0.1:* ]] || fail "caddy 4001 is published as $admin_addr"
 ADMIN=http://$admin_addr
-HTTPS_PORT=$(compose port caddy 8443 | sed 's/.*://')
+HTTPS_PORT=$(compose port caddy-sidecar 8443 | sed 's/.*://')
 EDGE=https://localhost:$HTTPS_PORT
 
 # key MODELS [extra JSON]: a virtual key for the models (JSON array).
@@ -144,13 +163,46 @@ KEY_CHAT=$(key '["chat"]')
 KEY_RPM=$(key '["chat"]' '{"rpm_limit":2}')
 KEY_LOAD=$(key '["chat"]')
 
+# tlsprobe ARGS...: test/compose/tlsprobe.py in a hardened throwaway
+# container (the LiteLLM image, for Python) on the control network (or
+# TLSPROBE_NET), with the root certificate at /ca.pem and only the
+# certificate directories the case needs (TLSPROBE_CERTS: service names,
+# mounted read-only at /certs/<name>; first-<name> is the kept first leaf).
+LITELLM_IMAGE=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q litellm)")
+tlsprobe() {
+  local mounts=(-v "$PWD/test/compose/tlsprobe.py:/tlsprobe.py:ro" -v "$VRAMGATE_DATA/pki/root.pem:/ca.pem:ro")
+  for svc in ${TLSPROBE_CERTS:-}; do
+    case $svc in
+    first-*) mounts+=(-v "$TMP/first/${svc#first-}:/certs/$svc:ro") ;;
+    *) mounts+=(-v "$VRAMGATE_DATA/certs/$svc:/certs/$svc:ro") ;;
+    esac
+  done
+  docker run --rm --network "vramgate-test-$RUN_ID-${TLSPROBE_NET:-control}" --user "$VRAMGATE_UID:$VRAMGATE_GID" --read-only --cap-drop ALL \
+    --security-opt no-new-privileges "${mounts[@]}" --entrypoint python3 "$LITELLM_IMAGE" /tlsprobe.py "$@"
+}
+
 # Continuous load through the whole chain while the other checks run: two
 # loops, each request on a new connection to the edge. Leaves live 1 min
-# (compose.test.yaml) and are renewed every 40 s; the check before teardown
+# (VRAMGATE_LEAF_TTL) and are renewed every 40 s; the check before teardown
 # requires a rotation during the load and no failed request.
 leaf_serial() { openssl x509 -noout -serial -in "$VRAMGATE_DATA/certs/litellm/current/cert.pem" | sed 's/^serial=//'; }
 LOAD_SERIAL=$(leaf_serial)
 LOAD_START=$(date +%s)
+# The first leaves of caddy and litellm, kept to check that they are refused
+# once expired (cert.pem holds the leaf first).
+for svc in caddy litellm; do
+  install -d -m 0700 "$TMP/first/$svc/current"
+  cp "$VRAMGATE_DATA/certs/$svc/current/cert.pem" "$VRAMGATE_DATA/certs/$svc/current/key.pem" "$TMP/first/$svc/current/"
+done
+# The first serial of vramgate's own leaf (it is not published), and the
+# positive control for the expiry check below: the kept first leaves are
+# accepted while they are valid.
+VRAMGATE_SERIAL=$(TLSPROBE_CERTS=litellm tlsprobe serial vramgate 8090 /certs/litellm)
+[[ $VRAMGATE_SERIAL =~ ^[0-9A-Fa-f]+$ ]] || fail "vramgate:8090 serial: $VRAMGATE_SERIAL"
+got=$(TLSPROBE_CERTS=first-litellm tlsprobe http vramgate 8090 /certs/first-litellm)
+[ "$got" = "HTTP/1.1 200 OK" ] || fail "vramgate:8090 with the first litellm certificate: $got"
+got=$(TLSPROBE_CERTS=first-caddy tlsprobe http litellm 4443 /certs/first-caddy)
+[ "$got" = "HTTP/1.1 401 Unauthorized" ] || fail "litellm:4443 with the first caddy certificate: $got"
 load_pids=()
 for i in 1 2; do
   (
@@ -348,42 +400,54 @@ for src in /etc "$STORE/../.." "$model_dir/../../.." "$STORE-evil" "$VRAMGATE_DA
 done
 docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter status=created | xargs -r docker rm -f >/dev/null
 
-# tlsprobe ARGS...: test/compose/tlsprobe.py in a hardened throwaway
-# container (the LiteLLM image, for Python) on the control network, with the
-# root certificate at /ca.pem and only the certificate directories the case
-# needs (TLSPROBE_CERTS: service names, mounted read-only at /certs/<name>).
-LITELLM_IMAGE=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q litellm)")
-tlsprobe() {
-  local mounts=(-v "$PWD/test/compose/tlsprobe.py:/tlsprobe.py:ro" -v "$VRAMGATE_DATA/pki/root.pem:/ca.pem:ro")
-  for svc in ${TLSPROBE_CERTS:-}; do mounts+=(-v "$VRAMGATE_DATA/certs/$svc:/certs/$svc:ro"); done
-  docker run --rm --network "vramgate-test-$RUN_ID-control" --user "$VRAMGATE_UID:$VRAMGATE_GID" --read-only --cap-drop ALL \
-    --security-opt no-new-privileges "${mounts[@]}" --entrypoint python3 "$LITELLM_IMAGE" /tlsprobe.py "$@"
-}
 
 check "mTLS: LiteLLM listens on its loopback only; the control network reaches its sidecar"
 got=$(tlsprobe tcp litellm 4000)
 [[ $got == error:* ]] || fail "litellm:4000 is reachable from the control network: $got"
 [ "$(tlsprobe tcp litellm 4443)" = open ] || fail "litellm:4443 (the sidecar) is not reachable from the control network"
 
-# refused WHAT OUTPUT: a refusal is the server's TLS alert, not any error
-# (an unreadable key file would be one too).
+check "edge: Caddy is unreachable from the control network, reachable on the edge network and the published ports"
+CADDY_CONTROL_IP=$(docker inspect -f "{{(index .NetworkSettings.Networks \"vramgate-test-$RUN_ID-control\").IPAddress}}" "$(compose ps -q caddy-sidecar)")
+[ -n "$CADDY_CONTROL_IP" ] || fail "the caddy sidecar has no address on the control network"
+# Refused, not timed out: the address answers, nothing listens there. The
+# loopback-only listeners of each namespace are refused the same way.
+for target in "$CADDY_CONTROL_IP 8443" "$CADDY_CONTROL_IP 4001" "$CADDY_CONTROL_IP 14000" "$CADDY_CONTROL_IP 9901" \
+  "litellm 18090" "litellm 9901" "vramgate 8091"; do
+  # shellcheck disable=SC2086 # host and port
+  got=$(tlsprobe tcp $target)
+  [[ $got == "error: ConnectionRefusedError"* ]] || fail "$target from the control network: $got, want connection refused"
+done
+for port in 8443 4001; do
+  [ "$(TLSPROBE_NET=edge tlsprobe tcp "$VRAMGATE_EDGE_IP" "$port")" = open ] || fail "$VRAMGATE_EDGE_IP:$port is not open on the edge network"
+done
+curl -fsS --max-time 30 -o /dev/null "$ADMIN/v1/models" -H "Authorization: Bearer $KEY" || fail "the published admin port does not answer"
+expect 200 "$(edge GET /v1/models "$KEY")" "the published HTTPS port"
+
+# refused WHAT ALERT OUTPUT: a refusal is the server's TLS alert ALERT, not
+# any error (an unreadable key file or an unknown CA would be one too).
 refused() {
-  [[ $2 == "error: SSLError"*ALERT* ]] || fail "$1: $2"
-  echo "$1: ${2#error: }"
+  [[ $3 == "error: SSLError"*"$2"* ]] || fail "$1: $3, want the alert $2"
+  echo "$1: ${3#error: }"
 }
 
 check "mTLS: vramgate:8090 refuses no certificate and the wrong identity, accepts litellm"
-refused "vramgate:8090 without a client certificate" "$(tlsprobe http vramgate 8090)"
-refused "vramgate:8090 with the caddy certificate" "$(TLSPROBE_CERTS=caddy tlsprobe http vramgate 8090 /certs/caddy)"
+refused "vramgate:8090 without a client certificate" CERTIFICATE_REQUIRED "$(tlsprobe http vramgate 8090)"
+refused "vramgate:8090 with the caddy certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=caddy tlsprobe http vramgate 8090 /certs/caddy)"
 got=$(TLSPROBE_CERTS=litellm tlsprobe http vramgate 8090 /certs/litellm)
 [ "$got" = "HTTP/1.1 200 OK" ] || fail "vramgate:8090 with the litellm certificate: $got"
 
 check "mTLS: the litellm sidecar refuses no certificate and the wrong identity"
-refused "litellm:4443 without a client certificate" "$(tlsprobe http litellm 4443)"
-refused "litellm:4443 with the litellm certificate" "$(TLSPROBE_CERTS=litellm tlsprobe http litellm 4443 /certs/litellm)"
+refused "litellm:4443 without a client certificate" CERTIFICATE_REQUIRED "$(tlsprobe http litellm 4443)"
+refused "litellm:4443 with the litellm certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=litellm tlsprobe http litellm 4443 /certs/litellm)"
 
 check "health: vramgate health through the admin socket is ok"
-"$TMP/vramgate" health --admin-socket "$VRAMGATE_RUN/admin.sock" || fail "vramgate health exited $?"
+# One-minute leaves are degraded 15 s before their renewal is overdue: a
+# renewal a few seconds late may show as degraded once.
+for i in 1 2 3 4 5; do
+  "$TMP/vramgate" health --admin-socket "$VRAMGATE_RUN/admin.sock" >"$TMP/health" 2>&1 && break
+  [ "$i" -lt 5 ] || fail "vramgate health is not ok: $(cat "$TMP/health")"
+  sleep 3
+done
 
 check "mTLS: leaves rotate under load without a failed request"
 # At least 70 s of load and a new litellm leaf since the load started, then
@@ -399,7 +463,39 @@ for _ in $(seq 1 30); do
   [ "${served^^}" = "$(leaf_serial)" ] && [ "${served^^}" != "$LOAD_SERIAL" ] && break
   sleep 1
 done
+# leaf_serial differs from LOAD_SERIAL here (the wait above), so served
+# matching it means the sidecar serves a rotated leaf.
 [ "${served^^}" = "$(leaf_serial)" ] || fail "the litellm sidecar presents serial $served, the current leaf is $(leaf_serial)"
+
+check "mTLS: after the first leaves expired, new handshakes on every hop use the rotated certificates"
+# Open connections outlive a rotation (TLS checks expiry at the handshake
+# only), so the load alone does not show it. Each check below opens a new
+# TCP connection and so a new handshake on its hop.
+expired=0
+for svc in caddy litellm; do
+  end=$(date -d "$(openssl x509 -noout -enddate -in "$TMP/first/$svc/current/cert.pem" | sed 's/^notAfter=//')" +%s)
+  [ "$end" -gt "$expired" ] && expired=$end
+done
+while [ "$(date +%s)" -le $((expired + 1)) ]; do sleep 1; done
+# LiteLLM's sidecar (client: its current litellm leaf) -> vramgate.
+compose exec -T litellm python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18090/v1/models', timeout=10)" ||
+  fail "litellm -> vramgate over a new connection failed"
+# Caddy's sidecar (client: its current caddy leaf) -> LiteLLM's sidecar
+# (server): LiteLLM answers 401 without a key, so the handshake passed.
+got=$(compose exec -T caddy wget -S -q -T 10 -O /dev/null http://127.0.0.1:14000/v1/models 2>&1 || true)
+grep -q 'HTTP/1.1 401' <<<"$got" || fail "caddy -> litellm over a new connection did not reach LiteLLM: $got"
+# The same hops directly, with the certificates on disk now.
+got=$(TLSPROBE_CERTS=caddy tlsprobe http litellm 4443 /certs/caddy)
+[ "$got" = "HTTP/1.1 401 Unauthorized" ] || fail "litellm:4443 with the current caddy certificate: $got"
+got=$(TLSPROBE_CERTS=litellm tlsprobe http vramgate 8090 /certs/litellm)
+[ "$got" = "HTTP/1.1 200 OK" ] || fail "vramgate:8090 with the current litellm certificate: $got"
+# vramgate rotated its own leaf as well.
+served=$(TLSPROBE_CERTS=litellm tlsprobe serial vramgate 8090 /certs/litellm)
+[[ $served =~ ^[0-9A-Fa-f]+$ ]] && [ "$served" != "$VRAMGATE_SERIAL" ] || fail "vramgate:8090 still presents its first leaf ($served)"
+# The first leaves, accepted before (the positive control at the start of
+# the load), are refused now that they expired.
+refused "litellm:4443 with the expired first caddy certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=first-caddy tlsprobe http litellm 4443 /certs/first-caddy)"
+refused "vramgate:8090 with the expired first litellm certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=first-litellm tlsprobe http vramgate 8090 /certs/first-litellm)"
 touch "$TMP/load.stop"
 wait "${load_pids[@]}"
 total=$(cat "$TMP/load.1" "$TMP/load.2" | wc -l)
@@ -433,5 +529,23 @@ stored=$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE $(
 compose exec -T postgres pg_dump -U litellm -d litellm --data-only >"$TMP/dump.sql"
 grep -q "$PROMPT" "$TMP/dump.sql" && fail "the prompt text is stored in the database"
 echo "$rows spend log rows, no prompt or response stored"
+
+check "restarts: Caddy and LiteLLM restarted outside compose rejoin their sidecars' namespaces"
+# docker restart, as the restart policy does after a crash or an OOM kill:
+# the component rejoins the namespace of its sidecar, which keeps running.
+started() { docker inspect -f '{{.State.StartedAt}}' "$(compose ps -q "$1")"; }
+sidecars_before="$(started caddy-sidecar) $(started litellm-sidecar)"
+for svc in litellm caddy; do
+  t0=$(date +%s)
+  docker restart -t 5 "$(compose ps -q "$svc")" >/dev/null
+  code=
+  while [ "$(date +%s)" -lt $((t0 + 150)) ]; do
+    code=$(edge GET /v1/models "$KEY" --max-time 5 2>/dev/null) && [ "$code" = 200 ] && break
+    sleep 2
+  done
+  [ "$code" = 200 ] || fail "the edge did not answer 200 within 150 s of restarting $svc (last status $code)"
+  echo "$svc restarted: the edge answers again after $(($(date +%s) - t0)) s"
+done
+[ "$(started caddy-sidecar) $(started litellm-sidecar)" = "$sidecars_before" ] || fail "a sidecar was restarted"
 
 echo "compose test: OK"
