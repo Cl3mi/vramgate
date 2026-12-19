@@ -1,0 +1,17 @@
+# Architecture decision records
+
+Each record states one decision that is expensive to reverse: the context, the decision, its consequences and the alternatives that were rejected. The design spec ([`docs/design/2026-12-17-vramgate-design.md`](../design/2026-12-17-vramgate-design.md)) describes the whole system; these records explain why it looks the way it does.
+
+A record is not edited once accepted. A decision that changes gets a new record that supersedes the old one, and the old one's status says so.
+
+| ADR | Decision | Status |
+|---|---|---|
+| [0001](0001-single-go-binary.md) | One static Go binary for every vramgate role | Accepted |
+| [0002](0002-litellm-for-the-api-product.md) | LiteLLM provides the API product (keys, limits, budgets) | Accepted |
+| [0003](0003-sidecar-mtls-with-file-distribution.md) | mTLS through sidecars, certificates distributed as files | Accepted |
+| [0004](0004-hand-written-metrics.md) | Prometheus metrics written by hand, without client_golang | Accepted |
+| [0005](0005-nvidia-smi-instead-of-nvml.md) | GPU figures from `nvidia-smi`, not NVML through cgo | Accepted |
+| [0006](0006-host-pid-namespace-for-learned-vram.md) | The orchestrator shares the host's PID namespace to learn VRAM use | Accepted |
+| [0007](0007-docker-socket-proxy-allowlist.md) | Docker access only through a socket proxy with an exact allowlist | Accepted |
+
+New records use the next number, the file name `NNNN-short-title.md`, and the same sections: Context, Decision, Consequences, Alternatives considered.
