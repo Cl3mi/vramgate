@@ -1,6 +1,7 @@
 package pki
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,12 +15,16 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
-// Files of a PKI directory. The certificates are public; the keys are
-// encrypted with the CA passphrase. The root key is needed only by
-// RenewIntermediate and may be moved off the box after InitCA.
+// Files of a PKI directory (the one the orchestrator reads) and of a root
+// key directory. The certificates are public. The intermediate key is
+// encrypted with the CA passphrase; the root key, with a passphrase of its
+// own, lives only in the root key directory (root.pem is copied there too),
+// which the orchestrator never mounts: a compromised orchestrator holds one
+// intermediate, not the root.
 const (
 	RootFile            = "root.pem"
 	RootKeyFile         = "root.key"
@@ -40,15 +45,29 @@ type CA struct {
 	key          *ecdsa.PrivateKey
 }
 
-// InitCA creates a root and an intermediate CA in dir. It refuses to touch a
-// directory that already holds any CA file.
-func InitCA(dir string, passphrase []byte, now time.Time) error {
-	if err := mkdirMode(dir, 0o700); err != nil {
-		return fmt.Errorf("pki dir: %w", err)
+// InitCA creates a root CA, whose key (encrypted with rootPass) goes to
+// rootDir, and an intermediate CA in dir (its key encrypted with pass).
+// rootDir must not be dir or lie inside it, and the two passphrases must
+// differ. It refuses to touch directories that already hold any CA file.
+func InitCA(dir, rootDir string, rootPass, pass []byte, now time.Time) error {
+	if err := checkRootDir(dir, rootDir); err != nil {
+		return err
 	}
-	for _, f := range []string{RootFile, RootKeyFile, IntermediateFile, IntermediateKeyFile} {
-		if _, err := os.Lstat(filepath.Join(dir, f)); !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("pki dir %s already holds %s; refusing to overwrite a CA", dir, f)
+	if len(rootPass) == 0 || len(pass) == 0 {
+		return errors.New("init CA: empty passphrase")
+	}
+	if bytes.Equal(rootPass, pass) {
+		return errors.New("init CA: the root key needs a passphrase of its own, not the CA passphrase the orchestrator holds")
+	}
+	for _, f := range []string{filepath.Join(dir, RootFile), filepath.Join(dir, RootKeyFile), filepath.Join(dir, IntermediateFile),
+		filepath.Join(dir, IntermediateKeyFile), filepath.Join(rootDir, RootFile), filepath.Join(rootDir, RootKeyFile)} {
+		if _, err := os.Lstat(f); !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s exists; refusing to overwrite a CA", f)
+		}
+	}
+	for _, d := range []string{dir, rootDir} {
+		if err := mkdirMode(d, 0o700); err != nil {
+			return fmt.Errorf("CA dir: %w", err)
 		}
 	}
 	rootKey, err := newKey()
@@ -64,7 +83,7 @@ func InitCA(dir string, passphrase []byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	encRoot, err := encryptKey(rootKey, passphrase)
+	encRoot, err := encryptKey(rootKey, rootPass)
 	if err != nil {
 		return err
 	}
@@ -72,26 +91,72 @@ func InitCA(dir string, passphrase []byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	encInter, err := encryptKey(interKey, passphrase)
+	encInter, err := encryptKey(interKey, pass)
 	if err != nil {
 		return err
 	}
 	// Keys first: a crash leaves no certificate without its key.
 	for _, f := range []struct {
-		name string
+		path string
 		data []byte
 		mode os.FileMode
 	}{
-		{RootKeyFile, encRoot, 0o600},
-		{IntermediateKeyFile, encInter, 0o600},
-		{RootFile, certPEM(root), 0o644},
-		{IntermediateFile, certPEM(inter), 0o644},
+		{filepath.Join(rootDir, RootKeyFile), encRoot, 0o600},
+		{filepath.Join(dir, IntermediateKeyFile), encInter, 0o600},
+		{filepath.Join(rootDir, RootFile), certPEM(root), 0o644},
+		{filepath.Join(dir, RootFile), certPEM(root), 0o644},
+		{filepath.Join(dir, IntermediateFile), certPEM(inter), 0o644},
 	} {
-		if err := writeNew(filepath.Join(dir, f.name), f.data, f.mode); err != nil {
+		if err := writeNew(f.path, f.data, f.mode); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// checkRootDir refuses a root key directory that is dir or lies inside it
+// (also through symbolic links): whoever reads dir would read the root key.
+func checkRootDir(dir, rootDir string) error {
+	if rootDir == "" {
+		return errors.New("no root key directory")
+	}
+	d, err := resolve(dir)
+	if err != nil {
+		return err
+	}
+	r, err := resolve(rootDir)
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(d, r); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("root key directory %s is inside the pki directory %s; keep the root key where the orchestrator cannot read it", rootDir, dir)
+	}
+	return nil
+}
+
+// resolve returns the absolute form of p with the symbolic links in its
+// existing part resolved.
+func resolve(p string) (string, error) {
+	p, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	rest := ""
+	for {
+		r, err := filepath.EvalSymlinks(p)
+		if err == nil {
+			return filepath.Join(r, rest), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(p)
+		if parent == p {
+			return filepath.Join(p, rest), nil
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+		p = parent
+	}
 }
 
 // LoadCA reads the root certificate and the intermediate certificate and key
@@ -128,8 +193,9 @@ const pendingSuffix = ".new"
 // fail to simulate a crash there.
 var renewStep = func(string) error { return nil }
 
-// RenewIntermediate replaces the intermediate CA with a new one (same root,
-// new key, a fresh year). It needs the root key. Leaves issued by the old
+// RenewIntermediate replaces the intermediate CA in dir with a new one (same
+// root, new key, a fresh year), signed with the root key from rootDir
+// (decrypted with rootPass); pass encrypts the new intermediate key. Leaves issued by the old
 // intermediate stay valid until they expire: consumers trust the root.
 //
 // The key and certificate cannot be replaced together, so a crash must
@@ -140,7 +206,10 @@ var renewStep = func(string) error { return nil }
 // the key is renamed into place (step "key"); a crash here leaves only
 // intermediate.pem.new, which belongs to the key in place: LoadCA (and so
 // the next serve or renewal) renames it into place. Last the certificate.
-func RenewIntermediate(dir string, passphrase []byte, now time.Time) error {
+func RenewIntermediate(dir, rootDir string, rootPass, passphrase []byte, now time.Time) error {
+	if err := checkRootDir(dir, rootDir); err != nil {
+		return err
+	}
 	keyPath, certPath := filepath.Join(dir, IntermediateKeyFile), filepath.Join(dir, IntermediateFile)
 	keyNew, certNew := keyPath+pendingSuffix, certPath+pendingSuffix
 	if _, err := os.Lstat(keyNew); !errors.Is(err, fs.ErrNotExist) {
@@ -157,12 +226,12 @@ func RenewIntermediate(dir string, passphrase []byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	rootKey, err := readKey(filepath.Join(dir, RootKeyFile), passphrase)
+	rootKey, err := readKey(filepath.Join(rootDir, RootKeyFile), rootPass)
 	if err != nil {
 		return err
 	}
 	if !rootKey.PublicKey.Equal(root.PublicKey) {
-		return fmt.Errorf("%s does not belong to %s", RootKeyFile, RootFile)
+		return fmt.Errorf("%s does not belong to %s", filepath.Join(rootDir, RootKeyFile), filepath.Join(dir, RootFile))
 	}
 	inter, key, err := newIntermediate(root, rootKey, now)
 	if err != nil {
@@ -220,14 +289,19 @@ func finishRenewal(dir string, key *ecdsa.PrivateKey) (*x509.Certificate, error)
 // CAStatus describes a PKI directory without decrypting anything.
 type CAStatus struct {
 	Root, Intermediate *x509.Certificate
-	RootKeyPresent     bool
+	// RootKey is where a root key file was found (the pki dir first, then
+	// the root key dir), or "".
+	RootKey string
+	// RootKeyInPKIDir: the orchestrator can read the root key.
+	RootKeyInPKIDir bool
 	// ChainErr is why the intermediate does not verify against the root at
 	// the inspection time (expired, wrong root, ...), or nil.
 	ChainErr error
 }
 
-// InspectCA reads the CA certificates in dir and verifies the chain at now.
-func InspectCA(dir string, now time.Time) (*CAStatus, error) {
+// InspectCA reads the CA certificates in dir and verifies the chain at now;
+// it looks for the root key in dir and, if not empty, rootDir.
+func InspectCA(dir, rootDir string, now time.Time) (*CAStatus, error) {
 	root, err := readCert(filepath.Join(dir, RootFile))
 	if err != nil {
 		return nil, err
@@ -237,13 +311,22 @@ func InspectCA(dir string, now time.Time) (*CAStatus, error) {
 		return nil, err
 	}
 	st := &CAStatus{Root: root, Intermediate: inter}
-	if _, err := os.Stat(filepath.Join(dir, RootKeyFile)); err == nil {
-		st.RootKeyPresent = true
+	switch {
+	case RootKeyInDir(dir):
+		st.RootKey, st.RootKeyInPKIDir = filepath.Join(dir, RootKeyFile), true
+	case rootDir != "" && RootKeyInDir(rootDir):
+		st.RootKey = filepath.Join(rootDir, RootKeyFile)
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
 	_, st.ChainErr = inter.Verify(x509.VerifyOptions{Roots: pool, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}})
 	return st, nil
+}
+
+// RootKeyInDir reports whether dir holds a root key file.
+func RootKeyInDir(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, RootKeyFile))
+	return err == nil
 }
 
 // roots returns a pool holding only the root.

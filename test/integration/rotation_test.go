@@ -63,7 +63,7 @@ func TestCertificateRotationUnderLoad(t *testing.T) {
 
 	// The PKI and the orchestrator's issuer.
 	pkiDir := filepath.Join(t.TempDir(), "pki")
-	if err := pki.InitCA(pkiDir, []byte("pw"), time.Now()); err != nil {
+	if err := pki.InitCA(pkiDir, filepath.Join(filepath.Dir(pkiDir), "root"), []byte("root pw"), []byte("pw"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	ca, err := pki.LoadCA(pkiDir, []byte("pw"))

@@ -94,6 +94,7 @@ func (f *mtlsFlags) certsDirFor(statePath string) string {
 type mtlsServer struct {
 	mode   pki.Mode
 	allow  []string
+	pkiDir string
 	issuer *pki.Issuer // nil when off
 }
 
@@ -108,7 +109,8 @@ func (f *mtlsFlags) setup(statePath string, log *slog.Logger) (*mtlsServer, erro
 	if err != nil {
 		return nil, err
 	}
-	ca, err := pki.LoadCA(f.pkiDirFor(statePath), pass)
+	m.pkiDir = f.pkiDirFor(statePath)
+	ca, err := pki.LoadCA(m.pkiDir, pass)
 	if err != nil {
 		return nil, fmt.Errorf("load CA (run vramgate ca init first): %w", err)
 	}
@@ -153,6 +155,10 @@ func (m *mtlsServer) Health() health.Report {
 	}
 	if m.issuer != nil {
 		m.issuer.Check(&r)
+	}
+	if m.pkiDir != "" && pki.RootKeyInDir(m.pkiDir) {
+		r.Degrade("the root CA key %s is in the pki dir, where the orchestrator can read it: move it off this machine (vramgate ca status)",
+			filepath.Join(m.pkiDir, pki.RootKeyFile))
 	}
 	return r
 }

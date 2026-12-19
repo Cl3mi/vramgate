@@ -93,7 +93,7 @@ type testPKI struct{ ca *pki.CA }
 func newTestPKI(t *testing.T) *testPKI {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "pki")
-	if err := pki.InitCA(dir, []byte("pw"), time.Now()); err != nil {
+	if err := pki.InitCA(dir, filepath.Join(filepath.Dir(dir), "root"), []byte("root pw"), []byte("pw"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	ca, err := pki.LoadCA(dir, []byte("pw"))

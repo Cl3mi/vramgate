@@ -28,9 +28,10 @@ commands:
   models deactivate  stop serving models and unload them (--all: every model)
   models swap        point an alias at another model: swap <alias> <from> <to>
   models standby     put idle models to sleep (vLLM sleep mode); a request wakes them
-  ca init            create the mTLS root and intermediate CA (--passphrase-file)
-  ca status          show the CA certificates; exit 1 if the intermediate has < 30 days left
-  ca renew-intermediate  issue a new intermediate CA (needs the root key)
+  ca init            create the mTLS root CA (key in --root-dir) and intermediate CA (in --pki-dir)
+  ca status          show the CA certificates and where the root key is; exit 1 if the
+                     intermediate has < 30 days left or the root key is in --pki-dir
+  ca renew-intermediate  issue a new intermediate CA (needs the root key from --root-dir)
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   health             show the gateway's aggregate health; exit 0 ok, 1 degraded, 2 failing
   sidecar            mTLS proxy for a component that cannot do mTLS (Caddy, LiteLLM)

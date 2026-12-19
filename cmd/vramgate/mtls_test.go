@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -72,7 +73,7 @@ func startMTLS(t *testing.T, mode string) (*mtlsServer, string, string) {
 	stateDir := t.TempDir()
 	pkiDir := filepath.Join(stateDir, "pki")
 	pass := passFile(t, "pw")
-	if err := pki.InitCA(pkiDir, []byte("pw"), time.Now()); err != nil {
+	if err := pki.InitCA(pkiDir, filepath.Join(filepath.Dir(pkiDir), "root"), []byte("root pw"), []byte("pw"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f, err := parseServeFlags(t, "--state", filepath.Join(stateDir, "state.json"), "--mtls", mode,
@@ -130,6 +131,26 @@ func TestServeMTLSRequired(t *testing.T) {
 	r := m.Health()
 	if r.Level() != health.OK || r.MTLS != "required" || len(r.Certificates) != 4 {
 		t.Fatalf("health %+v", r)
+	}
+}
+
+// TestServeHealthRootKeyInPKIDir: a root key where the orchestrator can read
+// it degrades health, with the path in the reason.
+func TestServeHealthRootKeyInPKIDir(t *testing.T) {
+	m, _, certs := startMTLS(t, "required")
+	rootKey := filepath.Join(filepath.Dir(certs), "pki", pki.RootKeyFile)
+	if err := os.WriteFile(rootKey, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := m.Health()
+	if r.Level() != health.Degraded || !strings.Contains(strings.Join(r.Reasons, "\n"), rootKey) {
+		t.Fatalf("health with %s: %+v, want degraded naming it", rootKey, r)
+	}
+	if err := os.Remove(rootKey); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.Health(); r.Level() != health.OK {
+		t.Fatalf("health after removing the root key: %+v", r)
 	}
 }
 
