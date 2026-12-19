@@ -177,3 +177,12 @@ func TestNewIssuerValidates(t *testing.T) {
 		}
 	}
 }
+
+func TestIssuerHealthBeforeStart(t *testing.T) {
+	iss, _ := newTestIssuer(t, time.Hour, &fakeClock{t: t0})
+	var r health.Report
+	iss.Check(&r)
+	if r.Level() != health.Failing {
+		t.Fatalf("health before the first issue: %+v, want failing", r)
+	}
+}

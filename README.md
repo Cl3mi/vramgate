@@ -372,6 +372,9 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models standby <id>…` | Put idle on-demand models to sleep now (vLLM, `standby_mib`). They keep only their standby VRAM; the next request wakes them. |
 | `vramgate models deactivate <id>… \| --all` | Drain, unload and disable. Persistent: a disabled model isn't served, not even on demand, until it is activated again. |
 | `vramgate models list` | Catalog models and whether they're pulled. |
+| `vramgate health` | Aggregate health (`ok`, `degraded` or `failing`) with reasons and certificate expiry; exits 0, 1 or 2. |
+| `vramgate ca init\|status\|renew-intermediate` | mTLS CA in `--pki-dir`: create the root and intermediate (passphrase from `--passphrase-file` only), show expiry (exit 1 under 30 days), or issue a new intermediate with the root key. |
+| `vramgate sidecar` | mTLS proxy for a component that can't do mTLS: `--server <listen>=<upstream>:<ids>` in front of it, `--client <listen>=<upstream>:<id>` (loopback) for its outbound calls; certificates from `--certs`, reloaded without restarts. |
 
 Example `models status` from the smoke test:
 

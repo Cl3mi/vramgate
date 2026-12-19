@@ -200,6 +200,8 @@ func (i *Issuer) Check(r *health.Report) {
 		case c.err != nil:
 			hc.Error = c.err.Error()
 			r.Fail("certificate %s: issue failed: %v", c.name, c.err)
+		case c.cert == nil:
+			r.Fail("certificate %s: not issued yet", c.name)
 		case !now.Before(c.cert.NotAfter):
 			r.Fail("certificate %s expired at %s", c.name, c.cert.NotAfter.Format(time.RFC3339))
 		case c.cert.NotAfter.Sub(now) < warn:
