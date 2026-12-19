@@ -54,12 +54,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # The image digest GoReleaser pushed (both tags point at it).
+      # The digest of the pushed multi-platform index, read from the
+      # registry: independent of how GoReleaser names its artifacts.
       - name: Image digest
         id: image
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          digest="$(jq -r '[.[] | select(.type == "Docker Image" and .name == "ghcr.io/cl3mi/vramgate:latest") | .extra.Digest][0] // empty' dist/artifacts.json)"
+          digest="$(docker buildx imagetools inspect "ghcr.io/cl3mi/vramgate:${TAG#v}" --format '{{json .Manifest}}' | jq -r '.digest // empty')"
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "no image digest in dist/artifacts.json: '$digest'" >&2
+            echo "no image digest for ghcr.io/cl3mi/vramgate:${TAG#v}: '$digest'" >&2
             exit 1
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
