@@ -45,6 +45,12 @@ var errNoMaterial = errors.New("no certificate loaded")
 // handshake. In Permissive mode a client without a valid certificate gets
 // in, and each such connection logs mtls_permissive_unauthenticated with
 // its remote address.
+//
+// Both configurations check peers in VerifyConnection, not in
+// VerifyPeerCertificate as the plan had it (a deliberate deviation, design
+// §6.2): Go calls VerifyConnection on TLS 1.3 session resumption too, so a
+// resumed session is checked again against the current time and
+// allow-list.
 func ServerConfig(src Source, mode Mode, allowed []string, log *slog.Logger, now Clock) *tls.Config {
 	clientAuth := tls.RequireAnyClientCert
 	if mode == Permissive {
