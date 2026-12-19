@@ -1,22 +1,25 @@
 # vramgate with Docker Compose
 
-This directory deploys vramgate as one Compose stack on the GPU host. Clients reach the models only through Caddy (TLS, route allowlist, size limits) and LiteLLM (virtual keys, per-key model allow-lists, rate limits, budgets, usage logging). The design is in [§3 of the design spec](../../docs/design/2026-12-17-vramgate-design.md#3-architecture).
+This directory deploys vramgate as one Compose stack on the GPU host. Clients reach the models only through Caddy (TLS, route allowlist, size limits) and LiteLLM (virtual keys, per-key model allow-lists, rate limits, budgets, usage logging). Behind the edge, every hop is mutual TLS (see [mTLS](#mtls)). The design is in [§3 of the design spec](../../docs/design/2026-12-17-vramgate-design.md#3-architecture).
 
 | Service | Image | Does |
 |---|---|---|
-| `caddy` | `caddy:2.11.9-alpine` | TLS on `${VRAMGATE_HTTPS_PORT:-443}`, allows six API routes (exact paths), `404` for everything else. Also serves the admin listener on `127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}` (host loopback only). |
-| `litellm` | `litellm-non_root:v1.108.33` | Virtual keys, model allow-lists, RPM/TPM limits, budgets, spend logs without prompts or responses. |
+| `caddy` | `caddy:2.11.9-alpine` | TLS on `${VRAMGATE_HTTPS_PORT:-443}`, allows six API routes (exact paths), `404` for everything else. Also serves the admin listener on `127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}` (host loopback only). Both proxy to its sidecar on `127.0.0.1:14000`. |
+| `caddy-sidecar` | `vramgate:local` | `vramgate sidecar` in Caddy's network namespace: carries Caddy's requests over mTLS to the LiteLLM sidecar, which must present the identity `litellm`. |
+| `litellm` | `litellm-non_root:v1.108.33` | Virtual keys, model allow-lists, RPM/TPM limits, budgets, spend logs without prompts or responses. Listens on `127.0.0.1:4000` in its own network namespace only. |
+| `litellm-sidecar` | `vramgate:local` | `vramgate sidecar` in LiteLLM's network namespace: accepts mTLS from `caddy` only on `:4443` and forwards to LiteLLM; LiteLLM's upstream `127.0.0.1:18090` goes over mTLS to `vramgate:8090`. |
 | `postgres` | `postgres:17.12-alpine` | LiteLLM's keys and spend logs (named volume `pgdata`). |
-| `vramgate` | `vramgate:local` (`make image`) | The orchestrator: scheduling, runtimes, the OpenAI API for LiteLLM. Has the GPU (`nvidia.com/gpu=all`) and the host PID namespace, so `nvidia-smi` sees which process holds VRAM. |
+| `vramgate` | `vramgate:local` (`make image`) | The orchestrator: scheduling, runtimes, the OpenAI API for LiteLLM (mTLS, identity `litellm` only). Issues and renews the sidecars' certificates. Has the GPU (`nvidia.com/gpu=all`) and the host PID namespace, so `nvidia-smi` sees which process holds VRAM. |
 | `docker-proxy` | `wollomatic/socket-proxy:1.14.0` | The orchestrator's only way to Docker. Allows exactly the nine API calls vramgate makes, only from `vramgate`, and only bind mounts from the model store. |
 | `pull` | `vramgate:local` | One-shot model download (profile `tools`). The only service with internet access. |
+| `ca` | `vramgate:local` | One-shot `vramgate ca` (profile `tools`, no network): creates the CA, shows its status, renews the intermediate. |
 
 Every service runs as a non-root user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and pids and memory limits. `compose_test.go` checks this and the networks:
 
 | Network | Name | Internal | Members |
 |---|---|:-:|---|
 | `edge` | `vramgate-edge` | no | caddy |
-| `control` | `vramgate-control` | yes | caddy, litellm, postgres, vramgate |
+| `control` | `vramgate-control` | yes | caddy, litellm, postgres, vramgate (the sidecars share the network namespace of caddy and litellm) |
 | `runtime` | `vramgate-runtime` | yes | vramgate, the runtime containers |
 | `docker-api` | `vramgate-docker-api` | yes | vramgate, docker-proxy |
 | `egress` | `vramgate-egress` | no | pull |
@@ -27,24 +30,26 @@ Runtimes, LiteLLM, Postgres and the orchestrator have no path to the internet. T
 
 - Docker Engine 28 or later with Compose v2.24 or later, the NVIDIA Container Toolkit with CDI enabled (`docker info` lists `nvidia.com/gpu=all`). Before Engine 28, hosts on the LAN that route to a bridge network's subnet can reach published container ports directly, bypassing the `127.0.0.1` publish of the admin listener.
 - `openssl`, and Go 1.27 for `make image` and the host CLI (`make build`).
-- A dedicated system account (`vramgate` below) that owns the data directory. Its uid and gid run the `vramgate` and `pull` containers. Do not use a personal login: the orchestrator shares the host's PID namespace, so it can read the files and environment of every process of its uid (see [Residual risks](#residual-risks)).
+- A dedicated system account (`vramgate` below) that owns the data directory. Its uid and gid run the `vramgate`, `pull`, `ca` and sidecar containers. Do not use a personal login: the orchestrator shares the host's PID namespace, so it can read the files and environment of every process of its uid (see [Residual risks](#residual-risks)).
 
 ## Setup
 
 All commands run in `deploy/compose/` unless noted.
 
-**1. Account and directories.** A system account without a login runs the orchestrator and owns its files. Operators who use the host CLI join its group, which may use the admin socket (`0660`). The data directory holds the model store and `state.json`. It is mounted at the same absolute path inside the container, because the Docker daemon resolves the runtimes' model mounts on the host. The run directory holds the admin socket.
+**1. Account and directories.** A system account without a login runs the orchestrator and owns its files. Operators who use the host CLI join its group, which may use the admin socket (`0660`). The data directory holds the model store, `state.json`, the CA (`pki/`) and the certificates the orchestrator issues (`certs/`). It is mounted at the same absolute path inside the container, because the Docker daemon resolves the runtimes' model mounts on the host. The run directory holds the admin socket.
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo usermod -aG vramgate "$USER"       # for the host CLI; log in again
 sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/pki
+sudo install -d -o vramgate -g vramgate -m 0750 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm
 sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 # /run is a tmpfs: recreate the run directory at boot.
 echo "d /run/vramgate 0750 vramgate vramgate -" | sudo tee /etc/tmpfiles.d/vramgate.conf
 ```
 
-The data directory must be readable by others (`0755`), because runtimes run as uid 65534 and read the store through their read-only mounts. Nothing else of the operator's belongs to the `vramgate` uid: a compromised orchestrator can reach every process of its uid through `/proc` (see [Residual risks](#residual-risks)).
+The data directory must be readable by others (`0755`), because runtimes run as uid 65534 and read the store through their read-only mounts. `pki/` and `certs/` are not: the `ca` service and the sidecars mount them, and Compose refuses to start them if the directories are missing (it never creates bind-mount sources). Nothing else of the operator's belongs to the `vramgate` uid: a compromised orchestrator can reach every process of its uid through `/proc` (see [Residual risks](#residual-risks)).
 
 **2. Images.** Build the orchestrator image from the repository root. The other images are pinned by digest and pulled by `docker compose up`.
 
@@ -52,13 +57,13 @@ The data directory must be readable by others (`0755`), because runtimes run as 
 make image        # vramgate:local
 ```
 
-**3. Secrets.** `init-secrets.sh` writes the LiteLLM master key and the Postgres password into `secrets/` (gitignored). It keeps files that already exist.
+**3. Secrets.** `init-secrets.sh` writes the LiteLLM master key, the Postgres password and the passphrase of the CA keys into `secrets/` (gitignored). It keeps files that already exist.
 
 ```bash
 ./init-secrets.sh
 ```
 
-Compose mounts file secrets with the host file's owner and mode, so the files are `0644` (the container users 65534 and 70 must read them) inside a `0700` directory (other host users cannot).
+Compose mounts file secrets with the host file's owner and mode, so the files are `0644` (the container users 65534, 70 and `vramgate` must read them) inside a `0700` directory (other host users cannot). Keep a copy of `secrets/ca_passphrase` somewhere safe: without it, the CA keys cannot be decrypted, and a lost passphrase means a new CA (`ca init` in an empty `pki/`).
 
 **4. TLS certificate.** Caddy reads `tls/cert.pem` (the full chain) and `tls/key.pem`. For the company certificate:
 
@@ -83,7 +88,15 @@ cp .env.example .env
 
 The catalog and its LiteLLM config must belong together: `litellm/dev.yaml` and `litellm/prod.yaml` are rendered from `catalog/dev.yaml` and `catalog/prod.yaml`, and CI fails if they drift.
 
-**6. Models.** Pull the catalog's models into the store as the `vramgate` account, either with the host CLI (from the repository root, after `make build`):
+**6. CA.** Create the certificate authority once. It writes a root (10 years) and an intermediate (1 year) into `$VRAMGATE_DATA/pki`, their keys encrypted with `secrets/ca_passphrase`, and refuses to overwrite an existing CA:
+
+```bash
+docker compose --profile tools run --rm ca
+```
+
+The host CLI does the same: `sudo -u vramgate ./bin/vramgate ca init --pki-dir /srv/vramgate/pki --passphrase-file deploy/compose/secrets/ca_passphrase`. The root key is needed only to renew the intermediate; move it off the machine now (see [mTLS](#mtls)).
+
+**7. Models.** Pull the catalog's models into the store as the `vramgate` account, either with the host CLI (from the repository root, after `make build`):
 
 ```bash
 sudo -u vramgate ./bin/vramgate models pull --catalog catalog/prod.yaml --store /srv/vramgate/models --all
@@ -98,14 +111,14 @@ docker compose --profile tools run --rm pull whisper-small    # single models
 
 Both honour `HTTPS_PROXY` and `NO_PROXY` (set them in `.env` for the `pull` service).
 
-**7. Start.**
+**8. Start.**
 
 ```bash
 docker compose up -d --wait
 docker compose ps
 ```
 
-The first start runs LiteLLM's database migrations, which takes up to a minute. Runtime containers start on the first request for a model (or when pinned), named `vramgate-compose-<model>` and labelled `vramgate.instance=compose` (`VRAMGATE_INSTANCE`).
+The services start in this order: vramgate (healthy once it has issued the sidecars' certificates), LiteLLM, its sidecar, Caddy, Caddy's sidecar. The first start runs LiteLLM's database migrations, which takes up to a minute. Runtime containers start on the first request for a model (or when pinned), named `vramgate-compose-<model>` and labelled `vramgate.instance=compose` (`VRAMGATE_INSTANCE`).
 
 ## API keys
 
@@ -186,9 +199,59 @@ sudo -u vramgate ./bin/vramgate models pull --catalog catalog/prod.yaml --store 
 
 **Full stop.** `models deactivate --all` stops every runtime, then `docker compose down`. Runtime containers are not part of the Compose project. To keep them running (they are adopted on the next start), use `docker compose stop` instead: `down` would fail to remove the `vramgate-runtime` network while runtimes are attached to it ("has active endpoints") and exit non-zero.
 
+## mTLS
+
+Every hop behind the edge is mutual TLS with SPIFFE-style identities (`spiffe://vramgate/<service>`, design §6.2):
+
+```
+client ─TLS─▶ caddy ─▶ caddy-sidecar ══mTLS══▶ litellm-sidecar :4443 ─▶ litellm 127.0.0.1:4000
+                                               litellm-sidecar 127.0.0.1:18090 ══mTLS══▶ vramgate :8090
+```
+
+`vramgate:8090` accepts only the identity `litellm` (and `prometheus`, for milestone M6); the LiteLLM sidecar's `:4443` accepts only `caddy`; each client side checks the identity of the server it reaches. Caddy and LiteLLM speak plain HTTP on their own loopback only and never see a certificate. Nothing else on `vramgate-control` or `vramgate-runtime` can reach LiteLLM or call the orchestrator's API.
+
+**Certificates.** The orchestrator holds the intermediate CA. At start and then at two thirds of each leaf's lifetime (7 days, so every 4.7 days), it issues a new key and certificate for itself (in memory) and for each sidecar into `$VRAMGATE_DATA/certs/<service>/`:
+
+| Path | Mode | |
+|---|---|---|
+| `certs/`, `certs/<service>/`, each `.v<time>/` | `0750` | Owned by `vramgate`. |
+| `.v<time>/cert.pem`, `ca.pem` | `0644` | The leaf with the intermediate; the root. |
+| `.v<time>/key.pem` | `0640` | The leaf's key. |
+| `current` | symlink | Points at the newest version; swapped atomically, so a reader never sees a certificate with the wrong key. The previous version is kept. |
+
+The sidecars run as the `vramgate` uid and gid, so they read their key as its owner; no other container joins the group or mounts the directory. Each sidecar mounts only its own `certs/<service>/`, read-only, and checks for a new `current` every 10 seconds; it uses the new certificate for the next handshake. Open connections are not interrupted and nothing restarts. `make compose-test` runs with one-minute leaves and checks that requests through the edge never fail while they rotate.
+
+**Health.** `vramgate health` reports `ok`, `degraded` (mTLS permissive, a certificate with less than 48 hours left, the intermediate with less than 30 days) or `failing` (a certificate expired, or issuing failed), with exit code 0, 1 or 2:
+
+```bash
+./bin/vramgate health --admin-socket /run/vramgate/admin.sock
+```
+
+The orchestrator's container healthcheck uses its plain health listener (`127.0.0.1:8091` inside the container: `/healthz`, and `/readyz` with the aggregate report, `503` when failing). Each sidecar's healthcheck reads `127.0.0.1:9901/healthz`, which fails once its loaded certificate has expired.
+
+**Root key off the machine.** After `ca init`, move `pki/root.key` to offline storage (it is encrypted with the passphrase; keep the two apart). The orchestrator needs only the intermediate; `ca status` shows whether the root key is present.
+
+```bash
+sudo mv /srv/vramgate/pki/root.key /media/offline/vramgate-root.key
+docker compose --profile tools run --rm ca status --pki-dir=/pki
+```
+
+**Renewing the intermediate** (yearly; `ca status` exits 1 and health is `degraded` from 30 days before expiry). Put the root key back, renew, restart the orchestrator, and move the key away again. The root stays the same, so the certificates already issued stay valid; the restarted orchestrator issues every leaf from the new intermediate at once, and the sidecars pick them up within 10 seconds.
+
+```bash
+sudo install -o vramgate -g vramgate -m 0600 /media/offline/vramgate-root.key /srv/vramgate/pki/root.key
+docker compose --profile tools run --rm ca renew-intermediate --pki-dir=/pki --passphrase-file=/run/secrets/ca_passphrase
+docker compose restart vramgate
+sudo rm /srv/vramgate/pki/root.key
+```
+
+**Permissive mode (escape hatch).** `--mtls=permissive` on `vramgate` (and `--mtls=permissive` on the LiteLLM sidecar) accepts clients without a valid certificate: each such connection is logged as `mtls_permissive_unauthenticated` with its address, and health is `degraded` for as long as the mode is on. Clients still present their certificates. Use it only to find out which client lacks a certificate, then go back to `required`: in permissive mode, anything on the internal networks can call the orchestrator again. Change the flag in `compose.yaml` (or an override file that repeats the whole `command`) and `docker compose up -d`.
+
 ## Rotating secrets
 
 - **TLS certificate.** Replace `tls/cert.pem` and `tls/key.pem`, then `docker compose restart caddy` (Caddy's admin API is off, so it does not reload by itself).
+- **Internal certificates.** They rotate by themselves (see [mTLS](#mtls)). To replace them all at once, e.g. after a suspected key leak, `docker compose restart vramgate`: it issues new leaves at start.
+- **CA passphrase.** The keys are encrypted with it when they are written. To change it, create a new CA: stop the stack, move `pki/` away, write the new passphrase, `ca init`, start.
 - **LiteLLM master key.** Write the new key to `secrets/litellm_master_key` (it must start with `sk-`), then `docker compose up -d --force-recreate litellm`. Virtual keys stay valid. The master key also encrypts credentials that LiteLLM stores in the database when `LITELLM_SALT_KEY` is unset; this stack stores none (the model list is the rendered file, with `api_key: none`).
 - **Postgres password.** The password file is read only when the volume is first initialised. Change it in the database, then in the file, and recreate both services. It goes into LiteLLM's database URL unescaped, so it may only use `A-Z a-z 0-9 . _ ~ -` (LiteLLM's shim refuses anything else):
 
@@ -204,10 +267,10 @@ sudo -u vramgate ./bin/vramgate models pull --catalog catalog/prod.yaml --store 
 
 - **Docker access.** The socket proxy allows only the calls vramgate makes, but it does not inspect container-create bodies beyond bind-mount sources (`HostConfig.Binds` and `Mounts` outside the model store, including `..` and prefix siblings, are refused; `make compose-test` checks this): `Privileged`, host namespaces, added capabilities, devices and named volumes are not filtered, and `images/create` may pull any image. vramgate builds every create body with fixed hardening, so the risk is a compromised orchestrator: whoever controls it controls the host.
 - **Host PID namespace.** The `vramgate` container sees the host's processes (needed by `nvidia-smi`). It has no capabilities, so it cannot signal or inspect processes of other users. For processes of its own uid it can do both: signal them, and read their files and environment through `/proc/<pid>/root` and `/proc/<pid>/environ`, which reaches everything that uid can read unless AppArmor or SELinux confines the container. Hence the dedicated `vramgate` account that owns nothing but the data and run directories: with a personal login as `VRAMGATE_UID`, a compromised orchestrator could read that user's SSH keys, cloud credentials and this directory's `secrets/`.
-- **Orchestrator API on the runtime network.** vramgate serves its OpenAI API without authentication on `vramgate-control` and `vramgate-runtime` (port 8090), so a compromised runtime container can send requests to any model and cause loads and evictions. Authentication between the internal hops comes with mTLS (milestone M5).
+- **Orchestrator health listener.** Only on the container's loopback (`127.0.0.1:8091`); it shows certificate expiry, nothing secret.
 - **Admin listener.** Plain HTTP on the host's loopback. Anyone with a shell on the GPU host can reach it; the master key is what protects it.
-- **Internal hops.** Caddy → LiteLLM → vramgate is plain HTTP on internal networks until mTLS (milestone M5).
+- **Certificates on the host.** The intermediate key is encrypted at rest, but the orchestrator holds it decrypted in memory, and the passphrase is a file next to the stack: a compromised orchestrator (or a host user who can read `secrets/`) can issue any identity until the intermediate is renewed. The root key, moved off the machine, limits that to one intermediate. There is no revocation list: a leaked leaf is valid until it expires (at most 7 days), so restart the orchestrator to replace them all.
 
 ## Testing the stack
 
-`make compose-test` (repository root) brings up this stack with fake runtimes and no GPU, and checks keys, allow-lists, rate limits, the edge allowlist (also with raw dot-segment and odd-case paths), that client `X-Litellm-*` headers have no effect and no key reaches the access log, network isolation, the socket proxy (including its bind-mount filter) and that no prompt is stored. Each run uses its own project, networks, image tags and free ports, so it can run next to a deployed stack. CI runs it on every push. `make e2e-compose-gpu` runs this stack as shipped with the dev catalog and real models on the GPU: one request per modality through Caddy and LiteLLM with a virtual key, and an alias swap through the host CLI.
+`make compose-test` (repository root) brings up this stack with fake runtimes and no GPU, and checks keys, allow-lists, rate limits, the edge allowlist (also with raw dot-segment and odd-case paths), that client `X-Litellm-*` headers have no effect and no key reaches the access log, network isolation, the socket proxy (including its bind-mount filter), mTLS (LiteLLM unreachable on the control network except through its sidecar; `vramgate:8090` and the LiteLLM sidecar refuse connections without a certificate or with the wrong identity), `vramgate health`, more than 70 seconds of requests through the edge across a certificate rotation without a failure, and that no prompt is stored. Each run uses its own project, networks, image tags and free ports, so it can run next to a deployed stack. CI runs it on every push. `make e2e-compose-gpu` runs this stack as shipped with the dev catalog and real models on the GPU: one request per modality through Caddy and LiteLLM with a virtual key, and an alias swap through the host CLI.

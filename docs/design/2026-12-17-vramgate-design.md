@@ -234,6 +234,14 @@ The serving orchestrator is not on `egress`: model downloads run in a separate o
   - health check `degraded` when any certificate has less than 48 h left
   - Prometheus alert rule
   - `vramgate doctor` checks the certificate chain and the clock
+- **As built (M5).** Deviations from the above, each deliberate:
+  - **Polling instead of fsnotify.** Consumers re-read `<service>/current` every 10 s (`--mtls-poll`) and once more when a handshake finds the cached certificate within a minute of expiry. Standard library only, no new dependency; 10 s is far below the renewal margin (a third of the lifetime).
+  - **Directories instead of volumes.** The leaves go to `$VRAMGATE_DATA/certs/<service>/` (version directories behind an atomically swapped `current` symlink). Each sidecar bind-mounts only its own directory read-only and runs as the orchestrator's uid and gid; the key files are `0640`.
+  - **`serve --mtls` defaults to `off`,** so host mode (`make e2e-gpu`, the development loop) keeps working without a CA. The Compose stack sets `required`.
+  - **A separate health listener.** With mTLS on, the API listener needs a client certificate, so `/healthz` (liveness) and `/readyz` (the aggregate health of §8, `503` when failing) are served on a plain listener on the container's loopback (`--health-listen`, `127.0.0.1:8091`); the container healthcheck uses it. `vramgate health` reads the same report through the admin socket.
+  - **The 48 h warning scales with short lifetimes.** When 48 h is at least a third of the leaf lifetime (`--mtls-leaf-ttl` under 6 days), `degraded` starts at a quarter of the lifetime instead; otherwise every such leaf would always be degraded.
+  - **Start order.** A sidecar joins the network namespace of its component, so Compose starts Caddy and LiteLLM before their sidecars. LiteLLM's sidecar must be healthy before Caddy starts; Caddy may answer `502` for the second before its own sidecar is up.
+  - The metric, the alert rule, `doctor` and Prometheus's certificate come with M6.
 
 ### 6.3 Admin plane
 
