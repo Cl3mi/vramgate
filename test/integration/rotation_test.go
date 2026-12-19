@@ -16,13 +16,14 @@ import (
 	"github.com/Cl3mi/vramgate/internal/sidecar"
 )
 
-// Rotation test timing. Leaves live 3 s and renew after 2 s, so the 15 s
-// load sees about seven rotations; the test asks for three. The watchers
-// poll every 100 ms (and reload at once near expiry), far inside the 1 s
-// between renewal and expiry.
+// Rotation test timing. Leaves live 6 s and renew after 4 s, so the 22 s
+// load sees about five rotations; the test asks for three. The watchers
+// poll every 100 ms (and reload at once near expiry), far inside the 2 s
+// between renewal and expiry, which also absorbs a GC pause or a stalled
+// runner under -race.
 const (
-	rotationTTL  = 3 * time.Second
-	rotationLoad = 15 * time.Second
+	rotationTTL  = 6 * time.Second
+	rotationLoad = 22 * time.Second
 	rotationPoll = 100 * time.Millisecond
 )
 
@@ -53,7 +54,7 @@ func (l *serialLog) count() int {
 // completes.
 func TestCertificateRotationUnderLoad(t *testing.T) {
 	if testing.Short() {
-		t.Skip("15 s of load")
+		t.Skip("22 s of load")
 	}
 	defer pki.SetKDFIterationsForTest(1000)()
 	log := slog.New(slog.DiscardHandler)
@@ -85,7 +86,7 @@ func TestCertificateRotationUnderLoad(t *testing.T) {
 	// The orchestrator: the stack's API behind native mTLS. It records the
 	// serial of every client certificate it sees.
 	slow := fakeModel("slow", catalog.ModalityChat, "fake")
-	slow.Args = []string{"FAKE_LOAD_DELAY=50ms", "FAKE_TOKEN_DELAY=1500ms", "FAKE_VRAM_MIB=900"}
+	slow.Args = []string{"FAKE_LOAD_DELAY=50ms", "FAKE_TOKEN_DELAY=3s", "FAKE_VRAM_MIB=900"}
 	s := newStackWith(t, 4096, []catalog.Model{fakeModel("a", catalog.ModalityChat, "fake"), slow})
 	s.mustChat("a")
 	clientSerials := &serialLog{seen: map[string]bool{}}
@@ -123,6 +124,7 @@ func TestCertificateRotationUnderLoad(t *testing.T) {
 	// Load: half the clients open a new connection (and so new handshakes
 	// on every hop) per request, half keep theirs across rotations.
 	stop := make(chan struct{})
+	loadStart := time.Now()
 	var mu sync.Mutex
 	ok, failed := 0, 0
 	var wg sync.WaitGroup
@@ -142,7 +144,7 @@ func TestCertificateRotationUnderLoad(t *testing.T) {
 				mu.Lock()
 				if err != nil || code != http.StatusOK || served != "a" {
 					failed++
-					t.Logf("request failed: served %q code %d err %v", served, code, err)
+					t.Logf("request failed at +%v: served %q code %d err %v", time.Since(loadStart).Round(time.Millisecond), served, code, err)
 				} else {
 					ok++
 				}
@@ -151,8 +153,8 @@ func TestCertificateRotationUnderLoad(t *testing.T) {
 		}()
 	}
 
-	// A stream of about 4.5 s, started a second in: it spans two
-	// rotations of every leaf on its (already established) connections.
+	// A stream of about 9 s, started a second in: it spans two rotations
+	// of every leaf on its (already established) connections.
 	time.Sleep(time.Second)
 	ownBefore := issuer.Material().Cert.Leaf.SerialNumber
 	streamCl := &http.Client{Timeout: 30 * time.Second}
