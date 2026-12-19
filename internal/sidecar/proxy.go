@@ -31,17 +31,25 @@ type Config struct {
 	// HandshakeTimeout bounds a TLS handshake, DialTimeout an upstream
 	// connect; zero means 10 s each.
 	HandshakeTimeout, DialTimeout time.Duration
-	Now                           pki.Clock
+	// MaxHandshakes caps the connections of one server route that are
+	// still in the TLS handshake (unauthenticated); more are closed at
+	// once. Zero means 1024.
+	MaxHandshakes int
+	Now           pki.Clock
 }
 
 // Proxy runs the routes of one sidecar.
 type Proxy struct {
 	cfg Config
 	lns []net.Listener
+	// handshakes holds a slot per server-route connection in the handshake
+	// (nil for client routes).
+	handshakes []chan struct{}
 
 	mu      sync.Mutex
 	conns   map[net.Conn]struct{}
 	closing bool
+	err     error          // why a route stopped
 	active  sync.WaitGroup // connections being proxied
 	accepts sync.WaitGroup // accept loops
 }
@@ -72,7 +80,18 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 10 * time.Second
 	}
-	return &Proxy{cfg: cfg, conns: map[net.Conn]struct{}{}}, nil
+	if cfg.MaxHandshakes <= 0 {
+		cfg.MaxHandshakes = 1024
+	}
+	p := &Proxy{cfg: cfg, conns: map[net.Conn]struct{}{}}
+	for _, r := range cfg.Routes {
+		var slots chan struct{}
+		if r.Role == Server {
+			slots = make(chan struct{}, cfg.MaxHandshakes)
+		}
+		p.handshakes = append(p.handshakes, slots)
+	}
+	return p, nil
 }
 
 // Listen binds every route; on failure nothing stays bound.
@@ -94,29 +113,42 @@ func (p *Proxy) Listen(ctx context.Context) error {
 // Addr returns the bound address of route i (after Listen).
 func (p *Proxy) Addr(i int) net.Addr { return p.lns[i].Addr() }
 
-// Serve accepts connections on every route until Shutdown; it returns nil
-// then, or the first accept error that is not the shutdown.
+// Serve accepts connections on every route until Shutdown and returns nil
+// then. Accept errors are retried; if a route stops anyway (its listener
+// closed outside Shutdown), Serve returns that error at once, while the
+// other routes still run, so the caller shuts down and exits non-zero
+// instead of serving with a route missing.
 func (p *Proxy) Serve() error {
 	errc := make(chan error, len(p.lns))
 	for i, ln := range p.lns {
 		p.accepts.Add(1)
 		go func() {
 			defer p.accepts.Done()
-			errc <- p.acceptLoop(ln, p.cfg.Routes[i])
+			errc <- p.acceptLoop(ln, p.cfg.Routes[i], p.handshakes[i])
 		}()
 	}
-	p.accepts.Wait()
-	close(errc)
-	var first error
-	for err := range errc {
-		if err != nil && first == nil {
-			first = err
+	for range p.lns {
+		if err := <-errc; err != nil {
+			p.mu.Lock()
+			p.err = err
+			p.mu.Unlock()
+			return err
 		}
 	}
-	return first
+	return nil
 }
 
-func (p *Proxy) acceptLoop(ln net.Listener, r Route) error {
+// Err returns why a route stopped, or nil while every route accepts.
+func (p *Proxy) Err() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.err
+}
+
+// maxAcceptBackoff caps the pause after a failed accept.
+const maxAcceptBackoff = time.Second
+
+func (p *Proxy) acceptLoop(ln net.Listener, r Route, slots chan struct{}) error {
 	var serverTLS, clientTLS *tls.Config
 	switch r.Role {
 	case Server:
@@ -128,29 +160,49 @@ func (p *Proxy) acceptLoop(ln net.Listener, r Route) error {
 		}
 	}
 	backoff := 5 * time.Millisecond
+	var lastLimitLog time.Time
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if p.isClosing() || errors.Is(err, net.ErrClosed) {
+			if p.isClosing() {
 				return nil
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				time.Sleep(backoff)
-				backoff = min(2*backoff, time.Second)
-				continue
+			if errors.Is(err, net.ErrClosed) {
+				return fmt.Errorf("sidecar %s route on %s stopped: %w", r.Role, r.Listen, err)
 			}
-			return fmt.Errorf("sidecar accept on %s: %w", r.Listen, err)
+			// Like net/http, every other error (EMFILE, ENFILE, ECONNABORTED,
+			// ...) is taken as transient: back off and keep the route.
+			p.cfg.Log.Warn("sidecar_accept_failed", "role", r.Role, "listen", r.Listen, "err", err.Error(), "retry_in", backoff)
+			time.Sleep(backoff)
+			backoff = min(2*backoff, maxAcceptBackoff)
+			continue
 		}
 		backoff = 5 * time.Millisecond
+		if slots != nil {
+			select {
+			case slots <- struct{}{}:
+			default:
+				// Too many unauthenticated connections: refuse this one
+				// rather than let a flood exhaust descriptors.
+				_ = conn.Close()
+				if now := time.Now(); now.Sub(lastLimitLog) >= time.Second {
+					lastLimitLog = now
+					p.cfg.Log.Warn("sidecar_handshake_limit", "listen", r.Listen, "max", p.cfg.MaxHandshakes)
+				}
+				continue
+			}
+		}
 		if !p.track(conn) {
 			_ = conn.Close()
+			if slots != nil {
+				<-slots
+			}
 			continue
 		}
 		go func() {
 			defer p.untrack(conn)
 			if r.Role == Server {
-				p.serveServer(conn, r, serverTLS)
+				p.serveServer(conn, r, serverTLS, func() { <-slots })
 			} else {
 				p.serveClient(conn, r, clientTLS)
 			}
@@ -158,11 +210,14 @@ func (p *Proxy) acceptLoop(ln net.Listener, r Route) error {
 	}
 }
 
-// serveServer terminates mTLS from a peer and forwards to the upstream.
-func (p *Proxy) serveServer(raw net.Conn, r Route, cfg *tls.Config) {
+// serveServer terminates mTLS from a peer and forwards to the upstream;
+// release frees the connection's handshake slot.
+func (p *Proxy) serveServer(raw net.Conn, r Route, cfg *tls.Config, release func()) {
 	defer raw.Close()
 	tc := tls.Server(raw, cfg)
-	if err := p.handshake(tc); err != nil {
+	err := p.handshake(tc)
+	release()
+	if err != nil {
 		p.cfg.Log.Warn("mtls_handshake_failed", "role", Server, "listen", r.Listen, "remote", raw.RemoteAddr().String(), "err", err.Error())
 		return
 	}

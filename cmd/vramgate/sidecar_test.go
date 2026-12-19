@@ -54,6 +54,7 @@ func TestSidecarFlags(t *testing.T) {
 		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000"},                        // no identity
 		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000:caddy", "--mtls", "off"}, // no plain mode
 		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000:caddy", "--mtls-poll", "0s"},
+		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000:caddy", "--max-handshakes", "0"},
 		{"--certs", certs, "--server", "0.0.0.0:4443=127.0.0.1:4000:caddy", "extra"},
 	} {
 		err := run(context.Background(), func() {}, append([]string{"sidecar"}, args...), &bytes.Buffer{}, discard)
@@ -109,16 +110,19 @@ func TestSidecarHealthFollowsExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := sidecarHealth(w, func() time.Time { return now })
+	var routeErr error
+	h := sidecarHealth(w, func() error { return routeErr }, func() time.Time { return now })
+	start := now
 	for _, tc := range []struct {
-		at   time.Time
-		want int
-	}{{now, 200}, {now.Add(2 * time.Hour), 503}} {
-		now = tc.at
+		at       time.Time
+		routeErr error
+		want     int
+	}{{start, nil, 200}, {start, errors.New("route stopped"), 503}, {start.Add(2 * time.Hour), nil, 503}} {
+		now, routeErr = tc.at, tc.routeErr
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
 		if rec.Code != tc.want {
-			t.Errorf("at +%v: /healthz %d, want %d", time.Until(tc.at).Round(time.Hour), rec.Code, tc.want)
+			t.Errorf("at +%v, route error %v: /healthz %d, want %d", tc.at.Sub(start), tc.routeErr, rec.Code, tc.want)
 		}
 	}
 }
