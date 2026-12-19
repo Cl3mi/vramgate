@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/pki"
@@ -41,7 +42,7 @@ func cmdSidecar(ctx context.Context, stop func(), args []string, log *slog.Logge
 	fs.Var(routeFlag{sidecar.Client, &routes}, "client", "repeatable: `<listen>=<upstream>:<port>:<id>` accepts plain TCP on loopback and forwards over mTLS to the identity")
 	mode := fs.String("mtls", "required", "server routes: required, or permissive (accept clients without a valid certificate, with a warning each)")
 	poll := fs.Duration("mtls-poll", 10*time.Second, "how often to look for a renewed certificate")
-	healthListen := fs.String("health-listen", "127.0.0.1:9901", "plain HTTP listener for /healthz (200 while the loaded certificate is valid)")
+	healthListen := fs.String("health-listen", "127.0.0.1:9901", "plain HTTP listener for /healthz (200 while every route accepts and the loaded certificate is valid) and /readyz (200 while the upstreams of the server routes accept TCP)")
 	handshake := fs.Duration("handshake-timeout", 10*time.Second, "TLS handshake timeout")
 	dial := fs.Duration("dial-timeout", 10*time.Second, "upstream connect timeout")
 	maxHandshakes := fs.Int("max-handshakes", 1024, "per server route: connections allowed in the TLS handshake at once; more are closed")
@@ -90,7 +91,13 @@ func cmdSidecar(ctx context.Context, stop func(), args []string, log *slog.Logge
 		_ = p.Shutdown(context.Background())
 		return fmt.Errorf("health listener: %w", err)
 	}
-	healthSrv := &http.Server{Handler: sidecarHealth(w, p.Err, time.Now), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+	var local []string
+	for _, r := range routes {
+		if r.Role == sidecar.Server {
+			local = append(local, r.Upstream)
+		}
+	}
+	healthSrv := &http.Server{Handler: sidecarHealth(w, p.Err, local, time.Now), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
 	watchCtx, stopWatch := context.WithCancel(context.Background())
 	defer stopWatch()
 	go w.Run(watchCtx, *poll)
@@ -124,8 +131,33 @@ func cmdSidecar(ctx context.Context, stop func(), args []string, log *slog.Logge
 // sidecarHealth answers /healthz with 200 while every route accepts and the
 // loaded certificate is valid, and 503 once a route stopped (routes returns
 // why) or the certificate expired (renewals stopped reaching us).
-func sidecarHealth(w *pki.Watcher, routes func() error, now func() time.Time) http.Handler {
+//
+// /readyz answers 200 while each of upstreams (those of the server routes:
+// the component in this network namespace) accepts a TCP connection, else
+// 503 naming the ones that do not. It is not the container healthcheck: the
+// sidecar owns the network namespace and starts before its component, so
+// its own health cannot wait for it. A 503 that persists while the
+// component runs means the component sits in a namespace this sidecar no
+// longer has (the sidecar restarted alone): recreate the component.
+func sidecarHealth(w *pki.Watcher, routes func() error, upstreams []string, now func() time.Time) http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", func(rw http.ResponseWriter, r *http.Request) {
+		var down []string
+		for _, addr := range upstreams {
+			c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(r.Context(), "tcp", addr)
+			if err != nil {
+				down = append(down, fmt.Sprintf("upstream %s: %v", addr, err))
+				continue
+			}
+			_ = c.Close()
+		}
+		if len(down) > 0 {
+			rw.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprintln(rw, strings.Join(down, "\n"))
+			return
+		}
+		fmt.Fprintln(rw, "ok")
+	})
 	mux.HandleFunc("GET /healthz", func(rw http.ResponseWriter, _ *http.Request) {
 		if m := w.Material(); routes() == nil && now().Before(m.NotAfter) {
 			rw.WriteHeader(http.StatusOK)

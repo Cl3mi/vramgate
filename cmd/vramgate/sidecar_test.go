@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,7 +116,7 @@ func TestSidecarHealthFollowsExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	var routeErr error
-	h := sidecarHealth(w, func() error { return routeErr }, func() time.Time { return now })
+	h := sidecarHealth(w, func() error { return routeErr }, nil, func() time.Time { return now })
 	start := now
 	for _, tc := range []struct {
 		at       time.Time
@@ -128,5 +129,37 @@ func TestSidecarHealthFollowsExpiry(t *testing.T) {
 		if rec.Code != tc.want {
 			t.Errorf("at +%v, route error %v: /healthz %d, want %d", tc.at.Sub(start), tc.routeErr, rec.Code, tc.want)
 		}
+	}
+}
+
+// TestSidecarReadyzDialsUpstreams: /readyz reports whether the upstreams of
+// the server routes accept TCP (the component in this network namespace);
+// /healthz does not depend on them.
+func TestSidecarReadyzDialsUpstreams(t *testing.T) {
+	certs := publishedCerts(t, "litellm", time.Hour)
+	w, err := pki.NewWatcher(certs, discard, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := up.Addr().String()
+	h := sidecarHealth(w, func() error { return nil }, []string{addr}, time.Now)
+	get := func(path string) (int, string) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return rec.Code, rec.Body.String()
+	}
+	if code, body := get("/readyz"); code != 200 {
+		t.Fatalf("/readyz with the upstream listening: %d %s", code, body)
+	}
+	_ = up.Close()
+	if code, body := get("/readyz"); code != 503 || !strings.Contains(body, addr) {
+		t.Fatalf("/readyz with the upstream gone: %d %q, want 503 naming %s", code, body, addr)
+	}
+	if code, _ := get("/healthz"); code != 200 {
+		t.Fatalf("/healthz with the upstream gone: %d, want 200", code)
 	}
 }
