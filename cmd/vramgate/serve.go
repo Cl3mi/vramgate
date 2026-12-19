@@ -24,6 +24,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/backend/docker"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/gpu"
+	"github.com/Cl3mi/vramgate/internal/pki"
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/store"
@@ -41,6 +42,7 @@ type serveFlags struct {
 	drainTimeout, reconcile     time.Duration
 	runtimeGPU                  bool
 	admin                       adminFlags
+	mtls                        mtlsFlags
 }
 
 func (f *serveFlags) register(fs *flag.FlagSet) {
@@ -58,6 +60,7 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
 	fs.BoolVar(&f.runtimeGPU, "runtime-gpu", true, "give runtimes the GPU (CDI device nvidia.com/gpu=all); false only for tests with fake runtimes")
 	f.admin.register(fs)
+	f.mtls.register(fs)
 }
 
 // newGPU builds the GPU reader for --gpu nvidia-smi; tests replace it.
@@ -77,7 +80,7 @@ func (f *serveFlags) validate() error {
 	case f.maxUploadMiB <= 0:
 		return fmt.Errorf("%w: --max-upload-mib must be positive", errUsage)
 	}
-	return nil
+	return f.mtls.validate()
 }
 
 // budget returns the VRAM budget and the GPU used to measure runtimes.
@@ -150,15 +153,32 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err := validateCatalog(cat, adapters, params); err != nil {
 		return err
 	}
+	// The CA loads before anything binds: a wrong passphrase fails fast.
+	mt, err := f.mtls.setup(f.statePath, log)
+	if err != nil {
+		return err
+	}
 	// Bind first: a second instance on the same port must fail before it
-	// touches the runtimes of the first.
+	// touches the runtimes (and certificates) of the first.
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", f.listen)
 	if err != nil {
 		return err
 	}
-	adminLn, err := admin.Listen(ctx, f.admin.socket)
+	healthLn, err := (&net.ListenConfig{}).Listen(ctx, "tcp", f.mtls.healthListen)
 	if err != nil {
 		_ = ln.Close()
+		return fmt.Errorf("health listener: %w", err)
+	}
+	adminLn, err := admin.Listen(ctx, f.admin.socket)
+	if err == nil {
+		err = mt.start()
+	}
+	if err != nil {
+		_ = ln.Close()
+		_ = healthLn.Close()
+		if adminLn != nil {
+			_ = adminLn.Close()
+		}
 		return err
 	}
 	be := docker.New(dc, f.network)
@@ -175,26 +195,32 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	}
 	if err != nil {
 		_ = ln.Close()
+		_ = healthLn.Close()
 		_ = adminLn.Close()
 		return err
 	}
+	issuerCtx, stopIssuer := context.WithCancel(context.Background())
+	defer stopIssuer()
+	go mt.run(issuerCtx)
 
 	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20)
 	models := modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })
 	srv := &http.Server{
 		Addr:              f.listen,
-		Handler:           newMux(api, models),
+		Handler:           newMux(api, models, mt.mode == pki.Off),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		// No WriteTimeout: responses stream for as long as the model generates;
 		// per-model request timeouts bound them instead.
 	}
-	adminSrv := admin.NewServer(mgr, nil, log)
-	errc := make(chan error, 2)
-	go func() { errc <- srv.Serve(ln) }()
+	healthSrv := &http.Server{Handler: healthHandler(mt), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+	adminSrv := admin.NewServer(mgr, mt, log)
+	errc := make(chan error, 3)
+	go func() { errc <- srv.Serve(mt.listener(ln, log)) }()
 	go func() { errc <- adminSrv.Serve(adminLn) }()
-	log.Info("serving", "addr", ln.Addr().String(), "admin_socket", f.admin.socket, "models", len(cat.Models),
-		"vram_budget_mib", budget, "instance", f.instance)
+	go func() { errc <- healthSrv.Serve(healthLn) }()
+	log.Info("serving", "addr", ln.Addr().String(), "mtls", f.mtls.mode, "health_addr", healthLn.Addr().String(),
+		"admin_socket", f.admin.socket, "models", len(cat.Models), "vram_budget_mib", budget, "instance", f.instance)
 
 	var serveErr error
 	select {
@@ -220,6 +246,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	cancel()
 	// Admin calls such as a swap can take minutes; do not wait for them.
 	_ = adminSrv.Close()
+	_ = healthSrv.Close()
 	// Separate budget: a slow HTTP drain must not starve the scheduler stop.
 	closeCtx, cancelClose := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancelClose()
@@ -232,13 +259,17 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 // newMux routes the API: every route of the proxy's table goes to api. The
 // catch-all matches any method, so unknown paths and method mismatches get
 // an OpenAI-format JSON error instead of the mux's plain-text 404/405.
-func newMux(api http.Handler, models http.HandlerFunc) http.Handler {
+// healthz keeps /healthz on the API listener (mTLS off only: with mTLS it
+// would need a client certificate; the health listener serves it always).
+func newMux(api http.Handler, models http.HandlerFunc, healthz bool) http.Handler {
 	mux := http.NewServeMux()
 	for _, rt := range proxy.Routes {
 		mux.Handle("POST "+rt.Path, api)
 	}
 	mux.HandleFunc("GET /v1/models", models)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	if healthz {
+		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		proxy.WriteError(w, http.StatusNotFound, "not_found", "unknown endpoint")
 	})

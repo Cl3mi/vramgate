@@ -284,7 +284,7 @@ func TestNewMux(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 	}
-	h := newMux(chat, models)
+	h := newMux(chat, models, true)
 	do := func(method, path string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(`{"model":"x"}`)))
@@ -292,6 +292,12 @@ func TestNewMux(t *testing.T) {
 	}
 	if rec := do("GET", "/healthz"); rec.Code != 200 {
 		t.Errorf("healthz = %d", rec.Code)
+	}
+	// With mTLS the health endpoints live on the plain health listener only.
+	rec := httptest.NewRecorder()
+	newMux(chat, models, false).ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != 404 {
+		t.Errorf("healthz with mTLS = %d, want 404", rec.Code)
 	}
 	if rec := do("GET", "/v1/models"); rec.Code != 200 || !strings.Contains(rec.Header().Get("Content-Type"), "json") {
 		t.Errorf("models = %d %q", rec.Code, rec.Header().Get("Content-Type"))

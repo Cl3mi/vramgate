@@ -68,3 +68,14 @@ func TestServeRuntimeGPUDefaultsToTrue(t *testing.T) {
 		t.Fatalf("--runtime-gpu=false: %v, runtimeGPU = %v", err, f.runtimeGPU)
 	}
 }
+
+// The container healthcheck runs `vramgate healthcheck` without flags: its
+// default must hit serve's default health listener.
+func TestHealthcheckDefaultMatchesHealthListen(t *testing.T) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	var f serveFlags
+	f.register(fs)
+	if want := "http://" + fs.Lookup("health-listen").DefValue + "/healthz"; defaultHealthURL != want {
+		t.Fatalf("healthcheck default %q, want %q", defaultHealthURL, want)
+	}
+}

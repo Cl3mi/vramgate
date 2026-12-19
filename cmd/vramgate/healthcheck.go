@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// defaultHealthURL is /healthz on serve's default --health-listen.
+const defaultHealthURL = "http://127.0.0.1:8091/healthz"
+
 // healthcheckTimeout bounds the whole check; tests shorten it.
 var healthcheckTimeout = 3 * time.Second
 
@@ -17,7 +20,7 @@ var healthcheckTimeout = 3 * time.Second
 // healthcheck runs the binary itself.
 func cmdHealthcheck(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
-	target := fs.String("url", "http://127.0.0.1:8090/healthz", "health endpoint of the gateway")
+	target := fs.String("url", defaultHealthURL, "health endpoint (serve's --health-listen, or a sidecar's)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}

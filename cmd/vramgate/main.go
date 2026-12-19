@@ -33,7 +33,7 @@ commands:
   ca renew-intermediate  issue a new intermediate CA (needs the root key)
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   health             show the gateway's aggregate health; exit 0 ok, 1 degraded, 2 failing
-  healthcheck        exit 0 if the gateway answers /healthz (container healthcheck)
+  healthcheck        exit 0 if /healthz answers 200 (container healthcheck; default: the health listener)
   version            print the version
 
 Run "vramgate <command> -h" for the flags of a command.
