@@ -2,6 +2,7 @@ package compose_test
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -67,6 +68,104 @@ func TestServicePolicyRejects(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := policyViolations(t, mutated)
+			for _, v := range got {
+				if strings.HasPrefix(v, c.want) {
+					return
+				}
+			}
+			t.Errorf("no violation starting with %q; got %q", c.want, got)
+		})
+	}
+}
+
+// TestMTLSWiringRejects proves that the wiring check fails on a weakened
+// mTLS posture, a leaked secret or mount, and a component outside its
+// sidecar's namespace; each case mutates an in-memory copy of compose.yaml.
+func TestMTLSWiringRejects(t *testing.T) {
+	svc := func(services map[string]any, name string) map[string]any { return services[name].(map[string]any) }
+	appendTo := func(name, key string, values ...any) func(map[string]any) {
+		return func(services map[string]any) {
+			s := svc(services, name)
+			list, _ := s[key].([]any)
+			s[key] = append(slices.Clone(list), values...)
+		}
+	}
+	set := func(name, key string, v any) func(map[string]any) {
+		return func(services map[string]any) { svc(services, name)[key] = v }
+	}
+	del := func(name, key string) func(map[string]any) {
+		return func(services map[string]any) { delete(svc(services, name), key) }
+	}
+	replaceArg := func(name, from, to string) func(map[string]any) {
+		return func(services map[string]any) {
+			cmd := svc(services, name)["command"].([]any)
+			for i, a := range cmd {
+				if a == from {
+					cmd[i] = to
+				}
+			}
+		}
+	}
+	volume := func(source string, readOnly bool) map[string]any {
+		return map[string]any{"type": "bind", "source": source, "target": "/x", "read_only": readOnly}
+	}
+	both := func(fs ...func(map[string]any)) func(map[string]any) {
+		return func(services map[string]any) {
+			for _, f := range fs {
+				f(services)
+			}
+		}
+	}
+	cases := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+	}{
+		{"vramgate permissive after required", appendTo("vramgate", "command", "--mtls=permissive"), "vramgate: --mtls given twice"},
+		{"vramgate allow-list widened later", appendTo("vramgate", "command", "--mtls-allow=caddy,litellm"), "vramgate: --mtls-allow given twice"},
+		{"vramgate single-dash override", appendTo("vramgate", "command", "-mtls=permissive"), "vramgate: --mtls given twice"},
+		{"vramgate two-word override", appendTo("vramgate", "command", "--mtls", "permissive"), "vramgate: argument"},
+		{"vramgate mTLS off", replaceArg("vramgate", "--mtls=required", "--mtls=off"), "vramgate: --mtls="},
+		{"vramgate allows caddy", replaceArg("vramgate", "--mtls-allow=litellm,prometheus", "--mtls-allow=caddy,litellm,prometheus"), "vramgate: --mtls-allow="},
+		{"vramgate other passphrase file", appendTo("vramgate", "command", "--ca-passphrase-file=/run/secrets/ca_root_passphrase"), "vramgate: --ca-passphrase-file"},
+		{"vramgate entrypoint", set("vramgate", "entrypoint", []any{"/vramgate", "serve", "--mtls=permissive"}), "vramgate: entrypoint"},
+		{"vramgate without mTLS flags", set("vramgate", "command", []any{"serve"}), "vramgate: --"},
+		{"litellm sidecar admits litellm too", both(
+			replaceArg("litellm-sidecar", "--server=0.0.0.0:4443=127.0.0.1:4000:caddy", "--server=0.0.0.0:4443=127.0.0.1:4000:caddy,litellm"),
+			appendTo("litellm-sidecar", "command", "--mtls=permissive")), "litellm-sidecar: "},
+		{"litellm sidecar permissive", appendTo("litellm-sidecar", "command", "--mtls=permissive"), "litellm-sidecar: --mtls=permissive is not allowed"},
+		{"caddy sidecar expects another identity", replaceArg("caddy-sidecar", "--client=127.0.0.1:14000=litellm:4443:litellm", "--client=127.0.0.1:14000=litellm:4443:vramgate"), "caddy-sidecar: routes"},
+		{"extra sidecar route", appendTo("caddy-sidecar", "command", "--server=0.0.0.0:9443=127.0.0.1:8443:litellm"), "caddy-sidecar: routes"},
+		{"ca passphrase for litellm", appendTo("litellm", "secrets", "ca_passphrase"), "litellm: secrets"},
+		{"root passphrase for vramgate", appendTo("vramgate", "secrets", "ca_root_passphrase"), "vramgate: secrets"},
+		{"vramgate without its passphrase", del("vramgate", "secrets"), "vramgate: secrets"},
+		{"pull mounts the data directory", set("pull", "volumes", []any{volume(dataDir, false)}), "pull: mounts"},
+		{"vramgate mounts the root key directory", appendTo("vramgate", "volumes", volume(caRoot, true)), "vramgate: mounts"},
+		{"caddy sidecar reads litellm's key", appendTo("caddy-sidecar", "volumes", volume(dataDir+"/certs/litellm", true)), "caddy-sidecar: mounts"},
+		{"sidecar certificates writable", set("litellm-sidecar", "volumes", []any{volume(dataDir+"/certs/litellm", false)}), "litellm-sidecar: mounts"},
+		{"litellm mounts the pki", appendTo("litellm", "volumes", volume(dataDir+"/pki", true)), "litellm: mounts"},
+		{"caddy in its own namespace", del("caddy", "network_mode"), "caddy: network_mode"},
+		{"litellm in its own namespace", del("litellm", "network_mode"), "litellm: network_mode"},
+		{"caddy publishes", set("caddy", "ports", []any{"8443:8443"}), "caddy: ports"},
+		{"admin listener on every interface", set("caddy-sidecar", "ports", []any{"${VRAMGATE_HTTPS_PORT:-443}:8443", "4001:4001"}), "caddy-sidecar: ports"},
+		{"litellm on every interface", set("litellm", "command", []any{"--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"}), "litellm: command"},
+	}
+	data, err := os.ReadFile("compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var doc map[string]any
+			if err := yaml.Unmarshal(data, &doc); err != nil {
+				t.Fatal(err)
+			}
+			c.mutate(doc["services"].(map[string]any))
+			mutated, err := yaml.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := wiringViolations(t, mutated)
 			for _, v := range got {
 				if strings.HasPrefix(v, c.want) {
 					return

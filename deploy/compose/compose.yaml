@@ -3,11 +3,15 @@
 # the model runtimes through a socket proxy. Setup: README.md next to this
 # file; settings: .env (see .env.example).
 #
-# Every hop behind the edge is mutual TLS (design §6.2): the orchestrator
-# serves its API with mTLS and issues the leaf certificates of caddy and
-# litellm into $VRAMGATE_DATA/certs; a vramgate sidecar in the network
-# namespace of each of the two terminates and originates mTLS for it, so
-# Caddy and LiteLLM speak plain HTTP on their own loopback only.
+# Caddy → LiteLLM → orchestrator is mutual TLS (design §6.2); LiteLLM →
+# Postgres, the orchestrator → socket proxy and the orchestrator → runtimes
+# are plain, each on an internal network of its own. The orchestrator serves
+# its API with mTLS and issues the leaf certificates of caddy and litellm
+# into $VRAMGATE_DATA/certs; a vramgate sidecar terminates and originates
+# mTLS for each of the two. The sidecar owns the network namespace (it joins
+# the networks; the edge one publishes the ports) and Caddy or LiteLLM runs
+# in it (network_mode), speaking plain HTTP on loopback only: a crash or
+# restart of Caddy or LiteLLM rejoins the sidecar's namespace.
 #
 # Every service runs as a non-root user on a read-only root filesystem with
 # all capabilities dropped (checked by compose_test.go). Bind mounts use the
@@ -21,6 +25,8 @@ services:
   caddy:
     image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    # The sidecar's namespace: its edge address and published ports.
+    network_mode: service:caddy-sidecar
     user: "1000:1000"
     read_only: true
     cap_drop: [ALL]
@@ -31,28 +37,30 @@ services:
     environment:
       XDG_DATA_HOME: /tmp/data
       XDG_CONFIG_HOME: /tmp/config
+      # The sites bind only the edge address (Caddyfile), so nothing on the
+      # control network reaches :8443 or :4001.
+      VRAMGATE_EDGE_IP: ${VRAMGATE_EDGE_IP:-10.231.88.10}
     volumes:
       - {type: bind, source: ./caddy/Caddyfile, target: /etc/caddy/Caddyfile, read_only: true, bind: {create_host_path: false}}
       # Single files: the TLS directory itself is 0700 on the host.
       - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/cert.pem", target: /certs/cert.pem, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/key.pem", target: /certs/key.pem, read_only: true, bind: {create_host_path: false}}
-    ports:
-      - "${VRAMGATE_HTTPS_PORT:-443}:8443"
-      # The admin listener (LiteLLM key API): host loopback only.
-      - "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"
-    networks: [edge, control]
     depends_on:
-      litellm-sidecar:
+      caddy-sidecar:
+        condition: service_healthy
+        restart: true
+      litellm:
         condition: service_healthy
 
-  # Caddy's mTLS client: Caddy proxies to 127.0.0.1:14000 in its own network
+  # Caddy's mTLS client: Caddy proxies to 127.0.0.1:14000 in this network
   # namespace; the sidecar forwards over mTLS to the litellm sidecar and
-  # accepts only the identity litellm.
+  # accepts only the identity litellm. It owns the namespace: the edge
+  # network (a fixed address, which Caddy binds), the control network and
+  # the published ports.
   caddy-sidecar:
     image: ${VRAMGATE_IMAGE:-vramgate:local}
     restart: unless-stopped
-    network_mode: service:caddy
-    # The owner of the certificate files (0640, published by vramgate).
+    # The owner of the certificate files (published by vramgate).
     user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
     read_only: true
     cap_drop: [ALL]
@@ -64,6 +72,14 @@ services:
       - sidecar
       - --certs=/certs
       - --client=127.0.0.1:14000=litellm:4443:litellm
+    ports:
+      - "${VRAMGATE_HTTPS_PORT:-443}:8443"
+      # The admin listener (LiteLLM key API): host loopback only.
+      - "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"
+    networks:
+      edge:
+        ipv4_address: ${VRAMGATE_EDGE_IP:-10.231.88.10}
+      control: {}
     volumes:
       # Only its own directory, written by vramgate (it must exist before the
       # first start: README.md, Setup).
@@ -82,6 +98,8 @@ services:
   litellm:
     image: ghcr.io/berriai/litellm-non_root:v1.108.33@sha256:a733a72e11fd4ceafb27c12185723fe4b54c848ff6ba9eac89e3a430db36027a
     restart: unless-stopped
+    # The sidecar's namespace, on the control network as "litellm".
+    network_mode: service:litellm-sidecar
     user: "65534:65534"
     read_only: true
     cap_drop: [ALL]
@@ -107,7 +125,6 @@ services:
       - {type: bind, source: ./litellm/entrypoint.sh, target: /etc/litellm/entrypoint.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LITELLM_CONFIG:-./litellm/prod.yaml}", target: /etc/litellm/config.yaml, read_only: true, bind: {create_host_path: false}}
     secrets: [litellm_master_key, postgres_password]
-    networks: [control]
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
       interval: 10s
@@ -115,16 +132,20 @@ services:
       retries: 3
       start_period: 120s
     depends_on:
+      litellm-sidecar:
+        condition: service_healthy
+        restart: true
       postgres:
         condition: service_healthy
 
   # LiteLLM's mTLS server and client: :4443 accepts only caddy and forwards
   # to LiteLLM on 127.0.0.1:4000; LiteLLM's api_base 127.0.0.1:18090 goes
   # over mTLS to vramgate:8090, which must present the identity vramgate.
+  # It owns the namespace (control network, name litellm); /readyz on
+  # 127.0.0.1:9901 shows whether LiteLLM is reachable in it.
   litellm-sidecar:
     image: ${VRAMGATE_IMAGE:-vramgate:local}
     restart: unless-stopped
-    network_mode: service:litellm
     user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
     read_only: true
     cap_drop: [ALL]
@@ -137,6 +158,9 @@ services:
       - --certs=/certs
       - --server=0.0.0.0:4443=127.0.0.1:4000:caddy
       - --client=127.0.0.1:18090=vramgate:8090:vramgate
+    networks:
+      control:
+        aliases: [litellm]
     volumes:
       - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/litellm", target: /certs, read_only: true, bind: {create_host_path: false}}
     healthcheck:
@@ -146,8 +170,6 @@ services:
       retries: 3
       start_period: 10s
     depends_on:
-      litellm:
-        condition: service_healthy
       vramgate:
         condition: service_healthy
 
@@ -204,21 +226,29 @@ services:
       - --state=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/state.json
       - --admin-socket=/run/vramgate/admin.sock
       - --docker-host=tcp://docker-proxy:2375
-      - --runtime-network=vramgate-runtime
+      - --runtime-network=${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}
       - --instance=${VRAMGATE_INSTANCE:-compose}
-      # mTLS on --listen; plain /healthz and /readyz on 127.0.0.1:8091.
+      # GPU settings; the compose test sets them for a machine without one.
+      - --gpu=${VRAMGATE_GPU:-nvidia-smi}
+      - --vram-budget-mib=${VRAMGATE_VRAM_BUDGET_MIB:-0}
+      - --runtime-gpu=${VRAMGATE_RUNTIME_GPU:-true}
+      # mTLS on --listen; plain /healthz and /readyz on 127.0.0.1:8091. Fixed
+      # (compose_test.go pins them); only the leaf lifetime is a setting.
       - --mtls=required
       - --pki-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki
       - --mtls-certs-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs
       - --mtls-issue=caddy,litellm
       - --mtls-allow=litellm,prometheus
+      - --mtls-leaf-ttl=${VRAMGATE_LEAF_TTL:-168h}
     volumes:
       # The same path inside and outside: the Docker daemon resolves the
-      # model mounts of runtime containers on the host.
+      # model mounts of runtime containers on the host. Never the root key
+      # directory (VRAMGATE_CA_ROOT), which lies outside it.
       - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", target: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", bind: {create_host_path: false}}
       # The admin socket, for the host CLI.
       - {type: bind, source: "${VRAMGATE_RUN:-/run/vramgate}", target: /run/vramgate, bind: {create_host_path: false}}
       - {type: bind, source: "${VRAMGATE_CATALOG:-../../catalog/prod.yaml}", target: /etc/vramgate/catalog.yaml, read_only: true, bind: {create_host_path: false}}
+    # The intermediate's passphrase only; never ca_root_passphrase.
     secrets: [ca_passphrase]
     networks: [control, runtime, docker-api]
     healthcheck:
@@ -284,13 +314,17 @@ services:
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
     volumes:
-      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", target: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}", bind: {create_host_path: false}}
+      # The model store only: this container is on the internet, and the
+      # rest of the data directory holds the CA and the leaf keys.
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/models", target: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/models", bind: {create_host_path: false}}
       - {type: bind, source: "${VRAMGATE_CATALOG:-../../catalog/prod.yaml}", target: /etc/vramgate/catalog.yaml, read_only: true, bind: {create_host_path: false}}
     networks: [egress]
 
   # The CA, once (README.md, Setup): docker compose --profile tools run --rm ca
-  # Other subcommands: ... run --rm ca status --pki-dir=/pki (or
-  # renew-intermediate --pki-dir=/pki --passphrase-file=/run/secrets/ca_passphrase).
+  # The root key goes to VRAMGATE_CA_ROOT, encrypted with ca_root_passphrase;
+  # neither is ever given to the orchestrator, and both belong off the box
+  # after init. Other subcommands: ... run --rm ca status --pki-dir=/pki
+  # --root-dir=/ca-root, or renew-intermediate with the flags of init.
   ca:
     image: ${VRAMGATE_IMAGE:-vramgate:local}
     profiles: [tools]
@@ -302,19 +336,24 @@ services:
     pids_limit: 50
     mem_limit: 256m
     entrypoint: [/vramgate, ca]
-    command: [init, --pki-dir=/pki, --passphrase-file=/run/secrets/ca_passphrase]
+    command: [init, --pki-dir=/pki, --root-dir=/ca-root, --passphrase-file=/run/secrets/ca_passphrase, --root-passphrase-file=/run/secrets/ca_root_passphrase]
     volumes:
       - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki", target: /pki, bind: {create_host_path: false}}
-    secrets: [ca_passphrase]
+      - {type: bind, source: "${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}", target: /ca-root, bind: {create_host_path: false}}
+    secrets: [ca_passphrase, ca_root_passphrase]
 
 networks:
   edge:
     name: vramgate-edge
+    # Fixed, so that Caddy can bind its address on it (caddy-sidecar).
+    ipam:
+      config:
+        - subnet: ${VRAMGATE_EDGE_SUBNET:-10.231.88.0/24}
   control:
     name: vramgate-control
     internal: true
   runtime:
-    name: vramgate-runtime
+    name: ${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}
     internal: true
   docker-api:
     name: vramgate-docker-api
@@ -329,6 +368,9 @@ secrets:
     file: ${VRAMGATE_SECRETS:-./secrets}/postgres_password
   ca_passphrase:
     file: ${VRAMGATE_SECRETS:-./secrets}/ca_passphrase
+  # Only the ca tool: keep it off the box after ca init (README.md, mTLS).
+  ca_root_passphrase:
+    file: ${VRAMGATE_SECRETS:-./secrets}/ca_root_passphrase
 
 volumes:
   pgdata:

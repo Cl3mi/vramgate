@@ -24,13 +24,53 @@ type service struct {
 	PidsLimit   int      `yaml:"pids_limit"`
 	MemLimit    string   `yaml:"mem_limit"`
 	Ports       []string `yaml:"ports"`
-	Networks    []string `yaml:"networks"`
+	Networks    networks `yaml:"networks"`
 	Command     []string `yaml:"command"`
+}
+
+// networks are the networks of a service, in the short (list) or long
+// (map) syntax; names are sorted, attached holds the long syntax's settings.
+type networks struct {
+	names    []string
+	attached map[string]attachment
+}
+
+type attachment struct {
+	IPv4    string   `yaml:"ipv4_address"`
+	Aliases []string `yaml:"aliases"`
+}
+
+func (n *networks) UnmarshalYAML(v *yaml.Node) error {
+	if v.Kind == yaml.SequenceNode {
+		if err := v.Decode(&n.names); err != nil {
+			return err
+		}
+		slices.Sort(n.names)
+		return nil
+	}
+	if err := v.Decode(&n.attached); err != nil {
+		return err
+	}
+	n.names = slices.Sorted(maps.Keys(n.attached))
+	return nil
 }
 
 type network struct {
 	Name     string `yaml:"name"`
 	Internal bool   `yaml:"internal"`
+	IPAM     struct {
+		Config []struct {
+			Subnet string `yaml:"subnet"`
+		} `yaml:"config"`
+	} `yaml:"ipam"`
+}
+
+// subnet is the network's one fixed subnet, or "".
+func (n network) subnet() string {
+	if len(n.IPAM.Config) != 1 {
+		return ""
+	}
+	return n.IPAM.Config[0].Subnet
 }
 
 type composeFile struct {
@@ -76,9 +116,9 @@ var serviceKeys = map[string]bool{
 
 // exceptions are the keys that only one service may set, each with its only
 // allowed value (design §6.4): vramgate needs the host PID namespace and the
-// GPU for nvidia-smi, docker-proxy the group of the Docker socket; each mTLS
-// sidecar joins the network namespace of the one service it serves (design
-// §6.2), and the ca tool has no network.
+// GPU for nvidia-smi, docker-proxy the group of the Docker socket; Caddy and
+// LiteLLM run in the network namespace of their mTLS sidecar (design §6.2),
+// and the ca tool has no network.
 var exceptions = map[string]map[string]any{
 	"vramgate": {
 		"pid":     "host",
@@ -87,9 +127,9 @@ var exceptions = map[string]map[string]any{
 	"docker-proxy": {
 		"group_add": []any{"${DOCKER_GID:?set DOCKER_GID in .env}"},
 	},
-	"caddy-sidecar":   {"network_mode": "service:caddy"},
-	"litellm-sidecar": {"network_mode": "service:litellm"},
-	"ca":              {"network_mode": "none"},
+	"caddy":   {"network_mode": "service:caddy-sidecar"},
+	"litellm": {"network_mode": "service:litellm-sidecar"},
+	"ca":      {"network_mode": "none"},
 }
 
 // policyViolations checks the container policy of every service in a
@@ -176,27 +216,43 @@ func TestServicePolicy(t *testing.T) {
 	}
 }
 
+// The defaults of the edge network's fixed subnet and of the address Caddy
+// binds on it.
+const (
+	edgeSubnet = "${VRAMGATE_EDGE_SUBNET:-10.231.88.0/24}"
+	edgeIP     = "${VRAMGATE_EDGE_IP:-10.231.88.10}"
+)
+
 func TestNetworks(t *testing.T) {
 	f := load(t)
 	want := map[string]network{
 		"edge":       {Name: "vramgate-edge"},
 		"control":    {Name: "vramgate-control", Internal: true},
-		"runtime":    {Name: "vramgate-runtime", Internal: true},
+		"runtime":    {Name: "${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}", Internal: true},
 		"docker-api": {Name: "vramgate-docker-api", Internal: true},
 		"egress":     {Name: "vramgate-egress"},
 	}
-	if !maps.Equal(f.Networks, want) {
-		t.Errorf("networks %+v, want %+v", f.Networks, want)
+	if got := slices.Sorted(maps.Keys(f.Networks)); !slices.Equal(got, slices.Sorted(maps.Keys(want))) {
+		t.Errorf("networks %v, want %v", got, slices.Sorted(maps.Keys(want)))
 	}
-	// The sidecars share the network namespace of caddy and litellm, the ca
-	// tool has none (network_mode, checked by the policy).
+	for name, w := range want {
+		got := f.Networks[name]
+		if got.Name != w.Name || got.Internal != w.Internal {
+			t.Errorf("network %s: name %q internal %v, want %q %v", name, got.Name, got.Internal, w.Name, w.Internal)
+		}
+		if sub := got.subnet(); (name == "edge") != (sub != "") || (name == "edge" && sub != edgeSubnet) {
+			t.Errorf("network %s: subnet %q (only edge has one: %s)", name, sub, edgeSubnet)
+		}
+	}
+	// Caddy and LiteLLM share the network namespace of their sidecars, the
+	// ca tool has none (network_mode, checked by the policy and below).
 	members := map[string][]string{
-		"caddy":           {"edge", "control"},
-		"caddy-sidecar":   nil,
-		"litellm":         {"control"},
-		"litellm-sidecar": nil,
+		"caddy":           nil,
+		"caddy-sidecar":   {"control", "edge"},
+		"litellm":         nil,
+		"litellm-sidecar": {"control"},
 		"postgres":        {"control"},
-		"vramgate":        {"control", "runtime", "docker-api"},
+		"vramgate":        {"control", "docker-api", "runtime"},
 		"docker-proxy":    {"docker-api"},
 		"pull":            {"egress"},
 		"ca":              nil,
@@ -205,7 +261,7 @@ func TestNetworks(t *testing.T) {
 		t.Fatalf("services %v, want %v", got, slices.Sorted(maps.Keys(members)))
 	}
 	for name, nets := range members {
-		if got := f.Services[name].Networks; !slices.Equal(got, nets) {
+		if got := f.Services[name].Networks.names; !slices.Equal(got, nets) {
 			t.Errorf("%s: networks %v, want %v", name, got, nets)
 		}
 	}
@@ -215,62 +271,276 @@ func TestNetworks(t *testing.T) {
 	}
 }
 
-func TestOnlyCaddyPublishesPorts(t *testing.T) {
+// TestCaddyBindsEdgeOnly: Caddy's sites listen only on the fixed edge
+// address, which the caddy sidecar holds and Caddy is told; nothing on the
+// control network reaches them (design §6.2).
+func TestCaddyBindsEdgeOnly(t *testing.T) {
 	f := load(t)
-	for name, s := range f.Services {
-		if name != "caddy" && len(s.Ports) > 0 {
-			t.Errorf("%s publishes %v", name, s.Ports)
+	var raw struct {
+		Services map[string]struct {
+			Environment map[string]string `yaml:"environment"`
+		} `yaml:"services"`
+	}
+	data, err := os.ReadFile("compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.Services["caddy-sidecar"].Networks.attached["edge"].IPv4; got != edgeIP {
+		t.Errorf("caddy-sidecar: edge ipv4_address %q, want %s", got, edgeIP)
+	}
+	if got := raw.Services["caddy"].Environment["VRAMGATE_EDGE_IP"]; got != edgeIP {
+		t.Errorf("caddy: VRAMGATE_EDGE_IP %q, want %s", got, edgeIP)
+	}
+	caddyfile, err := os.ReadFile("caddy/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sites := 0
+	lines := strings.Split(string(caddyfile), "\n")
+	for i, line := range lines {
+		// A site block: a line at column 0 that opens a block and is not a
+		// snippet "(name) {" or the global options "{".
+		if !strings.HasSuffix(line, "{") || line == "{" || strings.HasPrefix(line, "(") || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		sites++
+		if i+1 >= len(lines) || strings.TrimSpace(lines[i+1]) != "bind {$VRAMGATE_EDGE_IP}" {
+			t.Errorf("Caddyfile site %q does not start with bind {$VRAMGATE_EDGE_IP}", line)
 		}
 	}
-	want := []string{"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"}
-	if got := f.Services["caddy"].Ports; !slices.Equal(got, want) {
-		t.Errorf("caddy ports %v, want %v (the admin listener on loopback only)", got, want)
+	if sites != 2 {
+		t.Errorf("Caddyfile has %d sites, want 2 (:8443 and :4001)", sites)
 	}
 }
 
-// TestMTLSWiring pins the mTLS of design §6.2: vramgate requires client
-// certificates and issues the sidecars' leaves; each sidecar runs as
-// vramgate's user (the owner of the 0640 key files) and mounts only its own
-// certificate directory, read-only.
+// TestTestOverlay: the compose test (test/compose/compose.test.yaml) runs
+// compose.yaml's own commands; it may only drop vramgate's GPU access and
+// rename the networks. Its GPU, budget and leaf lifetime settings go through
+// the variables of vramgate's command.
+func TestTestOverlay(t *testing.T) {
+	data, err := os.ReadFile("../../test/compose/compose.test.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var overlay struct {
+		Services map[string]map[string]any `yaml:"services"`
+		Networks map[string]map[string]any `yaml:"networks"`
+		Rest     map[string]any            `yaml:",inline"`
+	}
+	if err := yaml.Unmarshal(data, &overlay); err != nil {
+		t.Fatal(err)
+	}
+	if len(overlay.Rest) > 0 {
+		t.Errorf("overlay sets %v", slices.Sorted(maps.Keys(overlay.Rest)))
+	}
+	if got := slices.Sorted(maps.Keys(overlay.Services)); !slices.Equal(got, []string{"vramgate"}) {
+		t.Errorf("overlay changes services %v, want only vramgate", got)
+	}
+	if got := slices.Sorted(maps.Keys(overlay.Services["vramgate"])); !slices.Equal(got, []string{"devices", "pid"}) {
+		t.Errorf("overlay changes vramgate's %v, want only devices and pid", got)
+	}
+	for name, n := range overlay.Networks {
+		if got := slices.Sorted(maps.Keys(n)); !slices.Equal(got, []string{"name"}) {
+			t.Errorf("overlay network %s sets %v, want only its name", name, got)
+		}
+	}
+}
+
+// wiring pins the security-relevant settings of design §6.2 per service:
+// the mTLS flags (each flag once, so no later one overrides it), the
+// sidecar routes, the secrets, the mounts of the data directory and the
+// root key directory, the network namespaces and the published ports.
+type wiring struct {
+	// flags are exact values of single-occurrence flags; routes the exact
+	// --server/--client values of a sidecar, in order; allowed the only
+	// flags the command may have (with flags and routes).
+	flags   map[string]string
+	routes  []string
+	allowed []string
+	// first is the subcommand the command starts with.
+	first string
+}
+
+const (
+	dataDir = "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}"
+	caRoot  = "${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}"
+)
+
+var wantWiring = map[string]wiring{
+	"vramgate": {
+		first: "serve",
+		flags: map[string]string{
+			"listen": "0.0.0.0:8090", "mtls": "required", "mtls-allow": "litellm,prometheus", "mtls-issue": "caddy,litellm",
+			"pki-dir": dataDir + "/pki", "mtls-certs-dir": dataDir + "/certs",
+			"runtime-network": "${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}",
+			"gpu":             "${VRAMGATE_GPU:-nvidia-smi}", "vram-budget-mib": "${VRAMGATE_VRAM_BUDGET_MIB:-0}",
+			"runtime-gpu": "${VRAMGATE_RUNTIME_GPU:-true}", "mtls-leaf-ttl": "${VRAMGATE_LEAF_TTL:-168h}",
+		},
+		allowed: []string{"catalog", "store", "state", "admin-socket", "docker-host", "instance"},
+	},
+	"caddy-sidecar": {
+		first:  "sidecar",
+		flags:  map[string]string{"certs": "/certs"},
+		routes: []string{"--client=127.0.0.1:14000=litellm:4443:litellm"},
+	},
+	"litellm-sidecar": {
+		first:  "sidecar",
+		flags:  map[string]string{"certs": "/certs"},
+		routes: []string{"--server=0.0.0.0:4443=127.0.0.1:4000:caddy", "--client=127.0.0.1:18090=vramgate:8090:vramgate"},
+	},
+	"ca": {
+		first: "init",
+		flags: map[string]string{
+			"pki-dir": "/pki", "root-dir": "/ca-root",
+			"passphrase-file": "/run/secrets/ca_passphrase", "root-passphrase-file": "/run/secrets/ca_root_passphrase",
+		},
+	},
+}
+
+// wantSecrets are the secrets of each service; the others get none.
+var wantSecrets = map[string][]string{
+	"litellm":  {"litellm_master_key", "postgres_password"},
+	"postgres": {"postgres_password"},
+	"vramgate": {"ca_passphrase"},
+	"ca":       {"ca_passphrase", "ca_root_passphrase"},
+}
+
+// wantMounts are, per service, the mounts from the data directory or the
+// root key directory (source -> read-only); the others have none.
+var wantMounts = map[string]map[string]bool{
+	"vramgate":        {dataDir: false},
+	"caddy-sidecar":   {dataDir + "/certs/caddy": true},
+	"litellm-sidecar": {dataDir + "/certs/litellm": true},
+	"pull":            {dataDir + "/models": false},
+	"ca":              {dataDir + "/pki": false, caRoot: false},
+}
+
+// wantEntrypoints are the only entrypoints; the orchestrator and the
+// sidecars run the image's, so their flags are all in command.
+var wantEntrypoints = map[string][]string{
+	"litellm": {"/bin/sh", "/etc/litellm/entrypoint.sh"},
+	"pull":    {"/vramgate", "models", "pull", "--catalog=/etc/vramgate/catalog.yaml", "--store=" + dataDir + "/models"},
+	"ca":      {"/vramgate", "ca"},
+}
+
+// wantPorts: only the caddy sidecar publishes, the admin listener on the
+// host's loopback only.
+var wantPorts = map[string][]string{
+	"caddy-sidecar": {"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"},
+}
+
+// wiringViolations checks the wiring of a compose file.
+func wiringViolations(t *testing.T, raw []byte) []string {
+	t.Helper()
+	f := parse(t, raw)
+	var doc struct {
+		Services map[string]struct {
+			Secrets    []string `yaml:"secrets"`
+			Volumes    []any    `yaml:"volumes"`
+			Entrypoint []string `yaml:"entrypoint"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var v []string
+	bad := func(format string, args ...any) { v = append(v, fmt.Sprintf(format, args...)) }
+	for name, w := range wantWiring {
+		cmd := f.Services[name].Command
+		if len(cmd) == 0 || cmd[0] != w.first {
+			bad("%s: command %v, want %s first", name, cmd, w.first)
+			continue
+		}
+		seen := map[string]string{}
+		var routes []string
+		for _, arg := range cmd[1:] {
+			flag, value, ok := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+			switch {
+			case !strings.HasPrefix(arg, "-") || !ok:
+				bad("%s: argument %q is not -flag=value", name, arg)
+			case flag == "server" || flag == "client":
+				routes = append(routes, "--"+flag+"="+value)
+			case seen[flag] != "":
+				bad("%s: --%s given twice (%s, then %s)", name, flag, seen[flag], value)
+			case w.flags[flag] == "" && !slices.Contains(w.allowed, flag):
+				bad("%s: --%s=%s is not allowed", name, flag, value)
+			default:
+				seen[flag] = value
+			}
+		}
+		for flag, want := range w.flags {
+			if got := seen[flag]; got != want {
+				bad("%s: --%s=%q, want %q", name, flag, got, want)
+			}
+		}
+		if !slices.Equal(routes, w.routes) {
+			bad("%s: routes %v, want %v", name, routes, w.routes)
+		}
+	}
+	for name, s := range doc.Services {
+		if got, want := slices.Sorted(slices.Values(s.Secrets)), wantSecrets[name]; !slices.Equal(got, want) {
+			bad("%s: secrets %v, want %v", name, got, want)
+		}
+		if !slices.Equal(s.Entrypoint, wantEntrypoints[name]) {
+			bad("%s: entrypoint %v, want %v", name, s.Entrypoint, wantEntrypoints[name])
+		}
+		mounts := map[string]bool{}
+		for _, vol := range s.Volumes {
+			if source, readOnly := mount(vol); strings.Contains(source, "${VRAMGATE_DATA") || strings.Contains(source, "${VRAMGATE_CA_ROOT") {
+				mounts[source] = readOnly
+			}
+		}
+		if want := wantMounts[name]; !maps.Equal(mounts, want) {
+			bad("%s: mounts %v, want %v", name, mounts, want)
+		}
+		if got := f.Services[name].Ports; !slices.Equal(got, wantPorts[name]) {
+			bad("%s: ports %v, want %v", name, got, wantPorts[name])
+		}
+	}
+	// Caddy and LiteLLM run in their sidecars' namespaces: present, not
+	// just allowed (the policy checks the value if set).
+	var modes struct {
+		Services map[string]struct {
+			NetworkMode string `yaml:"network_mode"`
+		} `yaml:"services"`
+	}
+	if err := yaml.Unmarshal(raw, &modes); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"caddy": "service:caddy-sidecar", "litellm": "service:litellm-sidecar", "ca": "none"} {
+		if got := modes.Services[name].NetworkMode; got != want {
+			bad("%s: network_mode %q, want %q", name, got, want)
+		}
+	}
+	// LiteLLM listens on its loopback only: the sidecar is the only way in.
+	if c := f.Services["litellm"].Command; !slices.Contains(c, "--host") || slices.Index(c, "--host") == len(c)-1 || c[slices.Index(c, "--host")+1] != "127.0.0.1" {
+		bad("litellm: command %v, want --host 127.0.0.1", c)
+	}
+	// The sidecar's name on the control network, which the caddy sidecar
+	// and the litellm leaf (DNS SAN litellm) use.
+	if got := f.Services["litellm-sidecar"].Networks.attached["control"].Aliases; !slices.Equal(got, []string{"litellm"}) {
+		bad("litellm-sidecar: control aliases %v, want [litellm]", got)
+	}
+	// The sidecars read the key files as their owner.
+	for _, name := range []string{"caddy-sidecar", "litellm-sidecar"} {
+		if s := f.Services[name]; s.Image != localImage || s.User != f.Services["vramgate"].User {
+			bad("%s: image %q user %q, want vramgate's", name, s.Image, s.User)
+		}
+	}
+	slices.Sort(v)
+	return v
+}
+
+// TestMTLSWiring pins the wiring of design §6.2 (see wiring).
 func TestMTLSWiring(t *testing.T) {
 	data, err := os.ReadFile("compose.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := parse(t, data)
-	var raw struct {
-		Services map[string]map[string]any `yaml:"services"`
-	}
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		t.Fatal(err)
-	}
-	vg := f.Services["vramgate"]
-	for _, flag := range []string{"--mtls=required", "--mtls-issue=caddy,litellm", "--mtls-allow=litellm,prometheus"} {
-		if !slices.Contains(vg.Command, flag) {
-			t.Errorf("vramgate command lacks %s", flag)
-		}
-	}
-	for _, svc := range []string{"caddy", "litellm"} {
-		name := svc + "-sidecar"
-		s := f.Services[name]
-		if s.Image != localImage || s.User != vg.User {
-			t.Errorf("%s: image %q user %q, want vramgate's %q %q", name, s.Image, s.User, localImage, vg.User)
-		}
-		if len(s.Command) == 0 || s.Command[0] != "sidecar" || !slices.Contains(s.Command, "--certs=/certs") {
-			t.Errorf("%s: command %v, want sidecar --certs=/certs ...", name, s.Command)
-		}
-		volumes, _ := raw.Services[name]["volumes"].([]any)
-		want := "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/" + svc
-		if len(volumes) != 1 {
-			t.Errorf("%s: volumes %v, want only %s", name, volumes, want)
-			continue
-		}
-		if source, readOnly := mount(volumes[0]); source != want || !readOnly {
-			t.Errorf("%s: volume %v, want %s read-only", name, volumes[0], want)
-		}
-	}
-	// The sidecar is the only way in: LiteLLM listens on its loopback.
-	if c := f.Services["litellm"].Command; !slices.Contains(c, "--host") || slices.Index(c, "--host") == len(c)-1 || c[slices.Index(c, "--host")+1] != "127.0.0.1" {
-		t.Errorf("litellm command %v, want --host 127.0.0.1", c)
+	for _, v := range wiringViolations(t, data) {
+		t.Error(v)
 	}
 }

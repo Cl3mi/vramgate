@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Creates the secrets of the compose stack: the LiteLLM master key, the
-# Postgres password and the passphrase of the CA keys, one file each in DIR
-# (default: secrets/ next to this script). Existing files are kept: the
-# Postgres password is fixed in the database volume when it is first
-# created, the CA passphrase in the encrypted keys of vramgate ca init.
+# Postgres password, the CA passphrase (the intermediate key, given to the
+# orchestrator) and the root CA passphrase (the root key, given only to the
+# ca tool), one file each in DIR (default: secrets/ next to this script).
+# Existing files are kept: the Postgres password is fixed in the database
+# volume when it is first created, the passphrases in the encrypted keys of
+# vramgate ca init.
+#
+# Move ca_root_passphrase off this machine after ca init, with the root key
+# (README.md, mTLS): it is written only together with a new ca_passphrase,
+# so a later run does not put a new, useless one in its place.
 #
 # Compose mounts file secrets with the host file's owner and mode, so the
 # files are 0644 (readable by the container users 65534 and 70, and by the
@@ -32,4 +38,9 @@ write() {
 # safe inside the database URL.
 write litellm_master_key "sk-$(openssl rand -hex 32)"
 write postgres_password "$(openssl rand -hex 32)"
+if [ -e "$dir/ca_passphrase" ] && [ ! -e "$dir/ca_root_passphrase" ]; then
+  echo "skipped $dir/ca_root_passphrase (the CA exists; its root passphrase belongs off this machine)"
+else
+  write ca_root_passphrase "$(openssl rand -hex 32)"
+fi
 write ca_passphrase "$(openssl rand -hex 32)"

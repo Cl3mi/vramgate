@@ -1,40 +1,23 @@
 # Overrides of the compose test (test/compose/run.sh) for a machine without
-# a GPU: vramgate gets no GPU device and no host PID namespace, a fixed VRAM
-# budget, and starts its (fake) runtimes without the GPU. The networks get
-# names of their own (per run, VRAMGATE_TEST_ID), so the test never touches a
-# deployed stack or another run. Leaves live one minute (renewed every 40 s),
-# so the test sees certificates rotate under load.
+# a GPU: vramgate gets no GPU device and no host PID namespace. Everything
+# else, the commands included, is compose.yaml's own: run.sh sets the GPU,
+# budget and leaf-lifetime variables of vramgate's command (no GPU, a fixed
+# VRAM budget, runtimes without the GPU, one-minute leaves renewed every
+# 40 s, so the test sees certificates rotate under load), and the edge
+# subnet. The networks get names of their own (per run, VRAMGATE_TEST_ID;
+# the runtime network through VRAMGATE_RUNTIME_NETWORK), so the test never
+# touches a deployed stack or another run. compose_test.go (TestTestOverlay)
+# keeps this file to that.
 services:
   vramgate:
     pid: !reset null
     devices: !reset []
-    command:
-      - serve
-      - --listen=0.0.0.0:8090
-      - --catalog=/etc/vramgate/catalog.yaml
-      - --store=${VRAMGATE_DATA:?}/models
-      - --state=${VRAMGATE_DATA:?}/state.json
-      - --admin-socket=/run/vramgate/admin.sock
-      - --docker-host=tcp://docker-proxy:2375
-      - --runtime-network=vramgate-test-${VRAMGATE_TEST_ID:?}-runtime
-      - --instance=${VRAMGATE_INSTANCE:?}
-      - --gpu=none
-      - --vram-budget-mib=8192
-      - --runtime-gpu=false
-      - --mtls=required
-      - --pki-dir=${VRAMGATE_DATA:?}/pki
-      - --mtls-certs-dir=${VRAMGATE_DATA:?}/certs
-      - --mtls-issue=caddy,litellm
-      - --mtls-allow=litellm,prometheus
-      - --mtls-leaf-ttl=1m
 
 networks:
   edge:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-edge
   control:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-control
-  runtime:
-    name: vramgate-test-${VRAMGATE_TEST_ID:?}-runtime
   docker-api:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-docker-api
   egress:
