@@ -168,9 +168,11 @@ services:
       - -logjson
       - -listenip=0.0.0.0
       - -allowfrom=vramgate
-      - '-allowGET=/v1\.45/(containers/json|containers/[a-zA-Z0-9_.-]+/(json|logs)|images/[a-zA-Z0-9_./:@-]+/json)'
-      - '-allowPOST=/v1\.45/(containers/create|containers/[a-zA-Z0-9_.-]+/(start|stop)|images/create)'
-      - '-allowDELETE=/v1\.45/containers/[a-zA-Z0-9_.-]+'
+      # Ids, names and path segments start with a letter or digit, so a
+      # dot segment (..) never matches.
+      - '-allowGET=/v1\.45/(containers/json|containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/(json|logs)|images/([a-zA-Z0-9][a-zA-Z0-9_.:-]*/)*[a-zA-Z0-9][a-zA-Z0-9_.:@-]*/json)'
+      - '-allowPOST=/v1\.45/(containers/create|containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/(start|stop)|images/create)'
+      - '-allowDELETE=/v1\.45/containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*'
       - -allowbindmountfrom=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/models
     networks: [docker-api]
 

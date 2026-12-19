@@ -20,7 +20,8 @@ import (
 // matches the regular expression of its method (-allowGET=…, anchored at
 // both ends). fakeEngine records every request the tests of this package
 // send, and TestMain checks each one against that allowlist after the run:
-// a new Docker call fails here until the allowlist admits it.
+// a new Docker call fails here until the allowlist admits it. Only calls the
+// tests make are checked, so every Docker call needs a test that makes it.
 
 var composeFile = filepath.Join("..", "..", "..", "deploy", "compose", "compose.yaml")
 
@@ -121,6 +122,8 @@ func TestSocketProxyAllowlist(t *testing.T) {
 		{http.MethodGet, "/" + apiVersion + "/containers/" + id + "/json"},
 		{http.MethodGet, "/" + apiVersion + "/containers/" + id + "/logs"},
 		{http.MethodGet, "/" + apiVersion + "/images/ghcr.io/org/img@" + digest + "/json"},
+		{http.MethodGet, "/" + apiVersion + "/images/127.0.0.1:5000/img@" + digest + "/json"},
+		{http.MethodGet, "/" + apiVersion + "/containers/vramgate-compose-qwen2.5-0.5b-instruct/json"},
 		{http.MethodPost, "/" + apiVersion + "/containers/create"},
 		{http.MethodPost, "/" + apiVersion + "/containers/" + id + "/start"},
 		{http.MethodPost, "/" + apiVersion + "/containers/" + id + "/stop"},
@@ -153,6 +156,13 @@ func TestSocketProxyAllowlist(t *testing.T) {
 		{http.MethodDelete, "/" + apiVersion + "/images/" + id},
 		{http.MethodDelete, "/" + apiVersion + "/networks/" + id},
 		{http.MethodHead, "/" + apiVersion + "/containers/json"},
+		// Dot segments: the daemon cleans paths, these must not reach it.
+		{http.MethodGet, "/" + apiVersion + "/containers/../json"},
+		{http.MethodGet, "/" + apiVersion + "/containers/../info/json"},
+		{http.MethodGet, "/" + apiVersion + "/images/../../info/json"},
+		{http.MethodGet, "/" + apiVersion + "/images/ghcr.io/../../../info/json"},
+		{http.MethodPost, "/" + apiVersion + "/containers/../start"},
+		{http.MethodDelete, "/" + apiVersion + "/containers/.."},
 	} {
 		if allowed(rules, c.method, c.path) {
 			t.Errorf("admitted: %s %s", c.method, c.path)
