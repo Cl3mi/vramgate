@@ -25,6 +25,15 @@ const keyPEMType = "VRAMGATE ENCRYPTED PRIVATE KEY"
 // figure for HMAC-SHA256). Tests lower it; reading honours the file's count.
 var kdfIterations = 600_000
 
+// SetKDFIterationsForTest lowers the work factor of new key files and
+// returns a function that restores it. Only tests call it: 600 000 rounds
+// per key make suites that create CAs slow, especially under -race.
+func SetKDFIterationsForTest(n int) (restore func()) {
+	old := kdfIterations
+	kdfIterations = n
+	return func() { kdfIterations = old }
+}
+
 // maxKDFIterations bounds the count a key file may demand, so a corrupted
 // header cannot stall a start for hours.
 const maxKDFIterations = 10_000_000

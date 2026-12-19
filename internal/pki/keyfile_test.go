@@ -14,7 +14,7 @@ import (
 func TestMain(m *testing.M) {
 	// 600 000 PBKDF2 rounds per key make the suite slow under -race; the
 	// count is stored in each key file, so files written here still decrypt.
-	kdfIterations = 1000
+	SetKDFIterationsForTest(1000)
 	os.Exit(m.Run())
 }
 

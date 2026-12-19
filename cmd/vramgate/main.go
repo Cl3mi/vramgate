@@ -28,6 +28,9 @@ commands:
   models deactivate  stop serving models and unload them (--all: every model)
   models swap        point an alias at another model: swap <alias> <from> <to>
   models standby     put idle models to sleep (vLLM sleep mode); a request wakes them
+  ca init            create the mTLS root and intermediate CA (--passphrase-file)
+  ca status          show the CA certificates; exit 1 if the intermediate has < 30 days left
+  ca renew-intermediate  issue a new intermediate CA (needs the root key)
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   healthcheck        exit 0 if the gateway answers /healthz (container healthcheck)
   version            print the version
@@ -114,6 +117,11 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 		case "standby":
 			return cmdModelsStandby(ctx, args[2:], out)
 		}
+	case "ca":
+		if len(args) < 2 {
+			return fmt.Errorf("%w: ca needs a subcommand: init, status or renew-intermediate", errUsage)
+		}
+		return cmdCA(ctx, args[1], args[2:], out)
 	case "litellm-config":
 		return cmdLiteLLMConfig(args[1:], out)
 	case "healthcheck":
