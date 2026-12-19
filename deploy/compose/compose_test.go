@@ -3,8 +3,10 @@
 package compose_test
 
 import (
+	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -42,6 +44,11 @@ func load(t *testing.T) composeFile {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return parse(t, data)
+}
+
+func parse(t *testing.T, data []byte) composeFile {
+	t.Helper()
 	var f composeFile
 	if err := yaml.Unmarshal(data, &f); err != nil {
 		t.Fatal(err)
@@ -54,33 +61,113 @@ const localImage = "${VRAMGATE_IMAGE:-vramgate:local}"
 
 var pinned = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 
-func TestServicePolicy(t *testing.T) {
-	f := load(t)
-	if len(f.Services) == 0 {
-		t.Fatal("no services")
+// serviceKeys are the keys any service may set. Every other key fails the
+// policy, among them privileged, cap_add, network_mode, ipc, uts,
+// userns_mode, cgroup, gpus, deploy, sysctls and volumes_from: a new key
+// needs a deliberate entry here.
+var serviceKeys = map[string]bool{
+	"image": true, "restart": true, "user": true, "read_only": true,
+	"cap_drop": true, "security_opt": true, "pids_limit": true, "mem_limit": true,
+	"shm_size": true, "tmpfs": true, "environment": true, "volumes": true,
+	"secrets": true, "ports": true, "networks": true, "depends_on": true,
+	"entrypoint": true, "command": true, "healthcheck": true,
+	"stop_grace_period": true, "profiles": true,
+}
+
+// exceptions are the keys that only one service may set, each with its only
+// allowed value (design §6.4): vramgate needs the host PID namespace and the
+// GPU for nvidia-smi, docker-proxy the group of the Docker socket.
+var exceptions = map[string]map[string]any{
+	"vramgate": {
+		"pid":     "host",
+		"devices": []any{"nvidia.com/gpu=all"},
+	},
+	"docker-proxy": {
+		"group_add": []any{"${DOCKER_GID:?set DOCKER_GID in .env}"},
+	},
+}
+
+// policyViolations checks the container policy of every service in a
+// compose file; each violation starts with "<service>: <key>".
+func policyViolations(t *testing.T, data []byte) []string {
+	t.Helper()
+	f := parse(t, data)
+	var raw struct {
+		Services map[string]map[string]any `yaml:"services"`
 	}
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.Services) == 0 {
+		return []string{"no services"}
+	}
+	var v []string
+	bad := func(format string, args ...any) { v = append(v, fmt.Sprintf(format, args...)) }
 	for name, s := range f.Services {
+		for _, key := range slices.Sorted(maps.Keys(raw.Services[name])) {
+			value := raw.Services[name][key]
+			if want, ok := exceptions[name][key]; ok {
+				if !reflect.DeepEqual(value, want) {
+					bad("%s: %s %v, want %v", name, key, value, want)
+				}
+			} else if !serviceKeys[key] {
+				bad("%s: %s is not allowed", name, key)
+			}
+		}
 		if s.Image != localImage && !pinned.MatchString(s.Image) {
-			t.Errorf("%s: image %q is not pinned by digest", name, s.Image)
+			bad("%s: image %q is not pinned by digest", name, s.Image)
 		}
 		if !s.ReadOnly {
-			t.Errorf("%s: read_only is not set", name)
+			bad("%s: read_only is not set", name)
 		}
 		if !slices.Equal(s.CapDrop, []string{"ALL"}) {
-			t.Errorf("%s: cap_drop %v, want [ALL]", name, s.CapDrop)
+			bad("%s: cap_drop %v, want [ALL]", name, s.CapDrop)
 		}
-		if !slices.Contains(s.SecurityOpt, "no-new-privileges:true") {
-			t.Errorf("%s: security_opt %v lacks no-new-privileges:true", name, s.SecurityOpt)
+		// Exactly this: no seccomp, AppArmor or SELinux opt-outs.
+		if !slices.Equal(s.SecurityOpt, []string{"no-new-privileges:true"}) {
+			bad("%s: security_opt %v, want [no-new-privileges:true]", name, s.SecurityOpt)
 		}
 		if s.PidsLimit <= 0 {
-			t.Errorf("%s: pids_limit is not set", name)
+			bad("%s: pids_limit is not set", name)
 		}
 		if s.MemLimit == "" {
-			t.Errorf("%s: mem_limit is not set", name)
+			bad("%s: mem_limit is not set", name)
 		}
 		if uid, _, _ := strings.Cut(s.User, ":"); uid == "" || uid == "0" || uid == "root" {
-			t.Errorf("%s: user %q is not a non-root user", name, s.User)
+			bad("%s: user %q is not a non-root user", name, s.User)
 		}
+		volumes, _ := raw.Services[name]["volumes"].([]any)
+		for _, vol := range volumes {
+			if source, readOnly := mount(vol); strings.Contains(source, "docker.sock") && (name != "docker-proxy" || !readOnly) {
+				bad("%s: volume %v mounts the Docker socket (only docker-proxy may, read-only)", name, vol)
+			}
+		}
+	}
+	slices.Sort(v)
+	return v
+}
+
+// mount returns the source of a volume entry in short or long syntax and
+// whether it is mounted read-only.
+func mount(vol any) (source string, readOnly bool) {
+	switch m := vol.(type) {
+	case string:
+		return m, strings.HasSuffix(m, ":ro")
+	case map[string]any:
+		source, _ = m["source"].(string)
+		readOnly, _ = m["read_only"].(bool)
+		return source, readOnly
+	}
+	return fmt.Sprint(vol), false
+}
+
+func TestServicePolicy(t *testing.T) {
+	data, err := os.ReadFile("compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range policyViolations(t, data) {
+		t.Error(v)
 	}
 }
 
