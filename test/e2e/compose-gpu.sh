@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Real-GPU test of the compose stack (dev profile): deploy/compose/compose.yaml
-# as shipped (GPU device, host PID namespace), the dev catalog and its rendered
-# LiteLLM config, real runtime images. Checks that the orchestrator measures
-# VRAM from inside its container, one request per modality through Caddy and
-# LiteLLM with a virtual key, and an alias swap through the host CLI on the
-# bind-mounted admin socket while LiteLLM's config and container stay the same.
+# as shipped (GPU device, host PID namespace, mTLS behind the edge), the dev
+# catalog and its rendered LiteLLM config, real runtime images. Checks that the
+# orchestrator measures VRAM from inside its container, one request per
+# modality through Caddy and LiteLLM with a virtual key, and an alias swap
+# through the host CLI on the bind-mounted admin socket while LiteLLM's config
+# and container stay the same.
 # Everything it starts is removed on exit, also on failure.
 #
 # VRAMGATE_DATA (default: .data, as make e2e-gpu) holds the model store; the
 # models are pulled with the host CLI if missing. The stack writes
-# $VRAMGATE_DATA/state.json, so the test refuses to run if one exists. It
+# $VRAMGATE_DATA/state.json and the run's CA and leaves ($VRAMGATE_DATA/pki,
+# $VRAMGATE_DATA/certs), so the test refuses to run if one exists. It
 # uses the shipped network names, so it also refuses to run next to a
 # deployed stack; its image tag and published ports (free ports on
 # 127.0.0.1) are its own.
@@ -40,10 +42,12 @@ DOCKER_SOCKET=/var/run/docker.sock
 [[ ${DOCKER_HOST:-} == unix://* ]] && DOCKER_SOCKET=${DOCKER_HOST#unix://}
 
 VRAMGATE_DATA=$(realpath -m "${VRAMGATE_DATA:-.data}")
-if [ -e "$VRAMGATE_DATA/state.json" ]; then
-  echo "$VRAMGATE_DATA/state.json exists (a gateway's state); move it away or set VRAMGATE_DATA" >&2
-  exit 1
-fi
+for f in state.json pki certs; do
+  if [ -e "$VRAMGATE_DATA/$f" ]; then
+    echo "$VRAMGATE_DATA/$f exists (a gateway's state or CA); move it away or set VRAMGATE_DATA" >&2
+    exit 1
+  fi
+done
 for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api vramgate-egress; do
   if docker network inspect "$net" >/dev/null 2>&1; then
     echo "network $net exists: a vramgate stack is deployed on this host; stop it first" >&2
@@ -70,9 +74,11 @@ SOCK=$VRAMGATE_RUN/admin.sock
 compose() { docker compose --env-file /dev/null -p "$PROJECT" -f deploy/compose/compose.yaml "$@"; }
 admin() { "$BIN" models "$1" --admin-socket "$SOCK" "${@:2}"; }
 containers() { docker ps -q --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter "label=vramgate.model=$1"; }
-# Set once compose up may have written $VRAMGATE_DATA/state.json: only then
-# is it this run's to delete.
+# Set once compose up may have written $VRAMGATE_DATA/state.json, and once
+# this run has created $VRAMGATE_DATA/pki and certs: only then are they this
+# run's to delete.
 stack_started=
+ca_created=
 
 cleanup() {
   local status=$?
@@ -88,6 +94,9 @@ cleanup() {
   compose down -v --remove-orphans >/dev/null 2>&1 || true
   if [ -n "$stack_started" ]; then
     rm -f "$VRAMGATE_DATA/state.json"
+  fi
+  if [ -n "$ca_created" ]; then
+    rm -rf "$VRAMGATE_DATA/pki" "$VRAMGATE_DATA/certs"
   fi
   docker image rm "$VRAMGATE_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$TMP"
@@ -109,7 +118,7 @@ chat() {
     -d '{"model":"chat","messages":[{"role":"user","content":"Reply with the single word: pong"}],"max_tokens":8}'
 }
 
-check "images, models, secrets, certificate"
+check "images, models, secrets, certificate, CA"
 make build image IMAGE="$VRAMGATE_IMAGE" >/dev/null
 mkdir -p "$VRAMGATE_DATA/models" "$VRAMGATE_RUN"
 "$BIN" models pull --catalog "$CATALOG" --store "$VRAMGATE_DATA/models" --all
@@ -121,6 +130,11 @@ sed -n 's/^ *image: *//p' "$CATALOG" | sort -u | xargs -n1 docker pull -q
 deploy/compose/init-secrets.sh "$VRAMGATE_SECRETS" >/dev/null
 deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
+# The bind-mount sources of the ca service and the sidecars (deploy/compose/README.md, Setup).
+ca_created=1
+install -d -m 0700 "$VRAMGATE_DATA/pki"
+install -d -m 0750 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
+compose --profile tools run --rm -q ca >/dev/null
 
 check "compose up (project $PROJECT, GPU, host PID namespace)"
 stack_started=1
@@ -131,6 +145,7 @@ ADMIN=http://$admin_addr
 EDGE=https://localhost:$(compose port caddy 8443 | sed 's/.*://')
 compose exec -T vramgate nvidia-smi --query-gpu=name,memory.total --format=csv,noheader ||
   fail "nvidia-smi does not run in the vramgate container"
+"$BIN" health --admin-socket "$SOCK" || fail "vramgate health is not ok (mTLS required)"
 
 check "a virtual key for every alias"
 KEY=$(curl -fsS --max-time 30 "$ADMIN/key/generate" -H "Authorization: Bearer $MASTER" -H 'Content-Type: application/json' \

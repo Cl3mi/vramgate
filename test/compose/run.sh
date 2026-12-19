@@ -3,9 +3,9 @@
 # overrides of compose.test.yaml, the fake runtime image (pushed to a
 # throwaway registry on a free loopback port) and the test catalog, then
 # checks virtual keys, model allow-lists, rate limits, the edge allowlist and
-# header handling, the access log, network isolation, the socket proxy and
-# that no prompt is stored. Everything it starts is removed on exit, also on
-# failure.
+# header handling, the access log, network isolation, the socket proxy, mTLS
+# on every hop behind the edge (with leaves rotating under load) and that no
+# prompt is stored. Everything it starts is removed on exit, also on failure.
 #
 # Every run has its own id: the compose project, the networks, the runtime
 # label, the image tags, the registry and the published ports (free ports on
@@ -61,6 +61,8 @@ cleanup() {
     compose logs --no-color --tail 40 2>&1 || true
   fi
   echo "--- teardown"
+  touch "$TMP/load.stop"
+  wait
   if [ -S "$VRAMGATE_RUN/admin.sock" ]; then
     "$TMP/vramgate" models deactivate --all --timeout 60s --admin-socket "$VRAMGATE_RUN/admin.sock" >/dev/null 2>&1 || true
   fi
@@ -105,8 +107,11 @@ for _ in $(seq 1 50); do curl -fsS "http://$REGISTRY_ADDR/v2/" >/dev/null 2>&1 &
 digest=$(docker push "$FAKE" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p')
 [ -n "$digest" ] || fail "no digest from docker push $FAKE"
 
-check "data directory, catalog, LiteLLM config, secrets, certificate"
+check "data directory, catalog, LiteLLM config, secrets, certificate, CA"
 mkdir -p "$VRAMGATE_DATA/models" "$VRAMGATE_RUN"
+# The bind-mount sources of the ca service and the sidecars (README.md, Setup).
+install -d -m 0700 "$VRAMGATE_DATA/pki"
+install -d -m 0750 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
 sed -e "s|127\.0\.0\.1:5000/|$REGISTRY_ADDR/|" -e "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
 go run ./test/compose/seed --catalog "$VRAMGATE_CATALOG" --store "$VRAMGATE_DATA/models"
 go build -o "$TMP/vramgate" ./cmd/vramgate
@@ -114,6 +119,8 @@ go build -o "$TMP/vramgate" ./cmd/vramgate
 deploy/compose/init-secrets.sh "$VRAMGATE_SECRETS" >/dev/null
 deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
+compose --profile tools run --rm -q ca >/dev/null
+[ -f "$VRAMGATE_DATA/pki/intermediate.key" ] || fail "ca init wrote no intermediate key"
 
 check "compose up (project $PROJECT)"
 compose up -d --wait --wait-timeout 300 --quiet-pull
@@ -135,6 +142,28 @@ check "create keys through the admin listener"
 KEY=$(key '["chat","embed","rerank","asr"]')
 KEY_CHAT=$(key '["chat"]')
 KEY_RPM=$(key '["chat"]' '{"rpm_limit":2}')
+KEY_LOAD=$(key '["chat"]')
+
+# Continuous load through the whole chain while the other checks run: two
+# loops, each request on a new connection to the edge. Leaves live 1 min
+# (compose.test.yaml) and are renewed every 40 s; the check before teardown
+# requires a rotation during the load and no failed request.
+leaf_serial() { openssl x509 -noout -serial -in "$VRAMGATE_DATA/certs/litellm/current/cert.pem" | sed 's/^serial=//'; }
+LOAD_SERIAL=$(leaf_serial)
+LOAD_START=$(date +%s)
+load_pids=()
+for i in 1 2; do
+  (
+    body=$(chat_body chat)
+    while [ ! -e "$TMP/load.stop" ]; do
+      curl -sS --cacert "$VRAMGATE_TLS_DIR/cert.pem" --max-time 30 -o /dev/null -w '%{http_code}\n' \
+        -H "Authorization: Bearer $KEY_LOAD" -H 'Content-Type: application/json' -d "$body" \
+        "$EDGE/v1/chat/completions" 2>>"$TMP/load.$i.err" || true
+      sleep 0.1
+    done >"$TMP/load.$i"
+  ) &
+  load_pids+=("$!")
+done
 
 check "chat"
 expect 200 "$(edge POST /v1/chat/completions "$KEY" -H 'Content-Type: application/json' -d "$(chat_body chat)")" chat
@@ -259,9 +288,12 @@ VRAMGATE_CID=$(compose ps -q vramgate)
 RUNTIME_CID=$(docker ps -q --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter label=vramgate.model=fake-chat)
 [ -n "$RUNTIME_CID" ] || fail "no runtime container for fake-chat"
 
-check "isolation: LiteLLM has no internet access (but reaches vramgate)"
-compose exec -T litellm python3 -c "import urllib.request; urllib.request.urlopen('http://vramgate:8090/healthz', timeout=5)" ||
-  fail "litellm cannot reach vramgate:8090"
+check "isolation: LiteLLM has no internet access (but reaches vramgate through its sidecar)"
+compose exec -T litellm python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18090/v1/models', timeout=5)" ||
+  fail "litellm cannot reach vramgate through 127.0.0.1:18090"
+if compose exec -T litellm python3 -c "import urllib.request; urllib.request.urlopen('http://vramgate:8090/v1/models', timeout=5)" >/dev/null 2>&1; then
+  fail "litellm reached vramgate:8090 without TLS"
+fi
 if compose exec -T litellm python3 -c "import urllib.request; urllib.request.urlopen('http://1.1.1.1/', timeout=5)" >/dev/null 2>&1; then
   fail "litellm reached 1.1.1.1"
 fi
@@ -315,6 +347,66 @@ for src in /etc "$STORE/../.." "$model_dir/../../.." "$STORE-evil" "$VRAMGATE_DA
   done
 done
 docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter status=created | xargs -r docker rm -f >/dev/null
+
+# tlsprobe ARGS...: test/compose/tlsprobe.py in a hardened throwaway
+# container (the LiteLLM image, for Python) on the control network, with the
+# root certificate at /ca.pem and only the certificate directories the case
+# needs (TLSPROBE_CERTS: service names, mounted read-only at /certs/<name>).
+LITELLM_IMAGE=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q litellm)")
+tlsprobe() {
+  local mounts=(-v "$PWD/test/compose/tlsprobe.py:/tlsprobe.py:ro" -v "$VRAMGATE_DATA/pki/root.pem:/ca.pem:ro")
+  for svc in ${TLSPROBE_CERTS:-}; do mounts+=(-v "$VRAMGATE_DATA/certs/$svc:/certs/$svc:ro"); done
+  docker run --rm --network "vramgate-test-$RUN_ID-control" --user "$VRAMGATE_UID:$VRAMGATE_GID" --read-only --cap-drop ALL \
+    --security-opt no-new-privileges "${mounts[@]}" --entrypoint python3 "$LITELLM_IMAGE" /tlsprobe.py "$@"
+}
+
+check "mTLS: LiteLLM listens on its loopback only; the control network reaches its sidecar"
+got=$(tlsprobe tcp litellm 4000)
+[[ $got == error:* ]] || fail "litellm:4000 is reachable from the control network: $got"
+[ "$(tlsprobe tcp litellm 4443)" = open ] || fail "litellm:4443 (the sidecar) is not reachable from the control network"
+
+# refused WHAT OUTPUT: a refusal is the server's TLS alert, not any error
+# (an unreadable key file would be one too).
+refused() {
+  [[ $2 == "error: SSLError"*ALERT* ]] || fail "$1: $2"
+  echo "$1: ${2#error: }"
+}
+
+check "mTLS: vramgate:8090 refuses no certificate and the wrong identity, accepts litellm"
+refused "vramgate:8090 without a client certificate" "$(tlsprobe http vramgate 8090)"
+refused "vramgate:8090 with the caddy certificate" "$(TLSPROBE_CERTS=caddy tlsprobe http vramgate 8090 /certs/caddy)"
+got=$(TLSPROBE_CERTS=litellm tlsprobe http vramgate 8090 /certs/litellm)
+[ "$got" = "HTTP/1.1 200 OK" ] || fail "vramgate:8090 with the litellm certificate: $got"
+
+check "mTLS: the litellm sidecar refuses no certificate and the wrong identity"
+refused "litellm:4443 without a client certificate" "$(tlsprobe http litellm 4443)"
+refused "litellm:4443 with the litellm certificate" "$(TLSPROBE_CERTS=litellm tlsprobe http litellm 4443 /certs/litellm)"
+
+check "health: vramgate health through the admin socket is ok"
+"$TMP/vramgate" health --admin-socket "$VRAMGATE_RUN/admin.sock" || fail "vramgate health exited $?"
+
+check "mTLS: leaves rotate under load without a failed request"
+# At least 70 s of load and a new litellm leaf since the load started, then
+# the litellm sidecar must present the leaf that is current on disk (it
+# polls every 10 s).
+deadline=$((LOAD_START + 150))
+while [ "$(date +%s)" -lt $((LOAD_START + 70)) ] || [ "$(leaf_serial)" = "$LOAD_SERIAL" ]; do
+  [ "$(date +%s)" -lt "$deadline" ] || fail "no litellm leaf rotation within 150 s (serial still $LOAD_SERIAL)"
+  sleep 1
+done
+for _ in $(seq 1 30); do
+  served=$(TLSPROBE_CERTS=caddy tlsprobe serial litellm 4443 /certs/caddy)
+  [ "${served^^}" = "$(leaf_serial)" ] && [ "${served^^}" != "$LOAD_SERIAL" ] && break
+  sleep 1
+done
+[ "${served^^}" = "$(leaf_serial)" ] || fail "the litellm sidecar presents serial $served, the current leaf is $(leaf_serial)"
+touch "$TMP/load.stop"
+wait "${load_pids[@]}"
+total=$(cat "$TMP/load.1" "$TMP/load.2" | wc -l)
+failed=$(cat "$TMP/load.1" "$TMP/load.2" | grep -cvx 200 || true)
+[ "$total" -ge 100 ] || fail "only $total load requests"
+[ "$failed" = 0 ] || fail "$failed of $total load requests failed: $(sort "$TMP/load.1" "$TMP/load.2" | uniq -c | xargs) $(head -c 300 "$TMP/load.1.err" "$TMP/load.2.err")"
+echo "$total requests in $(($(date +%s) - LOAD_START)) s, 0 failed; litellm leaf $LOAD_SERIAL -> $(leaf_serial)"
 
 check "privacy: spend logs hold no prompts or responses"
 psql() { compose exec -T postgres psql -U litellm -d litellm -Atc "$1"; }

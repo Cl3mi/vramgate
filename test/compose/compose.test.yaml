@@ -2,7 +2,8 @@
 # a GPU: vramgate gets no GPU device and no host PID namespace, a fixed VRAM
 # budget, and starts its (fake) runtimes without the GPU. The networks get
 # names of their own (per run, VRAMGATE_TEST_ID), so the test never touches a
-# deployed stack or another run.
+# deployed stack or another run. Leaves live one minute (renewed every 40 s),
+# so the test sees certificates rotate under load.
 services:
   vramgate:
     pid: !reset null
@@ -20,6 +21,12 @@ services:
       - --gpu=none
       - --vram-budget-mib=8192
       - --runtime-gpu=false
+      - --mtls=required
+      - --pki-dir=${VRAMGATE_DATA:?}/pki
+      - --mtls-certs-dir=${VRAMGATE_DATA:?}/certs
+      - --mtls-issue=caddy,litellm
+      - --mtls-allow=litellm,prometheus
+      - --mtls-leaf-ttl=1m
 
 networks:
   edge:
