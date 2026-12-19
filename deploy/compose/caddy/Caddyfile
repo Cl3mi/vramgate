@@ -1,0 +1,143 @@
+# The TLS edge of the compose stack (design §6.1). Clients reach LiteLLM
+# only through the allowlisted routes of :8443; everything else is a 404 in
+# the OpenAI error format. :4001 is the admin listener (key API), published
+# on the host's loopback only and reached through an SSH tunnel.
+{
+	admin off
+	persist_config off
+	auto_https off
+	ocsp_stapling off
+	skip_install_trust
+	storage file_system /tmp/caddy
+	servers {
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 5m
+			idle 2m
+		}
+		# No trusted_proxies: the client IP is the TCP peer, and incoming
+		# X-Forwarded-* headers are replaced.
+	}
+	log default {
+		output stdout
+		format json
+		exclude http.log.access
+	}
+}
+
+(openai_error) {
+	header Content-Type "application/json"
+	respond `{"error":{"message":"{args[1]}","type":"invalid_request_error","param":null,"code":"{args[0]}"}}` {args[0]}
+}
+
+# Also on error responses, which skip the site's own header directive.
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Cache-Control "no-store"
+		-Server
+		-Via
+	}
+}
+
+# Snippets must be defined before they are imported.
+(upstream) {
+	header_up -X-Real-IP
+	header_up -Forwarded
+	header_up -X-Forwarded-Port
+	header_up -X-Original-URL
+	header_up -X-Rewrite-URL
+	header_up -X-Client-IP
+	header_up -CF-Connecting-IP
+	header_up -True-Client-IP
+	# Correlates the access log with LiteLLM's spend log; a client value is
+	# overwritten.
+	header_up X-Litellm-Call-Id {http.request.uuid}
+	# LiteLLM's response headers carry its version, the api_base and the
+	# key's spend; Llm_provider-* are the orchestrator's own headers.
+	header_down -X-Litellm-*
+	header_down -Llm_provider-*
+	header_down -Server
+	transport http {
+		dial_timeout 5s
+		response_header_timeout 10m
+	}
+}
+
+:8443 {
+	tls /certs/cert.pem /certs/key.pem {
+		protocols tls1.2
+	}
+
+	log {
+		output stdout
+		format json
+	}
+
+	import security_headers
+
+	@json {
+		method POST
+		path /v1/chat/completions /v1/completions /v1/embeddings /v1/rerank
+	}
+	@transcribe {
+		method POST
+		path /v1/audio/transcriptions
+	}
+	@models {
+		method GET
+		path /v1/models
+	}
+
+	handle @json {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy litellm:4000 {
+			import upstream
+		}
+	}
+	handle @transcribe {
+		request_body {
+			max_size 26MB
+		}
+		reverse_proxy litellm:4000 {
+			import upstream
+		}
+	}
+	handle @models {
+		reverse_proxy litellm:4000 {
+			import upstream
+		}
+	}
+	handle {
+		import openai_error 404 "not found"
+	}
+
+	handle_errors 413 {
+		import security_headers
+		import openai_error 413 "request body too large"
+	}
+	handle_errors 502 503 504 {
+		import security_headers
+		import openai_error 502 "upstream unavailable"
+	}
+	handle_errors {
+		import security_headers
+		import openai_error {err.status_code} "error"
+	}
+}
+
+# Admin listener: plain HTTP on a port that compose publishes on
+# 127.0.0.1 only. LiteLLM checks the master key.
+:4001 {
+	log {
+		output stdout
+		format json
+	}
+	reverse_proxy litellm:4000
+}

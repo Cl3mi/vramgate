@@ -46,6 +46,7 @@ func notFound(w http.ResponseWriter) {
 }
 
 func (e *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	recordCall(r)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	p := strings.TrimPrefix(r.URL.Path, "/"+apiVersion)

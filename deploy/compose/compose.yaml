@@ -1,0 +1,225 @@
+# vramgate as a Docker Compose stack: Caddy (TLS edge) → LiteLLM (virtual
+# keys, limits, usage in Postgres) → the vramgate orchestrator, which starts
+# the model runtimes through a socket proxy. Setup: README.md next to this
+# file; settings: .env (see .env.example).
+#
+# Every service runs as a non-root user on a read-only root filesystem with
+# all capabilities dropped (checked by compose_test.go). The networks follow
+# design §3.2; their names are fixed so that vramgate can attach runtimes to
+# vramgate-runtime.
+name: vramgate
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    mem_limit: 256m
+    tmpfs: [/tmp]
+    environment:
+      XDG_DATA_HOME: /tmp/data
+      XDG_CONFIG_HOME: /tmp/config
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Single files: the TLS directory itself is 0700 on the host.
+      - ${VRAMGATE_TLS_DIR:-./tls}/cert.pem:/certs/cert.pem:ro
+      - ${VRAMGATE_TLS_DIR:-./tls}/key.pem:/certs/key.pem:ro
+    ports:
+      - "${VRAMGATE_HTTPS_PORT:-443}:8443"
+      # The admin listener (LiteLLM key API): host loopback only.
+      - "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"
+    networks: [edge, control]
+    depends_on:
+      litellm:
+        condition: service_healthy
+
+  litellm:
+    image: ghcr.io/berriai/litellm-non_root:v1.108.33@sha256:a733a72e11fd4ceafb27c12185723fe4b54c848ff6ba9eac89e3a430db36027a
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 2g
+    # Starlette spools uploads here: at least twice Caddy's 26 MB limit.
+    tmpfs: ["/tmp:size=256m"]
+    # LiteLLM reads its secrets only from the environment; the shim exports
+    # them from the secret files.
+    entrypoint: ["/bin/sh", "/etc/litellm/entrypoint.sh"]
+    # One worker: rate-limit counters are kept in memory per process.
+    command: ["--config", "/etc/litellm/config.yaml", "--port", "4000", "--num_workers", "1"]
+    environment:
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      LITELLM_TELEMETRY_DISABLED: "true"
+      NO_DOCS: "True"
+      NO_REDOC: "True"
+      DISABLE_ADMIN_UI: "True"
+    volumes:
+      - ./litellm/entrypoint.sh:/etc/litellm/entrypoint.sh:ro
+      - ${LITELLM_CONFIG:-./litellm/prod.yaml}:/etc/litellm/config.yaml:ro
+    secrets: [litellm_master_key, postgres_password]
+    networks: [control]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    restart: unless-stopped
+    user: "70:70"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 200
+    mem_limit: 1g
+    shm_size: 256m
+    stop_grace_period: 30s
+    tmpfs:
+      - /var/run/postgresql:uid=70,gid=70,mode=0775
+      - /tmp
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_DB: litellm
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      # A new named volume takes the image's ownership (postgres, uid 70).
+      - pgdata:/var/lib/postgresql/data
+    secrets: [postgres_password]
+    networks: [control]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm", "-d", "litellm"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+
+  vramgate:
+    image: ${VRAMGATE_IMAGE:-vramgate:local}
+    restart: unless-stopped
+    # The operator who owns the data directory (and pulls models into it).
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 1g
+    tmpfs: [/tmp]
+    # nvidia-smi lists the processes on the GPU only in the host's PID
+    # namespace; the CDI device injects nvidia-smi and NVML.
+    pid: host
+    devices: [nvidia.com/gpu=all]
+    command:
+      - serve
+      - --listen=0.0.0.0:8090
+      - --catalog=/etc/vramgate/catalog.yaml
+      - --store=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/models
+      - --state=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/state.json
+      - --admin-socket=/run/vramgate/admin.sock
+      - --docker-host=tcp://docker-proxy:2375
+      - --runtime-network=vramgate-runtime
+      - --instance=${VRAMGATE_INSTANCE:-compose}
+    volumes:
+      # The same path inside and outside: the Docker daemon resolves the
+      # model mounts of runtime containers on the host.
+      - ${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}:${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}
+      # The admin socket, for the host CLI.
+      - ${VRAMGATE_RUN:-/run/vramgate}:/run/vramgate
+      - ${VRAMGATE_CATALOG:-../../catalog/prod.yaml}:/etc/vramgate/catalog.yaml:ro
+    networks: [control, runtime, docker-api]
+    healthcheck:
+      test: ["CMD", "/vramgate", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      docker-proxy:
+        condition: service_started
+
+  # Allows exactly the Docker API calls of internal/backend/docker (pinned
+  # by TestSocketProxyAllowlist there). It does not filter create bodies
+  # beyond bind-mount sources: vramgate builds them with fixed hardening.
+  docker-proxy:
+    image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
+    restart: unless-stopped
+    user: "65534:65534"
+    # The group of the host's 0660 Docker socket.
+    group_add: ["${DOCKER_GID:?set DOCKER_GID in .env}"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 50
+    mem_limit: 64m
+    volumes:
+      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+    command:
+      - -loglevel=info
+      - -logjson
+      - -listenip=0.0.0.0
+      - -allowfrom=vramgate
+      - '-allowGET=/v1\.45/(containers/json|containers/[a-zA-Z0-9_.-]+/(json|logs)|images/[a-zA-Z0-9_./:@-]+/json)'
+      - '-allowPOST=/v1\.45/(containers/create|containers/[a-zA-Z0-9_.-]+/(start|stop)|images/create)'
+      - '-allowDELETE=/v1\.45/containers/[a-zA-Z0-9_.-]+'
+      - -allowbindmountfrom=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/models
+    networks: [docker-api]
+
+  # One-shot model download: docker compose --profile tools run --rm pull --all
+  # The serving container has no internet access; this one has nothing else.
+  pull:
+    image: ${VRAMGATE_IMAGE:-vramgate:local}
+    profiles: [tools]
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 100
+    mem_limit: 1g
+    tmpfs: [/tmp]
+    entrypoint:
+      - /vramgate
+      - models
+      - pull
+      - --catalog=/etc/vramgate/catalog.yaml
+      - --store=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/models
+    environment:
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: ${NO_PROXY:-}
+    volumes:
+      - ${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}:${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}
+      - ${VRAMGATE_CATALOG:-../../catalog/prod.yaml}:/etc/vramgate/catalog.yaml:ro
+    networks: [egress]
+
+networks:
+  edge:
+    name: vramgate-edge
+  control:
+    name: vramgate-control
+    internal: true
+  runtime:
+    name: vramgate-runtime
+    internal: true
+  docker-api:
+    name: vramgate-docker-api
+    internal: true
+  egress:
+    name: vramgate-egress
+
+secrets:
+  litellm_master_key:
+    file: ${VRAMGATE_SECRETS:-./secrets}/litellm_master_key
+  postgres_password:
+    file: ${VRAMGATE_SECRETS:-./secrets}/postgres_password
+
+volumes:
+  pgdata:
