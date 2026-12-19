@@ -44,6 +44,31 @@
 	}
 }
 
+# Access log. Caddy redacts only Authorization, Cookie, Set-Cookie and
+# Proxy-Authorization by default; LiteLLM also takes keys in the headers
+# below, and the admin API in query strings (?key=), so those never reach
+# the log either.
+(access_log) {
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp \?.*$ ?REDACTED
+				request>headers>Authorization delete
+				request>headers>Proxy-Authorization delete
+				request>headers>Cookie delete
+				request>headers>Api-Key delete
+				request>headers>X-Api-Key delete
+				request>headers>X-Goog-Api-Key delete
+				request>headers>X-Litellm-Api-Key delete
+				request>headers>Ocp-Apim-Subscription-Key delete
+				resp_headers>Set-Cookie delete
+			}
+		}
+	}
+}
+
 # Snippets must be defined before they are imported.
 (upstream) {
 	header_up -X-Real-IP
@@ -54,9 +79,6 @@
 	header_up -X-Client-IP
 	header_up -CF-Connecting-IP
 	header_up -True-Client-IP
-	# Correlates the access log with LiteLLM's spend log; a client value is
-	# overwritten.
-	header_up X-Litellm-Call-Id {http.request.uuid}
 	# LiteLLM's response headers carry its version, the api_base and the
 	# key's spend; Llm_provider-* are the orchestrator's own headers.
 	header_down -X-Litellm-*
@@ -73,24 +95,32 @@
 		protocols tls1.2
 	}
 
-	log {
-		output stdout
-		format json
-	}
-
+	import access_log
 	import security_headers
 
+	# LiteLLM takes per-request settings from X-Litellm-* headers (retries,
+	# timeouts, tags, spend-log metadata, callbacks): no client sets them.
+	# The call id correlates the access log with LiteLLM's spend log.
+	# Site level, before routing: a header_up delete inside reverse_proxy
+	# would also remove the call id, as Caddy applies deletes after sets.
+	request_header -X-Litellm-*
+	request_header X-Litellm-Call-Id {http.request.uuid}
+
+	# The path and path_regexp matchers match a cleaned, case-insensitive
+	# path, but reverse_proxy forwards the raw one: /openai/../v1/models
+	# would match /v1/models and reach LiteLLM's /openai/{endpoint:path}.
+	# These compare the raw (decoded) path exactly.
 	@json {
 		method POST
-		path /v1/chat/completions /v1/completions /v1/embeddings /v1/rerank
+		expression `{http.request.uri.path} in ["/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/rerank"]`
 	}
 	@transcribe {
 		method POST
-		path /v1/audio/transcriptions
+		expression `{http.request.uri.path} == "/v1/audio/transcriptions"`
 	}
 	@models {
 		method GET
-		path /v1/models
+		expression `{http.request.uri.path} == "/v1/models"`
 	}
 
 	handle @json {
@@ -135,9 +165,6 @@
 # Admin listener: plain HTTP on a port that compose publishes on
 # 127.0.0.1 only. LiteLLM checks the master key.
 :4001 {
-	log {
-		output stdout
-		format json
-	}
+	import access_log
 	reverse_proxy litellm:4000
 }

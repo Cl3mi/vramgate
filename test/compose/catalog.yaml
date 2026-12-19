@@ -2,9 +2,9 @@
 # modality on the real adapters, all served by the fake runtime image
 # (test/fakeruntime/Dockerfile). The weights are written by test/compose/seed.
 #
-# The image digest is a placeholder (64 zeros): run.sh pushes the fake
-# runtime to the throwaway registry on 127.0.0.1:5000 and replaces the
-# zeros with the pushed digest in its copy of this file.
+# The registry and the digest are placeholders (127.0.0.1:5000, 64 zeros):
+# run.sh pushes the fake runtime to a throwaway registry on a free loopback
+# port and replaces both in its copy of this file.
 version: 1
 aliases:
   chat: fake-chat

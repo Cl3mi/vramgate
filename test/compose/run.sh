@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Compose test (no GPU): brings up deploy/compose/compose.yaml with the
 # overrides of compose.test.yaml, the fake runtime image (pushed to a
-# throwaway registry on 127.0.0.1:5000) and the test catalog, then checks
-# virtual keys, model allow-lists, rate limits, the edge allowlist, network
-# isolation, the socket proxy and that no prompt is stored. Everything it
-# starts is removed on exit, also on failure.
+# throwaway registry on a free loopback port) and the test catalog, then
+# checks virtual keys, model allow-lists, rate limits, the edge allowlist and
+# header handling, the access log, network isolation, the socket proxy and
+# that no prompt is stored. Everything it starts is removed on exit, also on
+# failure.
+#
+# Every run has its own id: the compose project, the networks, the runtime
+# label, the image tags, the registry and the published ports (free ports on
+# 127.0.0.1) are its own, so runs can overlap each other and a deployed stack.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -14,16 +19,19 @@ REGISTRY_IMAGE=registry:3@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544
 # A pinned image with a shell (busybox wget), for probes in the network
 # namespaces of the distroless containers.
 PROBE_IMAGE=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
-PROJECT=vramgate-test-$$
+RUN_ID=$(openssl rand -hex 4)
+PROJECT=vramgate-test-$RUN_ID
 REGISTRY=$PROJECT-registry
-FAKE=127.0.0.1:5000/vramgate-fakeruntime:test
+FAKE= # 127.0.0.1:<registry port>/vramgate-fakeruntime:test-$RUN_ID, once the registry runs
+# The socket the docker CLI uses (DOCKER_HOST=unix://…), for its group.
 DOCKER_SOCKET=/var/run/docker.sock
+[[ ${DOCKER_HOST:-} == unix://* ]] && DOCKER_SOCKET=${DOCKER_HOST#unix://}
 
 TMP=$(mktemp -d)
 # The runtimes (uid 65534) read the model store below it.
 chmod 0755 "$TMP"
-export VRAMGATE_HTTPS_PORT=${VRAMGATE_HTTPS_PORT:-18443}
-export VRAMGATE_ADMIN_PORT=${VRAMGATE_ADMIN_PORT:-14001}
+# Port 0: Docker picks free ports, read back after compose up.
+export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0
 export VRAMGATE_DATA=$TMP/data VRAMGATE_RUN=$TMP/run
 VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
@@ -31,11 +39,13 @@ DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
 export VRAMGATE_UID VRAMGATE_GID DOCKER_GID DOCKER_SOCKET
 export VRAMGATE_CATALOG=$TMP/catalog.yaml LITELLM_CONFIG=$TMP/litellm.yaml
 export VRAMGATE_TLS_DIR=$TMP/tls VRAMGATE_SECRETS=$TMP/secrets
-export VRAMGATE_IMAGE=vramgate:local VRAMGATE_INSTANCE=composetest
-EDGE=https://localhost:$VRAMGATE_HTTPS_PORT
-ADMIN=http://127.0.0.1:$VRAMGATE_ADMIN_PORT
-PROMPT="vramgate-compose-test-prompt-$$"
-CALL_ID="vramgate-compose-test-call-$$"
+# Never vramgate:local: a deployed stack recreates its containers from it.
+export VRAMGATE_IMAGE=vramgate:test-$RUN_ID VRAMGATE_INSTANCE=composetest-$RUN_ID
+# The network names of compose.test.yaml.
+export VRAMGATE_TEST_ID=$RUN_ID
+EDGE= ADMIN= # once compose up has published the ports
+PROMPT="vramgate-compose-test-prompt-$RUN_ID"
+CALL_ID="vramgate-compose-test-call-$RUN_ID"
 digest=
 
 # --env-file /dev/null: an operator's deploy/compose/.env must not leak in.
@@ -57,7 +67,10 @@ cleanup() {
   docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" | xargs -r docker rm -f >/dev/null || true
   compose down -v --remove-orphans >/dev/null 2>&1 || true
   docker rm -fv "$REGISTRY" >/dev/null 2>&1 || true
-  docker image rm "$FAKE" ${digest:+"${FAKE%:*}@$digest"} >/dev/null 2>&1 || true
+  if [ -n "$FAKE" ]; then
+    docker image rm "$FAKE" ${digest:+"${FAKE%:*}@$digest"} >/dev/null 2>&1 || true
+  fi
+  docker image rm "$VRAMGATE_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$TMP"
   exit "$status"
 }
@@ -82,17 +95,19 @@ expect() { # expect WANT GOT WHAT
 chat_body() { jq -nc --arg p "$PROMPT" --argjson s "${2:-false}" '{model: $ARGS.positional[0], stream: $s, messages: [{role: "user", content: $p}]}' --args "$1"; }
 
 check "build the images, start the registry, push the fake runtime"
-make image >/dev/null
+make image IMAGE="$VRAMGATE_IMAGE" >/dev/null
+docker run -d --name "$REGISTRY" -p 127.0.0.1::5000 "$REGISTRY_IMAGE" >/dev/null
+REGISTRY_ADDR=$(docker port "$REGISTRY" 5000/tcp | grep -m1 '^127\.0\.0\.1:') || fail "registry port not published"
+FAKE=$REGISTRY_ADDR/vramgate-fakeruntime:test-$RUN_ID
 # BuildKit: the fake has its own ignore file (test/fakeruntime/Dockerfile.dockerignore).
 docker buildx build -q --load -f test/fakeruntime/Dockerfile -t "$FAKE" . >/dev/null
-docker run -d --name "$REGISTRY" -p 127.0.0.1:5000:5000 "$REGISTRY_IMAGE" >/dev/null
-for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 1 50); do curl -fsS "http://$REGISTRY_ADDR/v2/" >/dev/null 2>&1 && break; sleep 0.2; done
 digest=$(docker push "$FAKE" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p')
 [ -n "$digest" ] || fail "no digest from docker push $FAKE"
 
 check "data directory, catalog, LiteLLM config, secrets, certificate"
 mkdir -p "$VRAMGATE_DATA/models" "$VRAMGATE_RUN"
-sed "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
+sed -e "s|127\.0\.0\.1:5000/|$REGISTRY_ADDR/|" -e "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
 go run ./test/compose/seed --catalog "$VRAMGATE_CATALOG" --store "$VRAMGATE_DATA/models"
 go build -o "$TMP/vramgate" ./cmd/vramgate
 "$TMP/vramgate" litellm-config --catalog "$VRAMGATE_CATALOG" >"$LITELLM_CONFIG"
@@ -104,7 +119,11 @@ check "compose up (project $PROJECT)"
 compose up -d --wait --wait-timeout 300 --quiet-pull
 
 check "admin listener is published on 127.0.0.1 only"
-[ "$(compose port caddy 4001)" = "127.0.0.1:$VRAMGATE_ADMIN_PORT" ] || fail "caddy 4001 is published as $(compose port caddy 4001)"
+admin_addr=$(compose port caddy 4001)
+[[ $admin_addr == 127.0.0.1:* ]] || fail "caddy 4001 is published as $admin_addr"
+ADMIN=http://$admin_addr
+HTTPS_PORT=$(compose port caddy 8443 | sed 's/.*://')
+EDGE=https://localhost:$HTTPS_PORT
 
 # key MODELS [extra JSON]: a virtual key for the models (JSON array).
 key() {
@@ -168,11 +187,18 @@ done
 # Two windows at most (a minute boundary): one of them sees three requests.
 [ "${codes[0]}" = 200 ] && [ "${codes[1]}" = 200 ] && [[ " ${codes[*]:2} " == *" 429 "* ]] || fail "rpm_limit 2: statuses ${codes[*]}"
 
-check "edge allowlist: other paths and methods are a JSON 404"
-for req in "POST /key/generate" "GET /ui/" "GET /health" "GET /metrics" "GET /v1/chat/completions" "GET /v1/models/" "POST /v1/models"; do
+check "edge allowlist: other paths and methods are Caddy's JSON 404"
+# The raw path is forwarded as sent (--path-as-is): dot segments, encoded
+# dots, other case and empty segments would reach LiteLLM's catch-all
+# routes (/openai/{endpoint:path}) if the matchers cleaned the path.
+for req in "POST /key/generate" "GET /ui/" "GET /health" "GET /metrics" "GET /v1/chat/completions" "GET /v1/models/" "POST /v1/models" \
+  "POST /openai/../v1/chat/completions" "POST /openai/%2e%2e/v1/chat/completions" "POST /V1/CHAT/COMPLETIONS" \
+  "POST /v1//chat/completions" "POST /v1/./chat/completions" "POST /key/generate/../../v1/chat/completions" \
+  "GET /key/x/../../v1/models"; do
   # shellcheck disable=SC2086 # method and path
-  code=$(edge ${req% *} "${req#* }" "$MASTER")
-  [ "$code" = 404 ] && jq -e '.error.code == "404"' "$TMP/body" >/dev/null || fail "$req: status $code, body $(head -c 200 "$TMP/body")"
+  code=$(edge ${req% *} "${req#* }" "$MASTER" --path-as-is -H 'Content-Type: application/json' -d "$(chat_body chat)")
+  [ "$code" = 404 ] && jq -e '.error == {message: "not found", type: "invalid_request_error", param: null, code: "404"}' "$TMP/body" >/dev/null ||
+    fail "$req: status $code, body $(head -c 200 "$TMP/body")"
 done
 
 check "edge: an 11 MB JSON body is a 413, with the security headers"
@@ -186,19 +212,39 @@ check "edge: no x-litellm-* response headers (LiteLLM sends them, see the admin 
 headers=$(curl -sS --max-time 30 -D - -o /dev/null "$ADMIN/v1/chat/completions" \
   -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -d "$(chat_body chat)")
 grep -qi '^x-litellm-version:' <<<"$headers" || fail "LiteLLM sent no x-litellm-version header to the admin listener"
-# The client's call id is overwritten at the edge (checked in the spend logs below).
+# The client's call id is overwritten and its other X-Litellm-* request
+# headers are dropped at the edge (checked in the spend logs below).
 headers=$(curl -sS --cacert "$VRAMGATE_TLS_DIR/cert.pem" --max-time 30 -D - -o /dev/null "$EDGE/v1/chat/completions" \
-  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -H "X-Litellm-Call-Id: $CALL_ID-edge" -d "$(chat_body chat)")
+  -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' -H "X-Litellm-Call-Id: $CALL_ID-edge" \
+  -H "X-Litellm-Spend-Logs-Metadata: {\"marker\":\"$CALL_ID-meta-edge\"}" -d "$(chat_body chat)")
 grep -qi '^x-litellm-' <<<"$headers" && fail "x-litellm-* headers leak: $(grep -i '^x-litellm-' <<<"$headers")"
 grep -qi '^strict-transport-security:' <<<"$headers" || fail "no HSTS header"
 grep -qi '^server:\|^via:' <<<"$headers" && fail "Server or Via header present"
-# The admin listener passes a call id through: the positive control.
+# The admin listener passes them through: the positive control.
 curl -fsS --max-time 30 -o /dev/null "$ADMIN/v1/chat/completions" -H "Authorization: Bearer $KEY" \
-  -H 'Content-Type: application/json' -H "X-Litellm-Call-Id: $CALL_ID-admin" -d "$(chat_body chat)"
+  -H 'Content-Type: application/json' -H "X-Litellm-Call-Id: $CALL_ID-admin" \
+  -H "X-Litellm-Spend-Logs-Metadata: {\"marker\":\"$CALL_ID-meta-admin\"}" -d "$(chat_body chat)"
+
+check "access log: no key in the headers LiteLLM accepts or in the query string"
+UA="vramgate-compose-test-ua-$RUN_ID"
+for h in X-Api-Key Api-Key X-Goog-Api-Key X-Litellm-Api-Key Ocp-Apim-Subscription-Key; do
+  edge GET /v1/models "" -A "$UA" -H "$h: $KEY_CHAT" >/dev/null
+done
+curl -sS --max-time 30 -o /dev/null -A "$UA" "$ADMIN/key/info?key=$KEY_CHAT" -H "Authorization: Bearer $MASTER" -H "X-Api-Key: $KEY_CHAT"
+# The documented lookup: the key in the body.
+curl -fsS --max-time 30 -o "$TMP/body" "$ADMIN/v2/key/info" -H "Authorization: Bearer $MASTER" \
+  -H 'Content-Type: application/json' -d "$(jq -nc --arg k "$KEY_CHAT" '{keys: [$k]}')"
+jq -e '.info | length == 1' "$TMP/body" >/dev/null || fail "POST /v2/key/info: $(head -c 300 "$TMP/body")"
+compose logs --no-color caddy >"$TMP/caddy.log" 2>&1
+[ "$(grep -c "$UA" "$TMP/caddy.log")" -ge 6 ] || fail "the access log lacks the requests with the test user agent"
+for secret in "$KEY_CHAT" "$KEY" "$MASTER"; do
+  grep -qF "$secret" "$TMP/caddy.log" && fail "a key is in the Caddy access log: $(grep -F "$secret" "$TMP/caddy.log" | head -c 300)"
+done
+grep -q '/key/info?REDACTED' "$TMP/caddy.log" || fail "the access log lacks the redacted /key/info request"
 
 check "edge: TLS 1.1 is refused, TLS 1.2 accepted"
-openssl s_client -connect "127.0.0.1:$VRAMGATE_HTTPS_PORT" -tls1_2 </dev/null >/dev/null 2>&1 || fail "TLS 1.2 handshake failed"
-if openssl s_client -connect "127.0.0.1:$VRAMGATE_HTTPS_PORT" -tls1_1 -cipher 'DEFAULT@SECLEVEL=0' </dev/null >"$TMP/tls11" 2>&1; then
+openssl s_client -connect "127.0.0.1:$HTTPS_PORT" -tls1_2 </dev/null >/dev/null 2>&1 || fail "TLS 1.2 handshake failed"
+if openssl s_client -connect "127.0.0.1:$HTTPS_PORT" -tls1_1 -cipher 'DEFAULT@SECLEVEL=0' </dev/null >"$TMP/tls11" 2>&1; then
   fail "TLS 1.1 handshake succeeded"
 fi
 grep -q 'alert protocol version' "$TMP/tls11" || fail "TLS 1.1 failed without the server's protocol_version alert: $(tail -n 3 "$TMP/tls11")"
@@ -226,7 +272,9 @@ for cid in "$VRAMGATE_CID" "$RUNTIME_CID"; do
     fail "container $cid reached 1.1.1.1"
   fi
 done
-probe "$RUNTIME_CID" 'wget -q -T 5 -O /dev/null http://vramgate:8090/healthz' || fail "probe could not reach vramgate from the runtime network"
+# The positive control: the probe reaches a runtime from vramgate's netns.
+runtime_url=$(docker inspect -f '{{slice .Name 1}}:{{index .Config.Labels "vramgate.port"}}' "$RUNTIME_CID")
+probe "$VRAMGATE_CID" "wget -q -T 5 -O /dev/null http://$runtime_url/health" || fail "probe could not reach the runtime $runtime_url"
 
 check "socket proxy: the allowed calls pass, exec and info are refused"
 probe "$VRAMGATE_CID" 'wget -q -T 5 -O /dev/null http://docker-proxy:2375/v1.45/containers/json' || fail "GET /containers/json refused"
@@ -236,6 +284,37 @@ fi
 if probe "$VRAMGATE_CID" "wget -q -T 5 -O /dev/null --post-data '{\"Cmd\":[\"id\"]}' --header 'Content-Type: application/json' http://docker-proxy:2375/v1.45/containers/$RUNTIME_CID/exec" >/dev/null 2>&1; then
   fail "POST /containers/{id}/exec was allowed"
 fi
+
+check "socket proxy: bind mounts only from the model store"
+# create HOSTCONFIG: POST containers/create as vramgate (from its netns, the
+# only caller -allowfrom admits); prints the HTTP status. The containers are
+# never started and carry the run's label, so teardown removes any that the
+# proxy let through.
+create() {
+  local body
+  body=$(jq -nc --arg img "$PROBE_IMAGE" --arg inst "$VRAMGATE_INSTANCE" --argjson hc "$1" \
+    '{Image: $img, Labels: {"vramgate.instance": $inst}, HostConfig: $hc}')
+  { probe "$VRAMGATE_CID" "wget -S -q -T 10 -O /dev/null --header 'Content-Type: application/json' --post-data '$body' \
+    http://docker-proxy:2375/v1.45/containers/create 2>&1" || true; } | sed -n 's|^ *HTTP/1\.[01] \([0-9]*\).*|\1|p' | tail -n 1
+}
+STORE=$VRAMGATE_DATA/models
+# Each source exists, so the daemon would accept every create the proxy passes.
+mkdir -p "$STORE-evil"
+model_dir=$(find "$STORE" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+[ -n "$model_dir" ] || fail "no directory in the model store"
+for src in "$STORE" "$model_dir"; do
+  for hc in "{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"$src\",\"Target\":\"/m\",\"ReadOnly\":true}]}" "{\"Binds\":[\"$src:/m:ro\"]}"; do
+    code=$(create "$hc")
+    [ "$code" = 201 ] || fail "create with $hc: status $code, want 201"
+  done
+done
+for src in /etc "$STORE/../.." "$model_dir/../../.." "$STORE-evil" "$VRAMGATE_DATA" /; do
+  for hc in "{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"$src\",\"Target\":\"/m\",\"ReadOnly\":true}]}" "{\"Binds\":[\"$src:/m:ro\"]}"; do
+    code=$(create "$hc")
+    [ "$code" = 403 ] || fail "create with $hc: status $code, want 403 from the socket proxy"
+  done
+done
+docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter status=created | xargs -r docker rm -f >/dev/null
 
 check "privacy: spend logs hold no prompts or responses"
 psql() { compose exec -T postgres psql -U litellm -d litellm -Atc "$1"; }
@@ -249,6 +328,10 @@ done
   fail "no spend log row with the call id sent through the admin listener after 60 s"
 [ "$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE litellm_call_id = '$CALL_ID-edge'")" = 0 ] ||
   fail "the edge passed the client's X-Litellm-Call-Id through"
+[ "$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE metadata::text LIKE '%$CALL_ID-meta-admin%'")" = 1 ] ||
+  fail "LiteLLM ignored X-Litellm-Spend-Logs-Metadata on the admin listener (the positive control)"
+[ "$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE metadata::text LIKE '%$CALL_ID-meta-edge%'")" = 0 ] ||
+  fail "the edge passed the client's X-Litellm-Spend-Logs-Metadata through"
 rows=$(psql 'SELECT count(*) FROM "LiteLLM_SpendLogs"')
 stored=$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE $(
   for col in messages response proxy_server_request; do
