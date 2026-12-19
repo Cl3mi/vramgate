@@ -158,8 +158,10 @@ func (m *mtlsServer) Health() health.Report {
 }
 
 // healthHandler serves the plain health listener: /healthz answers 200
-// while the process runs; /readyz returns the aggregate report, 503 when
-// failing.
+// while the process runs; /readyz returns the aggregate status, 503 when
+// failing. The listener is unauthenticated, so /readyz carries only the
+// verdict; the reasons (paths, CA state) are on the admin socket
+// (vramgate health).
 func healthHandler(h admin.HealthSource) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -171,7 +173,9 @@ func healthHandler(h admin.HealthSource) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
-		_ = json.NewEncoder(w).Encode(r)
+		_ = json.NewEncoder(w).Encode(struct {
+			Status health.Status `json:"status"`
+		}{r.Level()})
 	})
 	return mux
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"errors"
 	"flag"
 	"net"
@@ -172,7 +173,9 @@ func TestHealthHandler(t *testing.T) {
 		status      health.Status
 		readyStatus int
 	}{{health.OK, 200}, {health.Degraded, 200}, {health.Failing, 503}} {
-		srv := httptest.NewServer(healthHandler(staticHealth(health.Report{Status: tc.status})))
+		srv := httptest.NewServer(healthHandler(staticHealth(health.Report{Status: tc.status, MTLS: "required",
+			Reasons:      []string{"certificate caddy: issue failed: mkdir /srv/vramgate/certs/caddy: permission denied"},
+			Certificates: []health.Cert{{Name: "caddy", Error: "mkdir /srv/vramgate/certs/caddy: permission denied"}}})))
 		resp, err := http.Get(srv.URL + "/healthz")
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("%s: /healthz %v %v", tc.status, resp, err)
@@ -182,9 +185,15 @@ func TestHealthHandler(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var r health.Report
-		if err := json.NewDecoder(resp.Body).Decode(&r); err != nil || resp.StatusCode != tc.readyStatus || r.Status != tc.status {
-			t.Errorf("%s: /readyz %d %+v %v; want %d", tc.status, resp.StatusCode, r, err, tc.readyStatus)
+		// Only the verdict: reasons and errors (paths, CA state) are for
+		// the admin socket, not an unauthenticated listener.
+		body, err := io.ReadAll(resp.Body)
+		var r map[string]any
+		if err == nil {
+			err = json.Unmarshal(body, &r)
+		}
+		if err != nil || resp.StatusCode != tc.readyStatus || r["status"] != string(tc.status) || len(r) != 1 {
+			t.Errorf("%s: /readyz %d %s %v; want %d and only the status", tc.status, resp.StatusCode, body, err, tc.readyStatus)
 		}
 		_ = resp.Body.Close()
 		srv.Close()

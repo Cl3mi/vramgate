@@ -227,7 +227,7 @@ The sidecars run as the `vramgate` uid and gid, so they read their key as its ow
 ./bin/vramgate health --admin-socket /run/vramgate/admin.sock
 ```
 
-The orchestrator's container healthcheck uses its plain health listener (`127.0.0.1:8091` inside the container: `/healthz`, and `/readyz` with the aggregate report, `503` when failing). Each sidecar's healthcheck reads `127.0.0.1:9901/healthz`, which fails once its loaded certificate has expired.
+The orchestrator's container healthcheck uses its plain health listener (`127.0.0.1:8091` inside the container: `/healthz`, and `/readyz` with the aggregate status only, `503` when failing; `vramgate health` shows the reasons). Each sidecar's healthcheck reads `127.0.0.1:9901/healthz`, which fails once its loaded certificate has expired.
 
 **Root key off the machine.** After `ca init`, move `pki/root.key` to offline storage (it is encrypted with the passphrase; keep the two apart). The orchestrator needs only the intermediate; `ca status` shows whether the root key is present.
 
