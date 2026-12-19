@@ -26,14 +26,16 @@ const (
 // once sees a matching certificate and key. It keeps the previous version
 // (a reader may be inside it) and removes older ones.
 //
-// The key is 0640: consumers read it through the orchestrator's group.
+// Everything is the owner's only (the key 0600, the directories 0700): the
+// sidecars run as the orchestrator's uid, and the operators in its group
+// (for the admin socket) must not read the keys.
 func Publish(certsDir, service string, l *Leaf) error {
 	if err := ValidService(service); err != nil {
 		return err
 	}
 	dir := filepath.Join(certsDir, service)
 	for _, d := range []string{certsDir, dir} {
-		if err := mkdirMode(d, 0o750); err != nil {
+		if err := mkdirMode(d, 0o700); err != nil {
 			return err
 		}
 	}
@@ -46,7 +48,7 @@ func Publish(certsDir, service string, l *Leaf) error {
 		name string
 		data []byte
 		mode os.FileMode
-	}{{CertFile, l.ChainPEM, 0o644}, {KeyFile, l.KeyPEM, 0o640}, {CAFile, l.RootPEM, 0o644}} {
+	}{{CertFile, l.ChainPEM, 0o644}, {KeyFile, l.KeyPEM, 0o600}, {CAFile, l.RootPEM, 0o644}} {
 		if err := writeNew(filepath.Join(dir, version, f.name), f.data, f.mode); err != nil {
 			return fmt.Errorf("publish %s: %w", service, err)
 		}
@@ -70,9 +72,9 @@ func newVersionDir(dir string) (string, error) {
 	n := time.Now().UnixNano()
 	for range 100 {
 		name := ".v" + strconv.FormatInt(n, 10)
-		err := os.Mkdir(filepath.Join(dir, name), 0o750)
+		err := os.Mkdir(filepath.Join(dir, name), 0o700)
 		if err == nil {
-			return name, os.Chmod(filepath.Join(dir, name), 0o750) //nolint:gosec // G302: consumers traverse it through the orchestrator's group
+			return name, os.Chmod(filepath.Join(dir, name), 0o700) //nolint:gosec // G302: a directory needs x; owner only
 		}
 		if !errors.Is(err, fs.ErrExist) {
 			return "", fmt.Errorf("version dir: %w", err)

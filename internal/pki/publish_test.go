@@ -54,15 +54,17 @@ func TestPublishLayout(t *testing.T) {
 	if len(names) != 3 || !slices.Contains(names, targets[1]) || !slices.Contains(names, targets[2]) || !slices.Contains(names, CurrentLink) {
 		t.Fatalf("service dir holds %v, want current, %s and %s", names, targets[1], targets[2])
 	}
-	for name, mode := range map[string]os.FileMode{CertFile: 0o644, KeyFile: 0o640, CAFile: 0o644} {
+	// Owner only: the sidecars read as the orchestrator's uid, and the
+	// operators in its group (for the admin socket) must not read the keys.
+	for name, mode := range map[string]os.FileMode{CertFile: 0o644, KeyFile: 0o600, CAFile: 0o644} {
 		fi, err := os.Stat(filepath.Join(certs, "caddy", CurrentLink, name))
 		if err != nil || fi.Mode().Perm() != mode {
 			t.Errorf("%s: %v, mode %v; want %v", name, err, fi.Mode().Perm(), mode)
 		}
 	}
 	for _, d := range []string{certs, filepath.Join(certs, "caddy"), filepath.Join(certs, "caddy", targets[2])} {
-		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o750 {
-			t.Errorf("%s: %v, mode %v; want 0750", d, err, fi.Mode().Perm())
+		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %v, mode %v; want 0700", d, err, fi.Mode().Perm())
 		}
 	}
 	if err := Publish(certs, "../x", nil); err == nil {
