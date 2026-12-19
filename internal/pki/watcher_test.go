@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -164,5 +165,60 @@ func TestWatcherRunPolls(t *testing.T) {
 			t.Fatal("poll did not pick up the new material")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// writeVersion writes a version directory by hand and points current at it.
+func writeVersion(t *testing.T, dir, name string, chain, key, root []byte) {
+	t.Helper()
+	if err := os.Mkdir(filepath.Join(dir, name), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for f, data := range map[string][]byte{CertFile: chain, KeyFile: key, CAFile: root} {
+		if err := os.WriteFile(filepath.Join(dir, name, f), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	swapLink(t, dir, name)
+}
+
+// TestWatcherValidatesNewMaterial: a new version is swapped in only if its
+// key matches, its chain verifies to its own CA file and it is valid now;
+// otherwise the last good material stays.
+func TestWatcherValidatesNewMaterial(t *testing.T) {
+	ca, _ := newTestCA(t)
+	foreign, _ := newTestCA(t)
+	certs := t.TempDir()
+	good := publishNew(t, ca, certs, "caddy", time.Hour, t0)
+	dir := filepath.Join(certs, "caddy")
+	w, err := NewWatcher(dir, discard, func() time.Time { return t0.Add(time.Minute) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(ca *CA, at time.Time) *Leaf {
+		l, err := ca.Issue("caddy", time.Hour, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	expired, early := issue(ca, t0.Add(-2*time.Hour)), issue(ca, t0.Add(time.Hour))
+	other, alien := issue(ca, t0), issue(foreign, t0)
+	for name, files := range map[string][3][]byte{
+		"expired":           {expired.ChainPEM, expired.KeyPEM, expired.RootPEM},
+		"not yet valid":     {early.ChainPEM, early.KeyPEM, early.RootPEM},
+		"key of another":    {other.ChainPEM, good.KeyPEM, other.RootPEM},
+		"foreign chain":     {alien.ChainPEM, alien.KeyPEM, good.RootPEM},
+		"chain of other CA": {append(certPEM(alien.Cert), certPEM(ca.Intermediate)...), alien.KeyPEM, good.RootPEM},
+	} {
+		t.Run(name, func(t *testing.T) {
+			writeVersion(t, dir, ".v"+strings.ReplaceAll(name, " ", "-"), files[0], files[1], files[2])
+			if err := w.Reload(); err == nil {
+				t.Fatal("invalid material reloaded without error")
+			}
+			if serialOf(w).Cmp(good.Cert.SerialNumber) != 0 {
+				t.Fatal("invalid material replaced the last good one")
+			}
+		})
 	}
 }

@@ -45,6 +45,26 @@ func NewMaterial(chainPEM, keyPEM, rootPEM []byte) (*Material, error) {
 	return &Material{Cert: &cert, Roots: roots, Identity: id, NotAfter: cert.Leaf.NotAfter}, nil
 }
 
+// Verify checks that the material is usable at now: its chain verifies to
+// its own roots for both server and client authentication, and the leaf
+// carries the identity. (NewMaterial already checked that the key matches.)
+func (m *Material) Verify(now time.Time) error {
+	chain := make([]*x509.Certificate, 0, len(m.Cert.Certificate))
+	for _, der := range m.Cert.Certificate {
+		c, err := x509.ParseCertificate(der)
+		if err != nil {
+			return err
+		}
+		chain = append(chain, c)
+	}
+	for _, usage := range []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth} {
+		if _, err := VerifyPeer(chain, m.Roots, usage, []string{m.Identity}, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // staticSource always returns the same material.
 type staticSource struct{ m *Material }
 

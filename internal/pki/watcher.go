@@ -20,7 +20,9 @@ const reloadThrottle = time.Second
 
 // Watcher serves the material published in one service directory and
 // follows its rotation by polling (stdlib only; the poll is far shorter than
-// the renewal margin). A failed reload keeps the last good material.
+// the renewal margin). A new version replaces the current material only if
+// it verifies (key, chain to its CA file, validity now); otherwise the last
+// good material stays.
 type Watcher struct {
 	dir string
 	log *slog.Logger
@@ -78,8 +80,14 @@ func (w *Watcher) reloadLocked() error {
 		return nil
 	}
 	m, target, err := loadDir(w.dir)
-	if err == nil && m.Identity != w.cur.Load().Identity {
+	switch {
+	case err != nil:
+	case m.Identity != w.cur.Load().Identity:
 		err = fmt.Errorf("certificate directory %s: identity changed from %q to %q", w.dir, w.cur.Load().Identity, m.Identity)
+	default:
+		if verr := m.Verify(w.now.now()); verr != nil {
+			err = fmt.Errorf("certificate directory %s/%s: %w", w.dir, target, verr)
+		}
 	}
 	if err != nil {
 		w.log.Warn("mtls_reload_failed", "dir", w.dir, "err", err.Error(), "keeping_not_after", w.cur.Load().NotAfter)
