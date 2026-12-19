@@ -7,6 +7,8 @@
 vramgate packs several models into a fixed VRAM budget and loads them on demand. It swaps models without dropping a request and survives its own restarts without reloading a single runtime. Inference data never leaves the machine.
 
 [![CI](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml/badge.svg)](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Cl3mi/vramgate?include_prereleases&sort=semver)](https://github.com/Cl3mi/vramgate/releases)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Cl3mi/vramgate/badge)](https://scorecard.dev/viewer/?uri=github.com/Cl3mi/vramgate)
 [![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Milestone](https://img.shields.io/badge/milestone-M4%20of%206-orange)](#roadmap)
@@ -402,6 +404,10 @@ alias chat -> qwen2.5-1.5b-instruct
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 | **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only, matched on the exact raw path (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers and every client `X-Litellm-*` header stripped, LiteLLM's response headers removed, keys and query strings kept out of the access log. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
 | **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres and the orchestrator have no internet access; only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file. |
+
+### Verifying a release
+
+Releases are built by GitHub Actions from a tag: static binaries and a multi-arch image (`ghcr.io/cl3mi/vramgate`), each with an SBOM, signed with cosign keyless signing and with SLSA build provenance. [`SECURITY.md`](SECURITY.md#verifying-a-release) has the commands to check them, and how to report a vulnerability.
 
 ## Testing
 
