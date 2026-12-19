@@ -27,7 +27,9 @@ var kdfIterations = 600_000
 
 // SetKDFIterationsForTest lowers the work factor of new key files and
 // returns a function that restores it. Only tests call it: 600 000 rounds
-// per key make suites that create CAs slow, especially under -race.
+// per key make suites that create CAs slow, especially under -race. It
+// sets a package global: call it from TestMain or from tests that do not
+// run in parallel. (The same holds for the renewStep hook.)
 func SetKDFIterationsForTest(n int) (restore func()) {
 	old := kdfIterations
 	kdfIterations = n
