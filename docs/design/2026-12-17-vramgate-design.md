@@ -63,8 +63,8 @@ OCR deliberately has **no dedicated endpoint**: it is a VL model behind `/v1/cha
 │  admin API on Unix socket only · audit log            │
 └──┬──────────────────────┬──────────────────────┬──────┘
    │ Docker API           │ network: runtime     │ network: egress
-┌──▼──────────────┐  ┌────▼───────────────────┐  │ (model/image downloads,
-│ docker-socket-  │  │ runtime containers:    │  │  corporate proxy aware)
+┌──▼──────────────┐  ┌────▼───────────────────┐  │ (one-shot `pull` container:
+│ docker-socket-  │  │ runtime containers:    │  │  model downloads, proxy aware)
 │ proxy (allowlist)│ │ vLLM · llama.cpp · TEI │  ▼
 └─────────────────┘  │ · speaches (on demand) │  Hugging Face Hub
                      └────────────────────────┘
@@ -90,13 +90,13 @@ OCR deliberately has **no dedicated endpoint**: it is a VL model behind `/v1/cha
 |---|---|---|
 | `edge` | Caddy | no (publishes 443) |
 | `control` | Caddy, LiteLLM, Postgres, orchestrator, Prometheus, Grafana | yes |
-
-Sidecars share their component's network namespace (`network_mode: service:<name>`), so they inherit its network memberships. Caddy is the only container on both `edge` and `control`.
 | `runtime` | orchestrator, runtime containers | yes |
 | `docker-api` | orchestrator, docker-socket-proxy | yes |
-| `egress` | orchestrator only | no |
+| `egress` | `pull` (one-shot container of the orchestrator image) | no |
 
-Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemetry and outbound callbacks are disabled.
+Sidecars share their component's network namespace (`network_mode: service:<name>`), so they inherit its network memberships. Caddy is the only container on both `edge` and `control`.
+
+The serving orchestrator is not on `egress`: model downloads run in a separate one-shot `pull` container (the same image, the data directory mounted, no Docker access) or with the host CLI, and the Docker daemon pulls runtime images on the host's network (M4). Runtimes, LiteLLM, Postgres and the orchestrator have **no path to the internet**. LiteLLM telemetry and outbound callbacks are disabled.
 
 ### 3.3 Single binary
 
@@ -150,7 +150,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 
 - Clients call stable role names (`chat`, `embed`, `rerank`, `asr`, `ocr`, plus any custom names). Each maps to exactly one concrete model id.
 - Concrete ids remain addressable.
-- **Who resolves aliases:** the orchestrator. LiteLLM's model list (rendered by `vramgate litellm-config`) holds aliases and catalog ids, all pointing at the orchestrator. A swap therefore changes **no LiteLLM config**. Only adding *new catalog entries* needs a re-render plus a LiteLLM reload.
+- **Who resolves aliases:** the orchestrator. LiteLLM's model list (rendered by `vramgate litellm-config`) holds aliases and catalog ids, all pointing at the orchestrator. A swap therefore changes **no LiteLLM config**. Only adding *new catalog entries* needs a re-render plus a restart of LiteLLM and the orchestrator (which adopts its running runtimes).
 - **Per-key allow-lists** in LiteLLM refer to aliases and/or ids.
 
 ### 4.4 Swap semantics
@@ -266,7 +266,7 @@ Runtimes, LiteLLM and Postgres have **no path to the internet**. LiteLLM telemet
 
 ### 6.7 Egress and corporate proxies
 
-- Only the orchestrator's `pull` path and the Docker daemon (for image pulls) reach the internet.
+- Only the `pull` path (the one-shot `pull` container or the host CLI) and the Docker daemon (for image pulls) reach the internet.
 - The orchestrator honours `HTTPS_PROXY`/`NO_PROXY` and a custom CA bundle for TLS-intercepting corporate proxies.
 - Optional host allowlist for downloads (default: `huggingface.co` plus its CDN hosts).
 
@@ -385,7 +385,7 @@ These are external behaviours the design relies on. Each must be confirmed (and 
 - **Several vLLM instances share one GPU** correctly when each has a computed `--gpu-memory-utilization` (M3). *Open after M3:* the one-operation-at-a-time rule keeps start-ups from overlapping; verified only on prod hardware.
 - **A TEI Turing image** exists for the 1660 and serves both embed and rerank models (M3). *Confirmed* on the GTX 1660 by `make e2e-gpu` on 2026-12-18. TEI runs as non-root on a read-only root filesystem.
 - **speaches** exposes `/v1/audio/transcriptions` compatible with LiteLLM's audio routing (M3). *Confirmed* on the GTX 1660 by `make e2e-gpu` on 2026-12-18. It needs the image's group 1000 (`/home/ubuntu` is `0750`) and, on the GTX 1660, `WHISPER__COMPUTE_TYPE=int8_float32`, because float16 gives NaN on TU116.
-- **LiteLLM routes** `/v1/rerank` and `/v1/audio/transcriptions` to an OpenAI-compatible upstream with a custom `api_base` (M4).
+- **LiteLLM routes** `/v1/rerank` and `/v1/audio/transcriptions` to an OpenAI-compatible upstream with a custom `api_base` (M4). *Confirmed* by `make compose-test` on 2026-12-19 with LiteLLM v1.108.33 and `api_base: http://vramgate:8090/v1`: rerank with the `hosted_vllm/` provider (`POST {api_base}/rerank` with the Cohere body; `cohere/` would call `/v2/rerank`), transcription with the `openai/` provider (the multipart upload is passed through). LiteLLM strips the provider prefix, so the orchestrator receives the alias or id.
 - **The Hugging Face API exposes LFS SHA-256** per file for pinned revisions (M1).
 - **Prometheus reloads** client-certificate files without a restart (M5).
 

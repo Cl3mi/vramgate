@@ -9,15 +9,15 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 [![CI](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml/badge.svg)](https://github.com/Cl3mi/vramgate/actions/workflows/ci.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Milestone](https://img.shields.io/badge/milestone-M3%20of%206-orange)](#roadmap)
+[![Milestone](https://img.shields.io/badge/milestone-M4%20of%206-orange)](#roadmap)
 
-[Why](#why-vramgate) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Operations](#operating-the-gateway) · [Security](#security-model) · [Testing](#testing) · [Roadmap](#roadmap)
+[Why](#why-vramgate) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Deployment](#deployment) · [Operations](#operating-the-gateway) · [Security](#security-model) · [Testing](#testing) · [Roadmap](#roadmap)
 
 </div>
 
 ---
 
-> **Status: early development.** Milestones M1 to M3 are done: verified model pulls, hardened runtimes, the VRAM scheduler, and every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches. API keys, mTLS and observability follow (see the [roadmap](#roadmap)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
+> **Status: early development.** Milestones M1 to M4 are done: verified model pulls, hardened runtimes, the VRAM scheduler, every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches, and a Docker Compose deployment with API keys, rate limits and a TLS edge. mTLS and observability follow (see the [roadmap](#roadmap)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
 
 ## Why vramgate
 
@@ -50,7 +50,8 @@ vramgate is a small Go orchestrator that owns these problems. Its scheduler core
 | ✅ | **Route allowlist** | Only five endpoints reach a runtime, and only a model of the matching modality: `404` for anything else, `400` for an embedder on `/v1/chat/completions`. Runtime admin endpoints (vLLM's `/sleep`, speaches' model downloads) are unreachable. |
 | ✅ | **Warm standby** | vLLM models with `standby_mib` sleep instead of unloading: eviction puts idle models to sleep first, `models standby` does it on demand, and the next request wakes the model in seconds instead of a cold load. |
 | ✅ | **One GPU operation at a time** | Loads, unloads, sleeps and wakes run one after another, because vLLM sizes its KV cache from the memory it finds free while it starts. |
-| 🚧 | API keys, budgets and rate limits (LiteLLM), TLS edge (Caddy) | Milestone M4 |
+| ✅ | **API keys and limits** | LiteLLM virtual keys with per-key model allow-lists, RPM/TPM limits and budgets, usage logged in Postgres without prompts or responses. Its model list is rendered from the catalog (`vramgate litellm-config`), so a swap changes no LiteLLM config. |
+| ✅ | **TLS edge and isolated networks** | Caddy terminates TLS and forwards only the six API routes, with size limits. Runtimes, LiteLLM and Postgres sit on internal networks without internet access, and the orchestrator reaches Docker only through a socket proxy that allows exactly the calls it makes. |
 | 🚧 | Self-rotating internal mTLS | Milestone M5 |
 | 🚧 | Prometheus metrics, Grafana dashboards, signed releases (SBOM, cosign, SLSA) | Milestone M6 |
 
@@ -93,7 +94,37 @@ flowchart LR
     proxy -- "127.0.0.1 only" --> rt1 & rt2
 ```
 
-The design targets a larger deployment as well: Caddy at the edge, LiteLLM for API keys and quotas, mTLS between every component, and isolated Docker networks with no internet egress for runtimes. That arrives with milestones M4–M6 ([design §3](docs/design/2026-12-17-vramgate-design.md#3-architecture)).
+Deployed with Docker Compose ([`deploy/compose`](deploy/compose/README.md)), vramgate sits behind Caddy and LiteLLM, on the networks of [design §3.2](docs/design/2026-12-17-vramgate-design.md#32-networks):
+
+```mermaid
+flowchart LR
+    client(["Clients<br/>API key"])
+    admin(["Admin<br/>SSH tunnel"])
+
+    subgraph edge["edge"]
+        caddy["Caddy<br/>TLS · route allowlist · size limits"]
+    end
+    subgraph control["control (internal)"]
+        litellm["LiteLLM<br/>keys · limits · budgets"]
+        pg[("Postgres<br/>keys · spend logs")]
+        vg["vramgate serve"]
+    end
+    subgraph runtime["runtime (internal)"]
+        rts["runtime containers"]
+    end
+    subgraph dockerapi["docker-api (internal)"]
+        sp["socket proxy<br/>allowlist"]
+    end
+
+    client -- "HTTPS :443" --> caddy
+    admin -- "127.0.0.1:4001" --> caddy
+    caddy --> litellm --> vg
+    litellm --> pg
+    vg --> rts
+    vg --> sp --> docker["Docker Engine"]
+```
+
+Internal hops are plain HTTP on internal networks until mTLS arrives with milestone M5; metrics and dashboards follow in M6.
 
 ### How a request is served
 
@@ -274,6 +305,28 @@ OCR is a vision model behind `/v1/chat/completions` (`"model":"ocr"`, the image 
 
 The first request for a model starts its runtime container. The very first request also pulls the runtime image (several GB) outside the model's load timeout, so it can take a while.
 
+## Deployment
+
+For a shared server, run the Docker Compose stack in [`deploy/compose`](deploy/compose/README.md): Caddy (TLS), LiteLLM (API keys, limits), Postgres, the orchestrator and a Docker socket proxy, every container non-root on a read-only root filesystem. In short:
+
+```bash
+make image                                  # the orchestrator image, vramgate:local
+cd deploy/compose
+./init-secrets.sh && ./gen-dev-cert.sh      # or install the company certificate in tls/
+cp .env.example .env                        # data directory, uid/gid, Docker group, catalog
+docker compose --profile tools run --rm pull --all
+docker compose up -d --wait
+```
+
+Keys are created through LiteLLM's key API on the admin listener (host loopback only, reached through an SSH tunnel):
+
+```bash
+curl -s http://127.0.0.1:4001/key/generate -H "Authorization: Bearer $MASTER_KEY" \
+  -H 'Content-Type: application/json' -d '{"models":["chat","embed"],"rpm_limit":60}' | jq -r .key
+```
+
+The setup guide covers certificates, pulling models, key limits and budgets, adding catalog entries, secret rotation and the remaining risks.
+
 ### The catalog
 
 Everything the gateway may run is declared in a versioned catalog. Weights are pinned to a commit and images to a digest:
@@ -343,6 +396,8 @@ alias chat -> qwen2.5-1.5b-instruct
 | **Runtime containers** | Unprivileged user (uid 65534; speaches also gets the image's group so it can reach its interpreter, never gid 0), read-only root filesystem, all capabilities dropped, `no-new-privileges`, pids and memory limits (16 GiB by default, `memory_mib` raises it per model), read-only model mounts, GPU via CDI, ports on `127.0.0.1` only. |
 | **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema. Runtime errors pass through for chat, completions, embeddings and vLLM; rerank and transcription are rewritten routes, where non-2xx runtime responses are converted to the OpenAI format. |
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
+| **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers stripped, LiteLLM's response headers removed. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
+| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres and the orchestrator have no internet access; only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file. |
 
 ## Testing
 
@@ -350,16 +405,18 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 
 | Layer | What it covers | Command |
 |---|---|---|
-| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (280 test functions across all layers) | `make test` |
+| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (299 test functions across all layers) | `make test` |
 | **Property-based** | Random event sequences against the pure core, checking the six invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
 | **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors | `go test -race ./test/integration` |
+| **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, no internet from LiteLLM or runtimes, the socket proxy's refusals, no prompts in Postgres | `make compose-test` |
 | **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), one request per modality (embeddings, rerank, transcription of generated speech, OCR of a rendered image), route allowlist, full stop | `make e2e-gpu` |
 
 ```bash
-make test      # unit, property-based and integration tests (no GPU needed)
-make lint      # golangci-lint
-make e2e-gpu   # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime images;
-               # needs curl, jq, Docker, ImageMagick and espeak-ng or pico2wave)
+make test          # unit, property-based and integration tests (no GPU needed)
+make lint          # golangci-lint
+make compose-test  # the Compose stack with fake runtimes (needs Docker, curl, jq, openssl)
+make e2e-gpu       # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime images;
+                   # needs curl, jq, Docker, ImageMagick and espeak-ng or pico2wave)
 ```
 
 ## Limitations
@@ -367,11 +424,11 @@ make e2e-gpu   # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime
 - One GPU per gateway. VRAM reservations are scheduling estimates: a runtime that outgrows its reservation is noticed (learned) only after it has loaded, so keep a margin.
 - A forced drain (`--drain-timeout`, default 2 minutes) aborts requests still running on the model being unloaded.
 - The first request for a model whose runtime image still has to be pulled can time out for the client (`504`), while the load carries on in the background.
-- In development mode, runtime containers sit on Docker's default bridge and have network egress. The internal no-egress network arrives with the deployment milestone.
+- When `serve` runs on the host without `--runtime-network` (development mode, as in the quickstart), runtime containers sit on Docker's default bridge and have network egress. In the Compose stack they are on the internal `runtime` network.
 - Bind mounts are not SELinux-relabelled, so hosts with SELinux in enforcing mode are not supported yet.
 - The prod profile has not run on prod hardware yet. `catalog/prod.yaml` is parsed and dry-run in CI, and vLLM is covered by adapter tests against a fake. Two assumptions stay open until it runs (design §13): vLLM sleep mode works for the chosen models in the pinned vLLM version, and several vLLM instances share one GPU with their computed `--gpu-memory-utilization`.
 - vLLM models need a real GPU reader: `--gpu none` with a vLLM model in the catalog is refused at startup.
-- vLLM fetches remote `image_url` content from any host. On the dev profile's default bridge network runtimes have egress, so this is a server-side request path until the no-egress runtime network (M4).
+- vLLM fetches remote `image_url` content from any host. Outside the Compose stack, runtimes on the default bridge network have egress, so this is a server-side request path there.
 - ASR models' learned VRAM reads 0, because speaches loads the model on the first request; the catalog estimate is reserved.
 - A runtime found asleep when the gateway starts is not adopted: it is removed, and its model is loaded again when needed.
 - Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
@@ -386,7 +443,7 @@ make e2e-gpu   # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime
 | **M1 Hello GPU** | Catalog, verified `models pull`, Docker backend, llama.cpp adapter, proxy, one on-demand model end to end | ✅ |
 | **M2 Scheduler** | VRAM budget, pinned/on-demand, LRU eviction, aliases, swap with rollback, state, adoption, learned VRAM, integration harness | ✅ |
 | **M3 All runtimes** | vLLM (warm standby via sleep mode), TEI embed + rerank, speaches ASR, VL OCR | ✅ |
-| **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ⬜ |
+| **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ✅ |
 | **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ⬜ |
 | **M6 Production polish** | Metrics and dashboards, `doctor`, egress-block tests, signed releases (SBOM, cosign, SLSA), threat model | ⬜ |
 
