@@ -204,4 +204,4 @@ A swap changes no LiteLLM configuration: LiteLLM sends the alias, and the orches
 
 ## Testing the stack
 
-`make compose-test` (repository root) brings up this stack with fake runtimes and no GPU, and checks keys, allow-lists, rate limits, the edge allowlist, network isolation, the socket proxy and that no prompt is stored. CI runs it on every push.
+`make compose-test` (repository root) brings up this stack with fake runtimes and no GPU, and checks keys, allow-lists, rate limits, the edge allowlist, network isolation, the socket proxy and that no prompt is stored. CI runs it on every push. `make e2e-compose-gpu` runs this stack as shipped with the dev catalog and real models on the GPU: one request per modality through Caddy and LiteLLM with a virtual key, and an alias swap through the host CLI.

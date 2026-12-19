@@ -410,13 +410,15 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 | **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors | `go test -race ./test/integration` |
 | **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, no internet from LiteLLM or runtimes, the socket proxy's refusals, no prompts in Postgres | `make compose-test` |
 | **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), one request per modality (embeddings, rerank, transcription of generated speech, OCR of a rendered image), route allowlist, full stop | `make e2e-gpu` |
+| **Compose (GPU)** | The Compose stack as shipped (GPU device, host PID namespace) with the dev catalog and real models: VRAM measured from inside the container, runtimes on the internal network, one request per modality through Caddy and LiteLLM with a virtual key, an alias swap through the host CLI while LiteLLM's config and container stay the same | `make e2e-compose-gpu` |
 
 ```bash
-make test          # unit, property-based and integration tests (no GPU needed)
-make lint          # golangci-lint
-make compose-test  # the Compose stack with fake runtimes (needs Docker, curl, jq, openssl)
-make e2e-gpu       # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime images;
-                   # needs curl, jq, Docker, ImageMagick and espeak-ng or pico2wave)
+make test             # unit, property-based and integration tests (no GPU needed)
+make lint             # golangci-lint
+make compose-test     # the Compose stack with fake runtimes (needs Docker, curl, jq, openssl)
+make e2e-gpu          # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime images;
+                      # needs curl, jq, Docker, ImageMagick and espeak-ng or pico2wave)
+make e2e-compose-gpu  # the same models through the Compose stack (also needs openssl)
 ```
 
 ## Limitations
