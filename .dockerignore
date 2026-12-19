@@ -1,0 +1,7 @@
+# The orchestrator image needs the module files and the Go sources only.
+*
+!go.mod
+!go.sum
+!cmd/
+!internal/
+**/*_test.go
