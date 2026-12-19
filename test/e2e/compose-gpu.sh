@@ -9,7 +9,10 @@
 #
 # VRAMGATE_DATA (default: .data, as make e2e-gpu) holds the model store; the
 # models are pulled with the host CLI if missing. The stack writes
-# $VRAMGATE_DATA/state.json, so the test refuses to run if one exists.
+# $VRAMGATE_DATA/state.json, so the test refuses to run if one exists. It
+# uses the shipped network names, so it also refuses to run next to a
+# deployed stack; its image tag and published ports (free ports on
+# 127.0.0.1) are its own.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -25,13 +28,16 @@ fi
 
 BIN=./bin/vramgate
 CATALOG=$PWD/catalog/dev.yaml
-PROJECT=vramgate-e2e-$$
+RUN_ID=$(openssl rand -hex 4)
+PROJECT=vramgate-e2e-$RUN_ID
 SMALL=qwen2.5-0.5b-instruct
 LARGE=qwen2.5-1.5b-instruct
 EMBED=bge-small-en-v1.5
 RERANK=ms-marco-minilm-l6-v2
 ASR=whisper-small
+# The socket the docker CLI uses (DOCKER_HOST=unix://…), for its group.
 DOCKER_SOCKET=/var/run/docker.sock
+[[ ${DOCKER_HOST:-} == unix://* ]] && DOCKER_SOCKET=${DOCKER_HOST#unix://}
 
 VRAMGATE_DATA=$(realpath -m "${VRAMGATE_DATA:-.data}")
 if [ -e "$VRAMGATE_DATA/state.json" ]; then
@@ -47,23 +53,26 @@ done
 
 TMP=$(mktemp -d)
 export VRAMGATE_DATA VRAMGATE_RUN=$TMP/run
-export VRAMGATE_HTTPS_PORT=${VRAMGATE_HTTPS_PORT:-18443}
-export VRAMGATE_ADMIN_PORT=${VRAMGATE_ADMIN_PORT:-14001}
+# Port 0: Docker picks free ports, read back after compose up.
+export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0
 VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
 DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
 export VRAMGATE_UID VRAMGATE_GID DOCKER_GID DOCKER_SOCKET
 export VRAMGATE_CATALOG=$CATALOG LITELLM_CONFIG=$PWD/deploy/compose/litellm/dev.yaml
 export VRAMGATE_TLS_DIR=$TMP/tls VRAMGATE_SECRETS=$TMP/secrets
-export VRAMGATE_IMAGE=vramgate:local VRAMGATE_INSTANCE=compose-gpu
-EDGE=https://localhost:$VRAMGATE_HTTPS_PORT
-ADMIN=http://127.0.0.1:$VRAMGATE_ADMIN_PORT
+# Never vramgate:local: a deployed stack recreates its containers from it.
+export VRAMGATE_IMAGE=vramgate:e2e-$RUN_ID VRAMGATE_INSTANCE=compose-gpu-$RUN_ID
+EDGE= ADMIN= # once compose up has published the ports
 SOCK=$VRAMGATE_RUN/admin.sock
 
 # --env-file /dev/null: an operator's deploy/compose/.env must not leak in.
 compose() { docker compose --env-file /dev/null -p "$PROJECT" -f deploy/compose/compose.yaml "$@"; }
 admin() { "$BIN" models "$1" --admin-socket "$SOCK" "${@:2}"; }
 containers() { docker ps -q --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter "label=vramgate.model=$1"; }
+# Set once compose up may have written $VRAMGATE_DATA/state.json: only then
+# is it this run's to delete.
+stack_started=
 
 cleanup() {
   local status=$?
@@ -77,7 +86,10 @@ cleanup() {
   fi
   docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" | xargs -r docker rm -f >/dev/null || true
   compose down -v --remove-orphans >/dev/null 2>&1 || true
-  rm -f "$VRAMGATE_DATA/state.json"
+  if [ -n "$stack_started" ]; then
+    rm -f "$VRAMGATE_DATA/state.json"
+  fi
+  docker image rm "$VRAMGATE_IMAGE" >/dev/null 2>&1 || true
   rm -rf "$TMP"
   exit "$status"
 }
@@ -98,7 +110,7 @@ chat() {
 }
 
 check "images, models, secrets, certificate"
-make build image >/dev/null
+make build image IMAGE="$VRAMGATE_IMAGE" >/dev/null
 mkdir -p "$VRAMGATE_DATA/models" "$VRAMGATE_RUN"
 "$BIN" models pull --catalog "$CATALOG" --store "$VRAMGATE_DATA/models" --all
 # Pull the runtime images up front: a first request that has to wait for a
@@ -111,7 +123,12 @@ deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
 
 check "compose up (project $PROJECT, GPU, host PID namespace)"
+stack_started=1
 compose up -d --wait --wait-timeout 300 --quiet-pull
+admin_addr=$(compose port caddy 4001)
+[[ $admin_addr == 127.0.0.1:* ]] || fail "caddy 4001 is published as $admin_addr"
+ADMIN=http://$admin_addr
+EDGE=https://localhost:$(compose port caddy 8443 | sed 's/.*://')
 compose exec -T vramgate nvidia-smi --query-gpu=name,memory.total --format=csv,noheader ||
   fail "nvidia-smi does not run in the vramgate container"
 
@@ -124,13 +141,22 @@ chat | jq -e '.choices[0].message.content | length > 0' >/dev/null || fail "chat
 edge /v1/chat/completions -N -H 'Content-Type: application/json' \
   -d '{"model":"chat","stream":true,"messages":[{"role":"user","content":"Count to 3"}],"max_tokens":16}' \
   | grep '^data: \[DONE\]' >/dev/null || fail "chat stream does not end with [DONE]"
-[ -n "$(containers "$LARGE")" ] || fail "no runtime for $LARGE"
+[ "$(containers "$LARGE" | wc -l)" = 1 ] || fail "not exactly one runtime for $LARGE: $(containers "$LARGE" | xargs)"
 [ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$(containers "$LARGE")")" = vramgate-runtime ] ||
   fail "the $LARGE runtime is not on the vramgate-runtime network"
 
+check "streamed completion ($LARGE, llama.cpp)"
+# LiteLLM drops the text of a streamed /v1/completions whose upstream
+# answers in one chunk; llama.cpp streams token by token.
+text=$(edge /v1/completions -N -H 'Content-Type: application/json' \
+  -d '{"model":"chat","prompt":"The capital of France is","max_tokens":8,"stream":true}' \
+  | sed -n 's/^data: {/{/p' | jq -rj '.choices[0].text // empty')
+echo "completion: $text"
+[ -n "$text" ] || fail "the streamed completion has no text"
+
 check "learned VRAM: nvidia-smi in the container sees the runtime's processes"
 admin status
-learned=$(jq -r --arg k "$LARGE@" '.learned_mib | to_entries[] | select(.key | startswith($k)) | .value' "$VRAMGATE_DATA/state.json")
+learned=$(jq -r --arg k "$LARGE@" '.learned_mib // {} | to_entries[] | select(.key | startswith($k)) | .value' "$VRAMGATE_DATA/state.json")
 [ "${learned:-0}" -gt 0 ] || fail "no learned VRAM for $LARGE (pid: host or the CDI device not effective)"
 echo "$LARGE uses $learned MiB"
 
