@@ -33,6 +33,7 @@ commands:
   ca renew-intermediate  issue a new intermediate CA (needs the root key)
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   health             show the gateway's aggregate health; exit 0 ok, 1 degraded, 2 failing
+  sidecar            mTLS proxy for a component that cannot do mTLS (Caddy, LiteLLM)
   healthcheck        exit 0 if /healthz answers 200 (container healthcheck; default: the health listener)
   version            print the version
 
@@ -154,6 +155,8 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 		return cmdCA(ctx, args[1], args[2:], out)
 	case "litellm-config":
 		return cmdLiteLLMConfig(args[1:], out)
+	case "sidecar":
+		return cmdSidecar(ctx, stop, args[1:], log)
 	case "health":
 		return cmdHealth(ctx, args[1:], out)
 	case "healthcheck":
