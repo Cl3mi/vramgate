@@ -54,7 +54,7 @@ vramgate is a small Go orchestrator that owns these problems. Its scheduler core
 | ✅ | **One GPU operation at a time** | Loads, unloads, sleeps and wakes run one after another, because vLLM sizes its KV cache from the memory it finds free while it starts. |
 | ✅ | **API keys and limits** | LiteLLM virtual keys with per-key model allow-lists, RPM/TPM limits and budgets, usage logged in Postgres without prompts or responses. Its model list is rendered from the catalog (`vramgate litellm-config`), so a swap changes no LiteLLM config. |
 | ✅ | **TLS edge and isolated networks** | Caddy terminates TLS and forwards only the six API routes, with size limits. Runtimes, LiteLLM and Postgres sit on internal networks without internet access, and the orchestrator reaches Docker only through a socket proxy that allows exactly the calls it makes. |
-| ✅ | **Self-rotating internal mTLS** | Every hop behind the edge is mutual TLS with SPIFFE-style identities and a per-hop allow-list. The orchestrator runs its own CA and renews every certificate at two thirds of its 7-day life; sidecars give Caddy and LiteLLM mTLS and pick up new certificates without a restart or a dropped request (tested under load). `vramgate health` warns before anything expires. |
+| ✅ | **Self-rotating internal mTLS** | Caddy → LiteLLM → orchestrator is mutual TLS with SPIFFE-style identities and a per-hop allow-list. The orchestrator runs its own CA and renews every certificate at two thirds of its 7-day life; sidecars give Caddy and LiteLLM mTLS and pick up new certificates without a restart or a dropped request (tested under load). `vramgate health` warns before anything expires. |
 | 🚧 | Prometheus metrics, Grafana dashboards, signed releases (SBOM, cosign, SLSA) | Milestone M6 |
 
 ## Architecture
@@ -316,12 +316,14 @@ For a shared server, run the Docker Compose stack in [`deploy/compose`](deploy/c
 make image                                  # the orchestrator image, vramgate:local
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
-sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/pki
-sudo install -d -o vramgate -g vramgate -m 0750 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm /run/vramgate
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/pki /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate-ca-root   # the root CA key, outside the data directory
+sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 cd deploy/compose
 ./init-secrets.sh && ./gen-dev-cert.sh      # or install the company certificate in tls/
-cp .env.example .env                        # then edit: data directory, vramgate's uid/gid, Docker group, catalog
+cp .env.example .env                        # then edit: data and root key directories, vramgate's uid/gid, Docker group, catalog
 docker compose --profile tools run --rm ca            # the internal CA, once
+# then move /srv/vramgate-ca-root's contents and secrets/ca_root_passphrase off the machine (setup guide, step 6)
 docker compose --profile tools run --rm pull --all    # every model of the configured catalog
 docker compose up -d --wait
 ```
@@ -334,7 +336,7 @@ curl -s http://127.0.0.1:4001/key/generate -H "Authorization: Bearer $MASTER_KEY
   -H 'Content-Type: application/json' -d '{"models":["chat","embed"],"rpm_limit":60}' | jq -r .key
 ```
 
-The setup guide covers certificates, the internal CA (moving the root key off the machine, renewing the intermediate, the permissive escape hatch), pulling models, key limits and budgets, adding catalog entries, secret rotation and the remaining risks.
+The setup guide covers certificates, the internal CA (the root key and its passphrase off the machine, renewing the intermediate, the permissive escape hatch), upgrading from M4, pulling models, key limits and budgets, adding catalog entries, secret rotation and the remaining risks.
 
 ### The catalog
 
@@ -376,7 +378,7 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models deactivate <id>… \| --all` | Drain, unload and disable. Persistent: a disabled model isn't served, not even on demand, until it is activated again. |
 | `vramgate models list` | Catalog models and whether they're pulled. |
 | `vramgate health` | Aggregate health (`ok`, `degraded` or `failing`) with reasons and certificate expiry; exits 0, 1 or 2. |
-| `vramgate ca init\|status\|renew-intermediate` | mTLS CA in `--pki-dir`: create the root and intermediate (passphrase from `--passphrase-file` only), show expiry (exit 1 under 30 days), or issue a new intermediate with the root key. |
+| `vramgate ca init\|status\|renew-intermediate` | mTLS CA: create the intermediate in `--pki-dir` and the root key in `--root-dir` (outside it), each key with its own passphrase (`--passphrase-file`, `--root-passphrase-file`; files only), show expiry and where the root key is (exit 1 under 30 days or with the root key in `--pki-dir`), or issue a new intermediate with the root key. |
 | `vramgate sidecar` | mTLS proxy for a component that can't do mTLS: `--server <listen>=<upstream>:<ids>` in front of it, `--client <listen>=<upstream>:<id>` (loopback) for its outbound calls; certificates from `--certs`, reloaded without restarts. |
 
 Example `models status` from the smoke test:
@@ -409,7 +411,7 @@ alias chat -> qwen2.5-1.5b-instruct
 | **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema. Runtime errors pass through for chat, completions, embeddings and vLLM; rerank and transcription are rewritten routes, where non-2xx runtime responses are converted to the OpenAI format. |
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 | **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only, matched on the exact raw path (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers and every client `X-Litellm-*` header stripped, LiteLLM's response headers removed, keys and query strings kept out of the access log. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
-| **Internal mTLS** (Compose) | Caddy → LiteLLM → orchestrator is mutual TLS 1.3 with SPIFFE-style identities (`spiffe://vramgate/<service>`) and an allow-list per listener: the orchestrator's API accepts only `litellm`, LiteLLM's sidecar only `caddy`, and every client checks the server's identity. LiteLLM listens on its own loopback only. Own CA (root 10 years, intermediate 1 year, name-constrained to `spiffe://vramgate/`), keys encrypted at rest with a passphrase from a Docker secret, root key movable off the machine. 7-day leaves renewed at two thirds of their life, loaded per handshake, so rotation drops nothing (tested under load with one-minute leaves). Health turns `degraded` 48 hours before a leaf or 30 days before the intermediate expires, and in the permissive escape-hatch mode. |
+| **Internal mTLS** (Compose) | Caddy → LiteLLM → orchestrator is mutual TLS 1.3 with SPIFFE-style identities (`spiffe://vramgate/<service>`) and an allow-list per listener: the orchestrator's API accepts only `litellm`, LiteLLM's sidecar only `caddy`, and every client checks the server's identity. LiteLLM listens on its own loopback only. Caddy listens only on its edge address, not on the control network. Own CA (root 10 years, intermediate 1 year, name-constrained to `spiffe://vramgate/`), keys encrypted at rest; the orchestrator gets the intermediate and its passphrase only, the root key and its own passphrase stay with the `ca` tool and belong off the machine (health turns `degraded` if a root key is in the orchestrator's `pki/`). 7-day leaves renewed at two thirds of their life, loaded per handshake, so rotation drops nothing (tested under load with one-minute leaves). Health turns `degraded` 48 hours before a leaf or 30 days before the intermediate expires, and in the permissive escape-hatch mode. |
 | **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres and the orchestrator have no internet access; only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file. |
 
 ### Verifying a release
