@@ -1,0 +1,45 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Go modules, Dockerfile and Compose images, GitHub Actions (pinned by SHA) and the runtime images of the catalogs.",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests",
+    "docker:pinDigests"
+  ],
+  "enabledManagers": [
+    "gomod",
+    "dockerfile",
+    "docker-compose",
+    "github-actions",
+    "custom.regex"
+  ],
+  "postUpdateOptions": ["gomodTidy"],
+  "labels": ["dependencies"],
+  "packageRules": [
+    {
+      "description": "One PR for all action updates.",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions"
+    },
+    {
+      "description": "Images that only exist locally (the compose test registry, make image).",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["127.0.0.1:5000/**", "localhost/**", "vramgate", "vramgate-fakeruntime"],
+      "enabled": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Runtime images in the catalogs (image: name:tag@sha256:digest); the docker-compose manager already covers the Compose files.",
+      "managerFilePatterns": [
+        "/^catalog/[^/]+\\.ya?ml$/",
+        "/^test/compose/catalog\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "image:\\s*\"?(?<depName>[^\\s:@\"]+(?::[0-9]+)?(?:/[^\\s:@\"]+)*):(?<currentValue>[^\\s@\"/]+)@(?<currentDigest>sha256:[a-f0-9]{64})\"?"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ]
+}
