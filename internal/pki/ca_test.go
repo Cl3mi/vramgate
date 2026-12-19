@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -232,4 +233,84 @@ func chainOf(t *testing.T, m *Material) []*x509.Certificate {
 		out = append(out, c)
 	}
 	return out
+}
+
+// crashAt makes RenewIntermediate stop dead after step, as a crash would,
+// until the test ends.
+func crashAt(t *testing.T, step string) {
+	t.Helper()
+	renewStep = func(s string) error {
+		if s == step {
+			return errors.New("crash at " + s)
+		}
+		return nil
+	}
+	t.Cleanup(func() { renewStep = func(string) error { return nil } })
+}
+
+// TestRenewIntermediateCrashSafe: whatever step a renewal dies after, the
+// CA still loads with a matching pair, and the next renewal works (after
+// the operator removes the files of a renewal that never took effect).
+func TestRenewIntermediateCrashSafe(t *testing.T) {
+	later := t0.Add(300 * 24 * time.Hour)
+	for _, tc := range []struct {
+		step    string
+		renewed bool // the crashed renewal took effect
+	}{{"prepared", false}, {"key", true}} {
+		t.Run(tc.step, func(t *testing.T) {
+			old, dir := newTestCA(t)
+			crashAt(t, tc.step)
+			if err := RenewIntermediate(dir, testPass, later); err == nil {
+				t.Fatal("the crash hook did not fire")
+			}
+			renewStep = func(string) error { return nil }
+			ca, err := LoadCA(dir, testPass)
+			if err != nil {
+				t.Fatalf("LoadCA after a crash at %s: %v", tc.step, err)
+			}
+			if renewed := ca.Intermediate.SerialNumber.Cmp(old.Intermediate.SerialNumber) != 0; renewed != tc.renewed {
+				t.Fatalf("after a crash at %s: renewed %v, want %v", tc.step, renewed, tc.renewed)
+			}
+			if _, err := ca.Issue("x", time.Hour, later); err != nil {
+				t.Fatalf("issue after recovery: %v", err)
+			}
+			if tc.renewed {
+				// LoadCA put the certificate in place: a plain load sees it.
+				if c, err := readCert(filepath.Join(dir, IntermediateFile)); err != nil || !c.Equal(ca.Intermediate) {
+					t.Fatalf("%s not completed on disk: %v", IntermediateFile, err)
+				}
+			}
+			err = RenewIntermediate(dir, testPass, later)
+			if !tc.renewed {
+				// Prepared files are left for the operator: they may be
+				// another renewal's, running now.
+				if err == nil || !strings.Contains(err.Error(), "remove") {
+					t.Fatalf("renewal over a prepared one: %v, want a refusal naming the files", err)
+				}
+				for _, f := range []string{IntermediateKeyFile + pendingSuffix, IntermediateFile + pendingSuffix} {
+					if err := os.Remove(filepath.Join(dir, f)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				err = RenewIntermediate(dir, testPass, later)
+			}
+			if err != nil {
+				t.Fatalf("renewal after recovery: %v", err)
+			}
+			if _, err := LoadCA(dir, testPass); err != nil {
+				t.Fatalf("LoadCA after the next renewal: %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadCAMismatchHint(t *testing.T) {
+	_, dir := newTestCA(t)
+	other, _ := newTestCA(t)
+	if err := os.WriteFile(filepath.Join(dir, IntermediateFile), certPEM(other.Intermediate), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCA(dir, testPass); err == nil || !strings.Contains(err.Error(), "renew-intermediate") {
+		t.Fatalf("mismatched pair: %v, want a recovery hint", err)
+	}
 }

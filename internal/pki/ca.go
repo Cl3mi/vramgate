@@ -109,7 +109,9 @@ func LoadCA(dir string, passphrase []byte) (*CA, error) {
 		return nil, err
 	}
 	if !key.PublicKey.Equal(inter.PublicKey) {
-		return nil, fmt.Errorf("%s does not belong to %s", IntermediateKeyFile, IntermediateFile)
+		if inter, err = finishRenewal(dir, key); err != nil {
+			return nil, err
+		}
 	}
 	if err := inter.CheckSignatureFrom(root); err != nil {
 		return nil, fmt.Errorf("%s is not signed by %s: %w", IntermediateFile, RootFile, err)
@@ -117,10 +119,39 @@ func LoadCA(dir string, passphrase []byte) (*CA, error) {
 	return &CA{Root: root, Intermediate: inter, key: key}, nil
 }
 
+// pendingSuffix marks the files of an intermediate renewal that has not
+// taken effect yet.
+const pendingSuffix = ".new"
+
+// renewStep is called after each step of RenewIntermediate; tests make it
+// fail to simulate a crash there.
+var renewStep = func(string) error { return nil }
+
 // RenewIntermediate replaces the intermediate CA with a new one (same root,
 // new key, a fresh year). It needs the root key. Leaves issued by the old
 // intermediate stay valid until they expire: consumers trust the root.
+//
+// The key and certificate cannot be replaced together, so a crash must
+// leave something recoverable. The new pair is first written and synced as
+// intermediate.{key,pem}.new (step "prepared"); a crash here leaves the old
+// pair in force, and the next renewal refuses to run until the operator
+// removes the two files (they may belong to a renewal running now). Then
+// the key is renamed into place (step "key"); a crash here leaves only
+// intermediate.pem.new, which belongs to the key in place: LoadCA (and so
+// the next serve or renewal) renames it into place. Last the certificate.
 func RenewIntermediate(dir string, passphrase []byte, now time.Time) error {
+	keyPath, certPath := filepath.Join(dir, IntermediateKeyFile), filepath.Join(dir, IntermediateFile)
+	keyNew, certNew := keyPath+pendingSuffix, certPath+pendingSuffix
+	if _, err := os.Lstat(keyNew); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("%s exists: another renewal is running, or one was interrupted before it took effect "+
+			"(the current intermediate is unchanged); if none is running, remove %s and %s and run again", keyNew, keyNew, certNew)
+	}
+	if _, err := os.Lstat(certNew); err == nil {
+		// Interrupted after the key: finish that renewal first.
+		if _, err := LoadCA(dir, passphrase); err != nil {
+			return err
+		}
+	}
 	root, err := readCert(filepath.Join(dir, RootFile))
 	if err != nil {
 		return err
@@ -140,10 +171,49 @@ func RenewIntermediate(dir string, passphrase []byte, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if err := writeReplace(filepath.Join(dir, IntermediateKeyFile), enc, 0o600); err != nil {
+	// O_EXCL: of two concurrent renewals, the second fails here.
+	if err := writeNew(keyNew, enc, 0o600); err != nil {
 		return err
 	}
-	return writeReplace(filepath.Join(dir, IntermediateFile), certPEM(inter), 0o644)
+	if err := writeNew(certNew, certPEM(inter), 0o644); err != nil {
+		_ = os.Remove(keyNew)
+		_ = os.Remove(certNew)
+		return err
+	}
+	for _, step := range []struct {
+		name     string
+		from, to string
+	}{{"prepared", "", ""}, {"key", keyNew, keyPath}, {"certificate", certNew, certPath}} {
+		if step.from != "" {
+			if err := os.Rename(step.from, step.to); err != nil {
+				return fmt.Errorf("renew intermediate: %w", err)
+			}
+		}
+		if err := syncDir(dir); err != nil {
+			return err
+		}
+		if err := renewStep(step.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// finishRenewal completes a renewal that stopped after putting its key in
+// place: intermediate.pem.new must hold key's certificate, and is renamed
+// over intermediate.pem (if that fails, the certificate is still returned
+// for this process).
+func finishRenewal(dir string, key *ecdsa.PrivateKey) (*x509.Certificate, error) {
+	certPath := filepath.Join(dir, IntermediateFile)
+	pending, err := readCert(certPath + pendingSuffix)
+	if err != nil || !key.PublicKey.Equal(pending.PublicKey) {
+		return nil, fmt.Errorf("%s does not belong to %s, and no interrupted renewal explains it; "+
+			"run vramgate ca renew-intermediate (it needs the root key) to issue a matching pair", IntermediateKeyFile, IntermediateFile)
+	}
+	if err := os.Rename(certPath+pendingSuffix, certPath); err == nil {
+		_ = syncDir(dir)
+	}
+	return pending, nil
 }
 
 // CAStatus describes a PKI directory without decrypting anything.
@@ -281,17 +351,15 @@ func writeNew(path string, data []byte, mode os.FileMode) error {
 	return f.Close()
 }
 
-// writeReplace atomically replaces path with data via a temporary file in
-// the same directory.
-func writeReplace(path string, data []byte, mode os.FileMode) error {
-	tmp := path + ".tmp"
-	_ = os.Remove(tmp)
-	if err := writeNew(tmp, data, mode); err != nil {
+// syncDir makes the renames in dir durable.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("replace %s: %w", path, err)
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("sync %s: %w", dir, err)
 	}
-	return nil
+	return d.Close()
 }
