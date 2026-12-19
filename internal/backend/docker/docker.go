@@ -33,11 +33,19 @@ const (
 type Backend struct {
 	c       *Client
 	network string
+	noGPU   bool
 }
 
 // New returns a Docker backend.
 func New(c *Client, network string) *Backend {
 	return &Backend{c: c, network: network}
+}
+
+// WithoutGPU starts runtimes without the GPU device even when their Spec asks
+// for it (CI and tests without a GPU, with fake runtimes), and returns b.
+func (b *Backend) WithoutGPU() *Backend {
+	b.noGPU = true
+	return b
 }
 
 var _ backend.Backend = (*Backend)(nil)
@@ -205,7 +213,7 @@ func (b *Backend) Start(ctx context.Context, spec backend.Spec) (backend.Instanc
 	for _, m := range spec.Mounts {
 		req.HostConfig.Mounts = append(req.HostConfig.Mounts, mount{Type: "bind", Source: m.Source, Target: m.Target, ReadOnly: m.ReadOnly})
 	}
-	if spec.GPU {
+	if spec.GPU && !b.noGPU {
 		req.HostConfig.DeviceRequests = []deviceRequest{{Driver: "cdi", DeviceIDs: []string{"nvidia.com/gpu=all"}}}
 	}
 	if b.network == "" {

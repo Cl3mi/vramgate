@@ -39,6 +39,7 @@ type serveFlags struct {
 	budgetMiB, marginMiB        int
 	maxUploadMiB                int
 	drainTimeout, reconcile     time.Duration
+	runtimeGPU                  bool
 	admin                       adminFlags
 }
 
@@ -55,6 +56,7 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.IntVar(&f.maxUploadMiB, "max-upload-mib", 25, "size limit of audio uploads (/v1/audio/transcriptions); a transcription holds about twice the limit in memory while it is rewritten")
 	fs.DurationVar(&f.drainTimeout, "drain-timeout", 2*time.Minute, "how long an unload waits for in-flight requests")
 	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
+	fs.BoolVar(&f.runtimeGPU, "runtime-gpu", true, "give runtimes the GPU (CDI device nvidia.com/gpu=all); false only for tests with fake runtimes")
 	f.admin.register(fs)
 }
 
@@ -159,8 +161,12 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		_ = ln.Close()
 		return err
 	}
+	be := docker.New(dc, f.network)
+	if !f.runtimeGPU {
+		be = be.WithoutGPU()
+	}
 	mgr, err := scheduler.New(scheduler.Config{
-		Catalog: cat, Store: store.New(storeDir), Backend: docker.New(dc, f.network), Adapters: adapters,
+		Catalog: cat, Store: store.New(storeDir), Backend: be, Adapters: adapters,
 		GPU: g, BudgetMiB: budget, StatePath: f.statePath, Instance: f.instance,
 		DrainTimeout: f.drainTimeout, ReconcileInterval: f.reconcile, Log: log,
 	})

@@ -196,6 +196,16 @@ func TestStartOnNetworkUsesContainerName(t *testing.T) {
 	}
 }
 
+func TestStartWithoutGPUOmitsDevice(t *testing.T) {
+	e, c := newEngine(t)
+	if _, err := New(c, "").WithoutGPU().Start(context.Background(), testSpec()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if hc := e.created[0].HostConfig; hc.DeviceRequests != nil || !hc.ReadonlyRootfs {
+		t.Errorf("DeviceRequests = %+v, ReadonlyRootfs = %v; want no device and the usual hardening", hc.DeviceRequests, hc.ReadonlyRootfs)
+	}
+}
+
 func TestRemoveIgnoresMissingContainer(t *testing.T) {
 	_, c := newEngine(t)
 	if err := New(c, "").Remove(context.Background(), "gone", 0); err != nil {

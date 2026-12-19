@@ -29,6 +29,7 @@ commands:
   models swap        point an alias at another model: swap <alias> <from> <to>
   models standby     put idle models to sleep (vLLM sleep mode); a request wakes them
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
+  healthcheck        exit 0 if the gateway answers /healthz (container healthcheck)
   version            print the version
 
 Run "vramgate <command> -h" for the flags of a command.
@@ -115,6 +116,8 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 		}
 	case "litellm-config":
 		return cmdLiteLLMConfig(args[1:], out)
+	case "healthcheck":
+		return cmdHealthcheck(ctx, args[1:])
 	case "version":
 		fmt.Fprintln(out, version)
 		return nil
