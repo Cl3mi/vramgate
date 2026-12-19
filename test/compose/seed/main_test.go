@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -55,5 +57,20 @@ func TestSeedRefusesUnknownFormats(t *testing.T) {
 	}
 	if err := seed(p, t.TempDir()); err == nil || !strings.Contains(err.Error(), "weights.onnx") {
 		t.Fatalf("seed: %v, want an error naming weights.onnx", err)
+	}
+}
+
+func TestMemHubOpenOffsets(t *testing.T) {
+	h := memHub{"org/m": {"a.json": []byte("{}")}}
+	if _, _, err := h.Open(context.Background(), "org/m", "rev", "a.json", 3); err == nil {
+		t.Error("offset past the end: want an error, not a panic")
+	}
+	rc, off, err := h.Open(context.Background(), "org/m", "rev", "a.json", 1)
+	if err != nil || off != 1 {
+		t.Fatalf("Open at 1: offset %d, %v", off, err)
+	}
+	b, _ := io.ReadAll(rc)
+	if string(b) != "}" {
+		t.Errorf("Open at 1 read %q, want %q", b, "}")
 	}
 }

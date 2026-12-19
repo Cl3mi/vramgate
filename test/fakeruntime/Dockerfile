@@ -1,7 +1,8 @@
 # The fake runtime as an image, for the compose test (no GPU). Build from
-# the repository root:
+# the repository root with BuildKit (the default builder of current Docker;
+# the legacy builder ignores Dockerfile.dockerignore and fails):
 #
-#	docker build -f test/fakeruntime/Dockerfile -t vramgate-fakeruntime .
+#	docker buildx build --load -f test/fakeruntime/Dockerfile -t vramgate-fakeruntime .
 FROM golang:1.27-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum ./

@@ -13,8 +13,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// litellmCatalog has one model per modality, aliases that sort differently
-// from the model order, and a target with its own timeouts.
+// litellmCatalog has one model per modality, a second chat model that waits
+// longer than the chat alias's target, aliases that sort differently from the
+// model order, and a target with its own timeouts.
 const litellmCatalog = `
 version: 1
 aliases:
@@ -30,6 +31,13 @@ models:
     load_timeout: 1m
     queue_timeout: 90s
     request_timeout: 2m
+  - id: chat-c
+    modality: chat
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-c, revision: 0000000000000000000000000000000000000000, include: [c.gguf]}
+    vram_estimate_mib: 1024
+    request_timeout: 20m
   - id: ocr-a
     modality: ocr
     runtime: llamacpp
@@ -104,13 +112,17 @@ func TestLiteLLMConfigModelList(t *testing.T) {
 		timeout     int
 	}
 	want := map[string]entry{
-		"asr":      {"openai/asr", "audio_transcription", 62}, // 1m + 1.5s, rounded up
-		"zz-chat":  {"openai/zz-chat", "chat", 210},           // 90s + 2m
-		"chat-b":   {"openai/chat-b", "chat", 210},
-		"ocr-a":    {"openai/ocr-a", "chat", 960}, // defaults: 5m + 1m queue, 10m request
-		"embed-a":  {"openai/embed-a", "embedding", 960},
-		"rerank-a": {"hosted_vllm/rerank-a", "rerank", 960},
-		"whisper":  {"openai/whisper", "audio_transcription", 62},
+		// Every timeout is the orchestrator's wait plus 5s, rounded up.
+		"asr": {"openai/asr", "audio_transcription", 67}, // 1m queue + 1.5s request
+		// An alias may be swapped to any model of its modality without a
+		// new config, so it gets the longest wait among them (chat-c's).
+		"zz-chat":  {"openai/zz-chat", "chat", 1565},
+		"chat-b":   {"openai/chat-b", "chat", 215},  // 90s queue + 2m request
+		"chat-c":   {"openai/chat-c", "chat", 1565}, // 6m default queue (load 5m + 1m) + 20m request
+		"ocr-a":    {"openai/ocr-a", "chat", 965},   // 6m default queue + 10m default request
+		"embed-a":  {"openai/embed-a", "embedding", 965},
+		"rerank-a": {"hosted_vllm/rerank-a", "rerank", 965},
+		"whisper":  {"openai/whisper", "audio_transcription", 67},
 	}
 	var names []string
 	for _, e := range cfg.ModelList {
@@ -125,7 +137,7 @@ func TestLiteLLMConfigModelList(t *testing.T) {
 		}
 	}
 	// Aliases sorted, then the models in catalog order.
-	if wantNames := []string{"asr", "zz-chat", "chat-b", "ocr-a", "embed-a", "rerank-a", "whisper"}; !slices.Equal(names, wantNames) {
+	if wantNames := []string{"asr", "zz-chat", "chat-b", "chat-c", "ocr-a", "embed-a", "rerank-a", "whisper"}; !slices.Equal(names, wantNames) {
 		t.Errorf("model names %v, want %v", names, wantNames)
 	}
 	// Rendering is deterministic.
@@ -194,6 +206,8 @@ func TestLiteLLMConfigFlags(t *testing.T) {
 		{"--api-base", "ftp://vramgate/v1"},
 		{"--api-base", "http:///v1"},
 		{"--api-base", "http://vramgate:8090/v1?x=1"},
+		{"--api-base", "http://vramgate:8090/v1/"},
+		{"--api-base", "http://user:secret@vramgate:8090/v1"},
 		{"extra"},
 	} {
 		if _, err := renderLiteLLM(t, litellmCatalog, extra...); !errors.Is(err, errUsage) {

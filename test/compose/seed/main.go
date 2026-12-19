@@ -129,5 +129,8 @@ func (h memHub) Open(_ context.Context, repo, _, p string, offset int64) (io.Rea
 	if !ok {
 		return nil, 0, fmt.Errorf("%s/%s not found", repo, p)
 	}
+	if offset < 0 || offset > int64(len(content)) {
+		return nil, 0, fmt.Errorf("%s/%s: offset %d outside the file (%d bytes)", repo, p, offset, len(content))
+	}
 	return io.NopCloser(bytes.NewReader(content[offset:])), offset, nil
 }
