@@ -1,0 +1,33 @@
+# Overrides of the compose test (test/compose/run.sh) for a machine without
+# a GPU: vramgate gets no GPU device and no host PID namespace, a fixed VRAM
+# budget, and starts its (fake) runtimes without the GPU. The networks get
+# names of their own, so the test never touches a deployed stack.
+services:
+  vramgate:
+    pid: !reset null
+    devices: !reset []
+    command:
+      - serve
+      - --listen=0.0.0.0:8090
+      - --catalog=/etc/vramgate/catalog.yaml
+      - --store=${VRAMGATE_DATA:?}/models
+      - --state=${VRAMGATE_DATA:?}/state.json
+      - --admin-socket=/run/vramgate/admin.sock
+      - --docker-host=tcp://docker-proxy:2375
+      - --runtime-network=vramgate-test-runtime
+      - --instance=${VRAMGATE_INSTANCE:?}
+      - --gpu=none
+      - --vram-budget-mib=8192
+      - --runtime-gpu=false
+
+networks:
+  edge:
+    name: vramgate-test-edge
+  control:
+    name: vramgate-test-control
+  runtime:
+    name: vramgate-test-runtime
+  docker-api:
+    name: vramgate-test-docker-api
+  egress:
+    name: vramgate-test-egress
