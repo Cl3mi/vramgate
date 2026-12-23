@@ -1,6 +1,6 @@
 # vramgate with Docker Compose
 
-This directory deploys vramgate as one Compose stack on the GPU host. Clients reach the models only through Caddy (TLS, route allowlist, size limits) and LiteLLM (virtual keys, per-key model allow-lists, rate limits, budgets, usage logging). Caddy → LiteLLM → orchestrator is mutual TLS (see [mTLS](#mtls)); LiteLLM → Postgres, the orchestrator → socket proxy and the orchestrator → runtimes are plain, each on an internal network of its own. The design is in [§3 of the design spec](../../docs/design/2026-12-17-vramgate-design.md#3-architecture).
+This directory deploys vramgate as one Compose stack on the GPU host. Clients reach the models only through Caddy (TLS, route allowlist, size limits) and LiteLLM (virtual keys, per-key model allow-lists, rate limits, budgets, usage logging). Caddy → LiteLLM → orchestrator is mutual TLS (see [mTLS](#mtls)); LiteLLM → Postgres (on the internal `control` network, with a password), the orchestrator → socket proxy (`docker-api`, only those two) and the orchestrator → runtimes (`runtime`) are plain, as are Caddy's and LiteLLM's hops to their own sidecar on a shared loopback. The design is in [§3 of the design spec](../../docs/design/2026-12-17-vramgate-design.md#3-architecture).
 
 | Service | Image | Does |
 |---|---|---|

@@ -3,9 +3,11 @@
 # the model runtimes through a socket proxy. Setup: README.md next to this
 # file; settings: .env (see .env.example).
 #
-# Caddy → LiteLLM → orchestrator is mutual TLS (design §6.2); LiteLLM →
-# Postgres, the orchestrator → socket proxy and the orchestrator → runtimes
-# are plain, each on an internal network of its own. The orchestrator serves
+# Caddy → LiteLLM → orchestrator is mutual TLS (design §6.2) between the
+# sidecars; Caddy and LiteLLM reach their sidecar in plain HTTP on the
+# loopback of the namespace they share. LiteLLM → Postgres (on the internal
+# control network), the orchestrator → socket proxy (internal docker-api)
+# and the orchestrator → runtimes (internal runtime) are plain. The orchestrator serves
 # its API with mTLS and issues the leaf certificates of caddy and litellm
 # into $VRAMGATE_DATA/certs; a vramgate sidecar terminates and originates
 # mTLS for each of the two. The sidecar owns the network namespace (it joins
