@@ -49,6 +49,7 @@ func TestServicePolicyRejects(t *testing.T) {
 		{"docker socket elsewhere", set("litellm", "volumes", []any{"/var/run/docker.sock:/var/run/docker.sock:ro"}), "litellm: volume"},
 		{"docker socket writable", set("docker-proxy", "volumes", []any{"/var/run/docker.sock:/var/run/docker.sock"}), "docker-proxy: volume"},
 		{"group_add elsewhere", set("litellm", "group_add", []any{"967"}), "litellm: group_add"},
+		{"ca in the docker group", set("ca", "group_add", []any{"${DOCKER_GID:?set DOCKER_GID in .env}"}), "ca: group_add"},
 		{"root user", set("postgres", "user", "0:0"), "postgres: user"},
 		{"not read-only", set("litellm", "read_only", false), "litellm: read_only"},
 	}
@@ -148,6 +149,13 @@ func TestMTLSWiringRejects(t *testing.T) {
 		{"litellm in its own namespace", del("litellm", "network_mode"), "litellm: network_mode"},
 		{"caddy publishes", set("caddy", "ports", []any{"8443:8443"}), "caddy: ports"},
 		{"admin listener on every interface", set("caddy-sidecar", "ports", []any{"${VRAMGATE_HTTPS_PORT:-443}:8443", "4001:4001"}), "caddy-sidecar: ports"},
+		{"ca as the orchestrator's uid", set("ca", "user", vramgateUser), "ca: user"},
+		{"ca with the orchestrator's gid", set("ca", "user", "${VRAMGATE_CA_UID:?set VRAMGATE_CA_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"), "ca: user"},
+		{"sidecar as the ca uid", set("litellm-sidecar", "user", caUser), "litellm-sidecar: image"},
+		{"ca without --data-dir", replaceArg("ca", "--data-dir="+dataDir, "--passphrase-file=/run/secrets/ca_passphrase"), "ca: --"},
+		{"ca root key directory at another path", set("ca", "volumes", []any{
+			map[string]any{"type": "bind", "source": dataDir + "/pki", "target": dataDir + "/pki"},
+			map[string]any{"type": "bind", "source": caRoot, "target": "/ca-root"}}), "ca: volume"},
 		{"litellm on every interface", set("litellm", "command", []any{"--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"}), "litellm: command"},
 	}
 	data, err := os.ReadFile("compose.yaml")

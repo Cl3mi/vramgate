@@ -41,6 +41,9 @@ VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
 DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
 export VRAMGATE_UID VRAMGATE_GID DOCKER_GID DOCKER_SOCKET
+# The ca tool's own uid and gid (test/compose/ca-account.sh).
+. test/compose/ca-account.sh
+ca_account
 export VRAMGATE_CATALOG=$TMP/catalog.yaml LITELLM_CONFIG=$TMP/litellm.yaml
 export VRAMGATE_TLS_DIR=$TMP/tls VRAMGATE_SECRETS=$TMP/secrets
 # Never vramgate:local: a deployed stack recreates its containers from it.
@@ -91,6 +94,7 @@ cleanup() {
     docker image rm "$FAKE" ${digest:+"${FAKE%:*}@$digest"} >/dev/null 2>&1 || true
   fi
   docker image rm "$VRAMGATE_IMAGE" >/dev/null 2>&1 || true
+  ca_dirs_return || true
   rm -rf "$TMP"
   exit "$status"
 }
@@ -127,8 +131,15 @@ digest=$(docker push "$FAKE" | sed -n 's/.*digest: \(sha256:[0-9a-f]\{64\}\).*/\
 
 check "data directory, catalog, LiteLLM config, secrets, certificate, CA"
 mkdir -p "$VRAMGATE_DATA/models" "$VRAMGATE_RUN"
+# The settings check refuses a root key directory in the data directory,
+# also through a link.
+deploy/compose/check-ca-settings.sh
+ln -s "$VRAMGATE_DATA/ca-root" "$TMP/ca-root-link"
+if VRAMGATE_CA_ROOT=$TMP/ca-root-link deploy/compose/check-ca-settings.sh 2>/dev/null; then
+  fail "check-ca-settings.sh accepted a VRAMGATE_CA_ROOT that resolves into VRAMGATE_DATA"
+fi
 # The bind-mount sources of the ca service and the sidecars (README.md, Setup).
-install -d -m 0700 "$VRAMGATE_DATA/pki" "$VRAMGATE_CA_ROOT"
+ca_dirs_create
 install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
 sed -e "s|127\.0\.0\.1:5000/|$REGISTRY_ADDR/|" -e "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
 go run ./test/compose/seed --catalog "$VRAMGATE_CATALOG" --store "$VRAMGATE_DATA/models"
@@ -137,9 +148,23 @@ go build -o "$TMP/vramgate" ./cmd/vramgate
 deploy/compose/init-secrets.sh "$VRAMGATE_SECRETS" >/dev/null
 deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
+# The ca tool refuses a root key directory in the data directory by itself.
+install -d -m 0700 "$VRAMGATE_DATA/ca-root"
+if out=$(VRAMGATE_CA_ROOT=$VRAMGATE_DATA/ca-root compose --profile tools run --rm -q ca 2>&1); then
+  fail "ca init accepted a root key directory in the data directory"
+fi
+grep -q "inside the data directory" <<<"$out" || fail "ca init in the data directory: $out"
+rmdir "$VRAMGATE_DATA/ca-root"
 compose --profile tools run --rm -q ca >/dev/null
 [ -f "$VRAMGATE_DATA/pki/intermediate.key" ] || fail "ca init wrote no intermediate key"
-[ -f "$VRAMGATE_CA_ROOT/root.key" ] && [ ! -e "$VRAMGATE_DATA/pki/root.key" ] || fail "ca init did not keep the root key apart"
+# The orchestrator's uid (this script's) reads the pki through its group
+# and cannot read the root key directory.
+head -c 1 "$VRAMGATE_DATA/pki/intermediate.key" >/dev/null || fail "the orchestrator's uid cannot read the intermediate key"
+[ ! -e "$VRAMGATE_DATA/pki/root.key" ] && ! ls "$VRAMGATE_CA_ROOT" >/dev/null 2>&1 ||
+  fail "the orchestrator's uid can read the root key directory, or a root key is in the pki dir"
+compose --profile tools run --rm -q ca status --pki-dir="$VRAMGATE_DATA/pki" --root-dir="$VRAMGATE_CA_ROOT" >"$TMP/ca-status" ||
+  fail "ca status: $(cat "$TMP/ca-status")"
+grep -qxF "root key: $VRAMGATE_CA_ROOT/root.key" "$TMP/ca-status" || fail "ca init did not keep the root key apart: $(cat "$TMP/ca-status")"
 
 check "compose up (project $PROJECT)"
 compose up -d --wait --wait-timeout 300 --quiet-pull
@@ -448,6 +473,17 @@ for i in 1 2 3 4 5; do
   [ "$i" -lt 5 ] || fail "vramgate health is not ok: $(cat "$TMP/health")"
   sleep 3
 done
+
+check "health: a root key in the data directory degrades it"
+# A root key file under another name, as far as the scan reads it: its role
+# label.
+install -d -m 0700 "$VRAMGATE_DATA/backup"
+printf -- '-----BEGIN VRAMGATE ENCRYPTED PRIVATE KEY-----\nRole: root\n\nAAAA\n-----END VRAMGATE ENCRYPTED PRIVATE KEY-----\n' >"$VRAMGATE_DATA/backup/ca.key"
+if "$TMP/vramgate" health --admin-socket "$VRAMGATE_RUN/admin.sock" >"$TMP/health" 2>&1; then
+  fail "vramgate health is ok with a root key in the data directory"
+fi
+grep -qF "$VRAMGATE_DATA/backup/ca.key" "$TMP/health" || fail "vramgate health does not name the root key: $(cat "$TMP/health")"
+rm -r "$VRAMGATE_DATA/backup"
 
 check "mTLS: leaves rotate under load without a failed request"
 # At least 70 s of load and a new litellm leaf since the load started, then

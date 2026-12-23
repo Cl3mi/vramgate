@@ -30,6 +30,9 @@ else
 fi
 
 BIN=./bin/vramgate
+# Caddy's pinned image (busybox), for the chown of the ca tool's directories
+# (test/compose/ca-account.sh).
+PROBE_IMAGE=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 CATALOG=$PWD/catalog/dev.yaml
 RUN_ID=$(openssl rand -hex 4)
 PROJECT=vramgate-e2e-$RUN_ID
@@ -64,6 +67,9 @@ VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
 DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
 export VRAMGATE_UID VRAMGATE_GID DOCKER_GID DOCKER_SOCKET
+# The ca tool's own uid and gid.
+. test/compose/ca-account.sh
+ca_account
 export VRAMGATE_CATALOG=$CATALOG LITELLM_CONFIG=$PWD/deploy/compose/litellm/dev.yaml
 export VRAMGATE_TLS_DIR=$TMP/tls VRAMGATE_SECRETS=$TMP/secrets
 # Never vramgate:local: a deployed stack recreates its containers from it.
@@ -97,6 +103,7 @@ cleanup() {
     rm -f "$VRAMGATE_DATA/state.json"
   fi
   if [ -n "$ca_created" ]; then
+    ca_dirs_return || true
     rm -rf "$VRAMGATE_DATA/pki" "$VRAMGATE_DATA/certs"
   fi
   docker image rm "$VRAMGATE_IMAGE" >/dev/null 2>&1 || true
@@ -131,12 +138,18 @@ sed -n 's/^ *image: *//p' "$CATALOG" | sort -u | xargs -n1 docker pull -q
 deploy/compose/init-secrets.sh "$VRAMGATE_SECRETS" >/dev/null
 deploy/compose/gen-dev-cert.sh "$VRAMGATE_TLS_DIR" >/dev/null
 MASTER=$(cat "$VRAMGATE_SECRETS/litellm_master_key")
+deploy/compose/check-ca-settings.sh
 # The bind-mount sources of the ca service and the sidecars (deploy/compose/README.md, Setup).
 ca_created=1
-install -d -m 0700 "$VRAMGATE_DATA/pki" "$VRAMGATE_CA_ROOT"
+ca_dirs_create
 install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
 compose --profile tools run --rm -q ca >/dev/null
-[ -f "$VRAMGATE_CA_ROOT/root.key" ] && [ ! -e "$VRAMGATE_DATA/pki/root.key" ] || fail "ca init did not keep the root key apart"
+# The orchestrator's uid (this script's) cannot read the root key directory.
+[ ! -e "$VRAMGATE_DATA/pki/root.key" ] && ! ls "$VRAMGATE_CA_ROOT" >/dev/null 2>&1 ||
+  fail "the orchestrator's uid can read the root key directory, or a root key is in the pki dir"
+compose --profile tools run --rm -q ca status --pki-dir="$VRAMGATE_DATA/pki" --root-dir="$VRAMGATE_CA_ROOT" >"$TMP/ca-status" ||
+  fail "ca status: $(cat "$TMP/ca-status")"
+grep -qxF "root key: $VRAMGATE_CA_ROOT/root.key" "$TMP/ca-status" || fail "ca init did not keep the root key apart: $(cat "$TMP/ca-status")"
 
 check "compose up (project $PROJECT, GPU, host PID namespace)"
 stack_started=1

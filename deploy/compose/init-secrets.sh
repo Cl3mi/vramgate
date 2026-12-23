@@ -15,11 +15,19 @@
 # files are 0644 (readable by the container users 65534 and 70, and by the
 # vramgate user) inside a 0700 directory (not readable by other host users).
 #
+# Once VRAMGATE_CA_ROOT is set (in the environment or .env), it first runs
+# check-ca-settings.sh and refuses to write anything if the settings would
+# put the root key where the orchestrator reads it.
+#
 #	usage: init-secrets.sh [DIR]
 set -euo pipefail
 
-dir=${1:-$(dirname "$0")/secrets}
+here=$(dirname "$0")
+dir=${1:-$here/secrets}
 command -v openssl >/dev/null || { echo "missing: openssl" >&2; exit 1; }
+if [ -n "${VRAMGATE_CA_ROOT:-}" ] || grep -qs '^VRAMGATE_CA_ROOT=.' "$here/.env"; then
+  "$here/check-ca-settings.sh"
+fi
 mkdir -p "$dir"
 chmod 0700 "$dir"
 

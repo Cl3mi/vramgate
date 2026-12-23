@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -44,7 +45,7 @@ func rootOf(dir string) string { return filepath.Join(filepath.Dir(dir), "root")
 func TestInitCA(t *testing.T) {
 	ca, dir := newTestCA(t)
 	for path, mode := range map[string]os.FileMode{
-		filepath.Join(dir, RootFile): 0o644, filepath.Join(dir, IntermediateFile): 0o644, filepath.Join(dir, IntermediateKeyFile): 0o600,
+		filepath.Join(dir, RootFile): 0o644, filepath.Join(dir, IntermediateFile): 0o644, filepath.Join(dir, IntermediateKeyFile): 0o640,
 		filepath.Join(rootOf(dir), RootFile): 0o644, filepath.Join(rootOf(dir), RootKeyFile): 0o600,
 	} {
 		fi, err := os.Stat(path)
@@ -56,9 +57,9 @@ func TestInitCA(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, RootKeyFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("%s in the pki dir: %v", RootKeyFile, err)
 	}
-	for _, d := range []string{dir, rootOf(dir)} {
-		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != 0o700 {
-			t.Errorf("%s: %v, mode %v; want 0700", d, err, fi.Mode().Perm())
+	for d, mode := range map[string]os.FileMode{dir: 0o750, rootOf(dir): 0o700} {
+		if fi, err := os.Stat(d); err != nil || fi.Mode().Perm() != mode {
+			t.Errorf("%s: %v, mode %v; want %v", d, err, fi.Mode().Perm(), mode)
 		}
 	}
 	if a, b := readFile(t, filepath.Join(dir, RootFile)), readFile(t, filepath.Join(rootOf(dir), RootFile)); string(a) != string(b) {
@@ -473,9 +474,62 @@ func TestInitCATightensAnExistingDirectory(t *testing.T) {
 	if err := InitCA(dir, rootOf(dir), "", rootPass, testPass, t0); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("pre-existing pki dir: %v, mode %v; want 0700", err, fi.Mode().Perm())
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o750 {
+		t.Fatalf("pre-existing pki dir: %v, mode %v; want 0750", err, fi.Mode().Perm())
 	}
+}
+
+// TestCAFileModesAndGroup: init and renewal set the modes exactly, whatever
+// the umask, and give the pki files the pki directory's group (the
+// orchestrator's, in Compose: it reads them through the group while the ca
+// tool runs as a uid of its own).
+func TestCAFileModesAndGroup(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	dir := filepath.Join(t.TempDir(), "pki")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A group of this process other than its own, if it has one.
+	gid := os.Getgid()
+	if groups, err := os.Getgroups(); err == nil {
+		for _, g := range groups {
+			if g != gid {
+				gid = g
+				break
+			}
+		}
+	}
+	if err := os.Chown(dir, -1, gid); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		for path, mode := range map[string]os.FileMode{
+			dir: 0o750, filepath.Join(dir, RootFile): 0o644, filepath.Join(dir, IntermediateFile): 0o644,
+			filepath.Join(dir, IntermediateKeyFile): 0o640,
+			rootOf(dir):                             0o700, filepath.Join(rootOf(dir), RootFile): 0o644, filepath.Join(rootOf(dir), RootKeyFile): 0o600,
+		} {
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != mode {
+				t.Errorf("after %s, %s: mode %v, want %v", when, path, fi.Mode().Perm(), mode)
+			}
+			if g := int(fi.Sys().(*syscall.Stat_t).Gid); filepath.Dir(path) == dir && g != gid {
+				t.Errorf("after %s, %s: group %d, want the pki directory's %d", when, path, g, gid)
+			}
+		}
+	}
+	if err := InitCA(dir, rootOf(dir), "", rootPass, testPass, t0); err != nil {
+		t.Fatal(err)
+	}
+	check("init")
+	if err := RenewIntermediate(dir, rootOf(dir), "", rootPass, testPass, t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	check("renewal")
 }
 
 // TestFindRootKeys: a root key anywhere the orchestrator reads is found,

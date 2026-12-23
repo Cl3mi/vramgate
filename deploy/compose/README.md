@@ -12,7 +12,7 @@ This directory deploys vramgate as one Compose stack on the GPU host. Clients re
 | `vramgate` | `vramgate:local` (`make image`) | The orchestrator: scheduling, runtimes, the OpenAI API for LiteLLM (mTLS, identity `litellm` only). Issues and renews the sidecars' certificates. Has the GPU (`nvidia.com/gpu=all`) and the host PID namespace, so `nvidia-smi` sees which process holds VRAM. |
 | `docker-proxy` | `wollomatic/socket-proxy:1.14.0` | The orchestrator's only way to Docker. Allows exactly the nine API calls vramgate makes, only from `vramgate`, and only bind mounts from the model store. |
 | `pull` | `vramgate:local` | One-shot model download (profile `tools`). The only service with internet access; it mounts only the model store. |
-| `ca` | `vramgate:local` | One-shot `vramgate ca` (profile `tools`, no network): creates the CA, shows its status, renews the intermediate. The only service that mounts the root key directory (`VRAMGATE_CA_ROOT`) or gets the root passphrase. |
+| `ca` | `vramgate:local` | One-shot `vramgate ca` (profile `tools`, no network), as the `vramgate-ca` account: creates the CA, shows its status, renews the intermediate. The only service that mounts the root key directory (`VRAMGATE_CA_ROOT`) or gets the root passphrase. |
 
 Every service runs as a non-root user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and pids and memory limits. `compose_test.go` checks this, the networks, and the mTLS wiring (each security flag exactly once, the sidecar routes, who gets which secret and mounts which directory), with a table of weakened variants that must each fail:
 
@@ -30,26 +30,29 @@ Runtimes, LiteLLM, Postgres and the orchestrator have no path to the internet. T
 
 - Docker Engine 28 or later with Compose v2.24 or later, the NVIDIA Container Toolkit with CDI enabled (`docker info` lists `nvidia.com/gpu=all`). Before Engine 28, hosts on the LAN that route to a bridge network's subnet can reach published container ports directly, bypassing the `127.0.0.1` publish of the admin listener.
 - `openssl`, and Go 1.27 for `make image` and the host CLI (`make build`).
-- A dedicated system account (`vramgate` below) that owns the data directory. Its uid and gid run the `vramgate`, `pull`, `ca` and sidecar containers. Do not use a personal login: the orchestrator shares the host's PID namespace, so it can read the files and environment of every process of its uid (see [Residual risks](#residual-risks)).
+- A dedicated system account (`vramgate` below) that owns the data directory. Its uid and gid run the `vramgate`, `pull` and sidecar containers. Do not use a personal login: the orchestrator shares the host's PID namespace, so it can read the files and environment of every process of its uid (see [Residual risks](#residual-risks)).
+- A second system account (`vramgate-ca`) for the `ca` tool, which owns the root key directory and `pki/`. Its own uid keeps the root key and the `ca` container's secrets out of the orchestrator's reach, `/proc` included.
 
 ## Setup
 
 All commands run in `deploy/compose/` unless noted.
 
-**1. Account and directories.** A system account without a login runs the orchestrator and owns its files. Operators who use the host CLI join its group, which may use the admin socket (`0660`). The data directory holds the model store, `state.json`, the intermediate CA (`pki/`) and the certificates the orchestrator issues (`certs/`). It is mounted at the same absolute path inside the container, because the Docker daemon resolves the runtimes' model mounts on the host. The run directory holds the admin socket. The root key directory (`VRAMGATE_CA_ROOT`) lies outside the data directory: only the `ca` tool mounts it, and its contents leave the machine after step 6.
+**1. Accounts and directories.** A system account without a login runs the orchestrator and owns its files. Operators who use the host CLI join its group, which may use the admin socket (`0660`). A second one, `vramgate-ca`, runs the `ca` tool. The data directory holds the model store, `state.json`, the intermediate CA (`pki/`, written by `vramgate-ca` and read by the orchestrator through the `vramgate` group) and the certificates the orchestrator issues (`certs/`). It is mounted at the same absolute path inside the container, because the Docker daemon resolves the runtimes' model mounts on the host. The run directory holds the admin socket. The root key directory (`VRAMGATE_CA_ROOT`) lies outside the data directory and belongs to `vramgate-ca` alone: only the `ca` tool mounts it, and its contents leave the machine after step 6.
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca
 sudo usermod -aG vramgate "$USER"       # for the host CLI; log in again
 sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
-sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/pki /srv/vramgate-ca-root
+sudo install -d -o vramgate-ca -g vramgate -m 0750 /srv/vramgate/pki
+sudo install -d -o vramgate-ca -g vramgate-ca -m 0700 /srv/vramgate-ca-root
 sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm
 sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 # /run is a tmpfs: recreate the run directory at boot.
 echo "d /run/vramgate 0750 vramgate vramgate -" | sudo tee /etc/tmpfiles.d/vramgate.conf
 ```
 
-The data directory must be readable by others (`0755`), because runtimes run as uid 65534 and read the store through their read-only mounts. `pki/`, `certs/` and the root key directory are the owner's only, also for the operators in the `vramgate` group: the `ca` service and the sidecars mount them as the `vramgate` uid, and Compose refuses to start them if the directories are missing (it never creates bind-mount sources). Nothing else of the operator's belongs to the `vramgate` uid: a compromised orchestrator can reach every process of its uid through `/proc` (see [Residual risks](#residual-risks)).
+The data directory must be readable by others (`0755`), because runtimes run as uid 65534 and read the store through their read-only mounts. `certs/` and the root key directory are their owner's only, also for the operators in the `vramgate` group. `pki/` is readable by the `vramgate` group: the `ca` tool runs in that group too and gives its files the directory's group (the intermediate key `0640`, encrypted; the certificates `0644`), so the orchestrator reads them, and so can the operators in the group. Compose refuses to start a service whose directories are missing (it never creates bind-mount sources). Nothing else of the operator's belongs to the `vramgate` uid: a compromised orchestrator can reach every process of its uid through `/proc` (see [Residual risks](#residual-risks)).
 
 **2. Images.** Build the orchestrator image from the repository root. The other images are pinned by digest and pulled by `docker compose up`.
 
@@ -82,6 +85,7 @@ cp .env.example .env
 # VRAMGATE_DATA=/srv/vramgate
 # VRAMGATE_CA_ROOT=/srv/vramgate-ca-root    (outside VRAMGATE_DATA)
 # VRAMGATE_UID / VRAMGATE_GID:   id -u vramgate; id -g vramgate
+# VRAMGATE_CA_UID / VRAMGATE_CA_GID: id -u vramgate-ca; id -g vramgate-ca
 # DOCKER_GID:                    stat -c %g /var/run/docker.sock
 # VRAMGATE_CATALOG / LITELLM_CONFIG: the prod pair by default; on the dev GPU
 #   ../../catalog/dev.yaml and ./litellm/dev.yaml
@@ -91,18 +95,19 @@ If `10.231.88.0/24` is in use on this host (another Docker network or a route), 
 
 The catalog and its LiteLLM config must belong together: `litellm/dev.yaml` and `litellm/prod.yaml` are rendered from `catalog/dev.yaml` and `catalog/prod.yaml`, and CI fails if they drift.
 
-**6. CA.** Create the certificate authority once. It writes the intermediate (1 year) into `$VRAMGATE_DATA/pki`, its key encrypted with `secrets/ca_passphrase`, and the root (10 years) into `$VRAMGATE_CA_ROOT`, its key encrypted with `secrets/ca_root_passphrase` (`root.pem` is copied into `pki/`). It refuses to overwrite an existing CA, a root key directory inside `pki/`, or one passphrase for both keys:
+**6. CA.** Create the certificate authority once. It writes the intermediate (1 year) into `$VRAMGATE_DATA/pki`, its key encrypted with `secrets/ca_passphrase`, and the root (10 years) into `$VRAMGATE_CA_ROOT`, its key encrypted with `secrets/ca_root_passphrase` (`root.pem` is copied into `pki/`). It refuses to overwrite an existing CA, one passphrase for both keys, and a root key directory inside `pki/` or the data directory (`--data-dir`; both directories are mounted at their host paths). `check-ca-settings.sh` checks the same on the host, where symbolic links resolve as Docker resolves them, and that the `ca` tool's uid and gid are not the orchestrator's (`init-secrets.sh` runs it too, once `.env` sets `VRAMGATE_CA_ROOT`):
 
 ```bash
+./check-ca-settings.sh
 docker compose --profile tools run --rm ca
 ```
 
-The host CLI does the same, from the repository root. It runs as root, which can read the operator's `0700` `secrets/`, and the files are then handed to `vramgate`:
+The host CLI does the same, from the repository root. It runs as root, which can read the operator's `0700` `secrets/`, and the files are then handed to `vramgate-ca`:
 
 ```bash
-sudo ./bin/vramgate ca init --pki-dir /srv/vramgate/pki --root-dir /srv/vramgate-ca-root \
+sudo ./bin/vramgate ca init --data-dir /srv/vramgate --pki-dir /srv/vramgate/pki --root-dir /srv/vramgate-ca-root \
   --passphrase-file deploy/compose/secrets/ca_passphrase --root-passphrase-file deploy/compose/secrets/ca_root_passphrase
-sudo chown -R vramgate:vramgate /srv/vramgate/pki /srv/vramgate-ca-root
+sudo chown -R vramgate-ca:vramgate /srv/vramgate/pki && sudo chown -R vramgate-ca:vramgate-ca /srv/vramgate-ca-root
 ```
 
 Then move the root key and its passphrase off the machine, to separate places (needed only to renew the intermediate, yearly; see [mTLS](#mtls)):
@@ -243,34 +248,39 @@ docker compose exec litellm-sidecar /vramgate healthcheck --url http://127.0.0.1
 
 The sidecars run as the `vramgate` uid and gid, so they read their key as its owner; the operators in the `vramgate` group cannot, and no other container mounts the directory. Each sidecar mounts only its own `certs/<service>/`, read-only, and checks for a new `current` every 10 seconds; it uses the new certificate for the next handshake. Open connections are not interrupted and nothing restarts. `make compose-test` runs with one-minute leaves: requests through the edge never fail while they rotate, and once the first leaves have expired, new connections on every hop succeed with the rotated certificates while the expired ones are refused.
 
-**Health.** `vramgate health` reports `ok`, `degraded` (mTLS permissive, a certificate with less than 48 hours left, the intermediate with less than 30 days, a root key in `pki/`) or `failing` (a certificate expired, or issuing failed), with exit code 0, 1 or 2:
+**Health.** `vramgate health` reports `ok`, `degraded` (mTLS permissive, a certificate with less than 48 hours left, the intermediate with less than 30 days, a root key anywhere in the data directory) or `failing` (a certificate expired, or issuing failed), with exit code 0, 1 or 2:
 
 ```bash
 ./bin/vramgate health --admin-socket /run/vramgate/admin.sock
 ```
 
-The orchestrator's container healthcheck reads its plain health listener (`127.0.0.1:8091` inside the container): `/readyz`, with the aggregate status only, `503` when failing (`vramgate health` shows the reasons), so a failing orchestrator shows as `unhealthy` in `docker compose ps`. Each sidecar's healthcheck reads `127.0.0.1:9901/healthz`, which fails once a route stopped or its loaded certificate has expired; `/readyz` there reports whether the component behind it is reachable. Until alerting arrives (M6), run `vramgate health` from cron, so a coming intermediate or leaf expiry, a root key left in `pki/` or permissive mode reaches someone:
+The orchestrator's container healthcheck reads its plain health listener (`127.0.0.1:8091` inside the container): `/readyz`, with the aggregate status only, `503` when failing (`vramgate health` shows the reasons), so a failing orchestrator shows as `unhealthy` in `docker compose ps`. Each sidecar's healthcheck reads `127.0.0.1:9901/healthz`, which fails once a route stopped or its loaded certificate has expired; `/readyz` there reports whether the component behind it is reachable. Until alerting arrives (M6), run `vramgate health` from cron, so a coming intermediate or leaf expiry, a root key left in the data directory or permissive mode reaches someone:
 
 ```bash
 # /etc/cron.d/vramgate: daily, mail on a non-zero exit
 0 7 * * * vramgate /path/to/bin/vramgate health --admin-socket /run/vramgate/admin.sock >/dev/null || echo "vramgate health: exit $?"
 ```
 
-**Root key off the machine.** `ca init` writes the root key only to `VRAMGATE_CA_ROOT`, encrypted with `ca_root_passphrase`; the orchestrator gets neither, so a compromised orchestrator holds one intermediate, not the root. Move both off the machine, to separate places (step 6). `ca status` says where the root key is, `not on this box` once it is gone, and exits 1 if a `root.key` is in `pki/` (health is `degraded` then):
+**Root key off the machine.** `ca init` writes the root key only to `VRAMGATE_CA_ROOT`, encrypted with `ca_root_passphrase`; the orchestrator gets neither, so a compromised orchestrator holds one intermediate, not the root. Move both off the machine, to separate places (step 6). `ca status` says where the root key is, `not on this box` once it is gone, and exits 1 if a `root.key` is in `pki/`. Health is `degraded` while a root key is anywhere in the data directory, which the orchestrator mounts whole (a file named `root.key`, or a key file labelled as a root key under any name; the model store is not searched). The `ca` tool's commands take the directories at their host paths, here from `.env`:
 
 ```bash
-docker compose --profile tools run --rm ca status --pki-dir=/pki --root-dir=/ca-root
+set -a && . ./.env && set +a
+docker compose --profile tools run --rm ca status --pki-dir="$VRAMGATE_DATA/pki" --root-dir="$VRAMGATE_CA_ROOT"
 ```
 
-**Renewing the intermediate** (yearly; `ca status` exits 1 and health is `degraded` from 30 days before expiry). Put the root key directory and the root passphrase back, renew with the `ca` tool (the orchestrator never sees either), move both away again, then restart the orchestrator. The root stays the same, so the certificates already issued stay valid; the restarted orchestrator issues every leaf from the new intermediate at once, and the sidecars pick them up within 10 seconds.
+**Renewing the intermediate** (yearly; `ca status` exits 1 and health is `degraded` from 30 days before expiry). Stop the orchestrator, put the root key directory and the root passphrase back, renew with the `ca` tool, move both away again, then start the orchestrator. While they are back, they belong to `vramgate-ca` and the operator: the orchestrator never mounts them, and as another uid it cannot read them, or the `ca` container's secrets, through `/proc` either; it is stopped anyway, so that nothing of it runs while the root key is on the machine. The root stays the same, so the certificates already issued stay valid; the started orchestrator issues every leaf from the new intermediate at once, and the sidecars pick them up within 10 seconds (the edge answers `502` meanwhile).
 
 ```bash
+set -a && . ./.env && set +a
+docker compose stop vramgate
 sudo tar -C /srv -xzf /media/offline/vramgate-ca-root.tgz
 cp /media/other-offline/vramgate-ca-root-passphrase secrets/ca_root_passphrase && chmod 0644 secrets/ca_root_passphrase
-docker compose --profile tools run --rm ca renew-intermediate --pki-dir=/pki --root-dir=/ca-root \
+./check-ca-settings.sh
+docker compose --profile tools run --rm ca renew-intermediate --data-dir="$VRAMGATE_DATA" \
+  --pki-dir="$VRAMGATE_DATA/pki" --root-dir="$VRAMGATE_CA_ROOT" \
   --passphrase-file=/run/secrets/ca_passphrase --root-passphrase-file=/run/secrets/ca_root_passphrase
 sudo find /srv/vramgate-ca-root -mindepth 1 -delete && rm secrets/ca_root_passphrase
-docker compose restart vramgate
+docker compose up -d --wait
 ```
 
 **Permissive mode (escape hatch).** `--mtls=permissive` on `vramgate` (and `--mtls=permissive` on the LiteLLM sidecar) accepts clients without a valid certificate: each such connection is logged as `mtls_permissive_unauthenticated` with its address, and health is `degraded` for as long as the mode is on. Clients still present their certificates. Use it only to find out which client lacks a certificate, then go back to `required`: in permissive mode, anything on the internal networks can call the orchestrator again. Change the flag in `compose.yaml` (or an override file that repeats the whole `command`) and `docker compose up -d`; `compose_test.go` fails while it is in `compose.yaml`, on purpose.
@@ -297,18 +307,19 @@ docker compose restart vramgate
 - **Host PID namespace.** The `vramgate` container sees the host's processes (needed by `nvidia-smi`). It has no capabilities, so it cannot signal or inspect processes of other users. For processes of its own uid it can do both: signal them, and read their files and environment through `/proc/<pid>/root` and `/proc/<pid>/environ`, which reaches everything that uid can read unless AppArmor or SELinux confines the container. Hence the dedicated `vramgate` account that owns nothing but the data and run directories: with a personal login as `VRAMGATE_UID`, a compromised orchestrator could read that user's SSH keys, cloud credentials and this directory's `secrets/`.
 - **Orchestrator health listener.** Only on the container's loopback (`127.0.0.1:8091`); it shows certificate expiry, nothing secret.
 - **Admin listener.** Plain HTTP on the host's loopback. Anyone with a shell on the GPU host can reach it; the master key is what protects it.
-- **Certificates on the host.** The intermediate key is encrypted at rest, but the orchestrator holds it decrypted in memory, and the passphrase is a file next to the stack: a compromised orchestrator (or a host user who can read `secrets/`) can issue any identity until the intermediate is renewed. The root key and its passphrase are never given to the orchestrator and belong off the machine; while they are on it, a host user who can read both (root, or the `vramgate` uid for the key plus the operator for `secrets/`) holds the root. There is no revocation list: a leaked leaf is valid until it expires (at most 7 days), so restart the orchestrator to replace them all.
+- **Certificates on the host.** The intermediate key is encrypted at rest, but the orchestrator holds it decrypted in memory, and the passphrase is a file next to the stack: a compromised orchestrator (or a host user who can read `secrets/`) can issue any identity until the intermediate is renewed. The root key and its passphrase are never given to the orchestrator and belong off the machine; while they are on it, a host user who can read both (root, or the `vramgate-ca` uid for the key plus the operator for `secrets/`) holds the root. There is no revocation list: a leaked leaf is valid until it expires (at most 7 days), so restart the orchestrator to replace them all.
 - **A sidecar restarted alone** (its crash, outside Compose) leaves Caddy or LiteLLM in the old network namespace, without networks: the edge answers `502` until `docker compose up -d` recreates the component, and only the LiteLLM sidecar's `/readyz` shows it (see [Network namespaces](#mtls)). A crash of Caddy or LiteLLM itself recovers by itself.
 
 ## Upgrading from M4
 
-The M5 stack needs, before `docker compose up -d`:
+The M5 stack needs, with the M4 stack stopped (`docker compose stop`; the orchestrator does not run while the root key is created):
 
-1. The directories of Setup step 1: `pki/`, `certs/`, `certs/caddy`, `certs/litellm` and the root key directory (Compose does not create bind-mount sources and refuses to start without them).
-2. `./init-secrets.sh` again: it keeps the existing secrets and adds `ca_passphrase` and `ca_root_passphrase`.
-3. `VRAMGATE_CA_ROOT` in `.env`, then the CA (Setup step 6), and the root key and its passphrase moved off the machine.
-4. A re-rendered custom `LITELLM_CONFIG` (`vramgate litellm-config`): the old `api_base: http://vramgate:8090/v1` fails against the orchestrator's mTLS listener; the new one points at the sidecar (`http://127.0.0.1:18090/v1`). The shipped `litellm/dev.yaml` and `prod.yaml` are already rendered.
-5. `docker compose up -d --remove-orphans`: Caddy and LiteLLM move into their sidecars' network namespaces, so Compose recreates them.
+1. The `vramgate-ca` account and the directories of Setup step 1: `pki/`, `certs/`, `certs/caddy`, `certs/litellm` and the root key directory (Compose does not create bind-mount sources and refuses to start without them).
+2. `VRAMGATE_CA_ROOT`, `VRAMGATE_CA_UID` and `VRAMGATE_CA_GID` in `.env`.
+3. `./init-secrets.sh` again: it checks the CA settings (`check-ca-settings.sh`), keeps the existing secrets and adds `ca_passphrase` and `ca_root_passphrase`.
+4. The CA (Setup step 6), and the root key and its passphrase moved off the machine.
+5. A re-rendered custom `LITELLM_CONFIG` (`vramgate litellm-config`): the old `api_base: http://vramgate:8090/v1` fails against the orchestrator's mTLS listener; the new one points at the sidecar (`http://127.0.0.1:18090/v1`). The shipped `litellm/dev.yaml` and `prod.yaml` are already rendered.
+6. `docker compose down`, then `docker compose up -d --wait`: Caddy and LiteLLM move into their sidecars' network namespaces, and the edge network gets its fixed subnet (`VRAMGATE_EDGE_SUBNET`), which Compose sets only when it creates the network; `up` alone keeps M4's edge network and fails to give the Caddy sidecar its fixed address. Stop the runtimes first (`vramgate models deactivate --all`, see [Full stop](#operating)): `down` cannot remove `vramgate-runtime` while they are attached.
 
 ## Testing the stack
 

@@ -315,13 +315,15 @@ For a shared server, run the Docker Compose stack in [`deploy/compose`](deploy/c
 ```bash
 make image                                  # the orchestrator image, vramgate:local
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca   # the CA tool
 sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
-sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/pki /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm
-sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate-ca-root   # the root CA key, outside the data directory
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm
+sudo install -d -o vramgate-ca -g vramgate -m 0750 /srv/vramgate/pki
+sudo install -d -o vramgate-ca -g vramgate-ca -m 0700 /srv/vramgate-ca-root   # the root CA key, outside the data directory
 sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 cd deploy/compose
+cp .env.example .env                        # then edit: data and root key directories, both accounts' uid/gid, Docker group, catalog
 ./init-secrets.sh && ./gen-dev-cert.sh      # or install the company certificate in tls/
-cp .env.example .env                        # then edit: data and root key directories, vramgate's uid/gid, Docker group, catalog
 docker compose --profile tools run --rm ca            # the internal CA, once
 # then move /srv/vramgate-ca-root's contents and secrets/ca_root_passphrase off the machine (setup guide, step 6)
 docker compose --profile tools run --rm pull --all    # every model of the configured catalog
@@ -378,7 +380,7 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models deactivate <id>… \| --all` | Drain, unload and disable. Persistent: a disabled model isn't served, not even on demand, until it is activated again. |
 | `vramgate models list` | Catalog models and whether they're pulled. |
 | `vramgate health` | Aggregate health (`ok`, `degraded` or `failing`) with reasons and certificate expiry; exits 0, 1 or 2. |
-| `vramgate ca init\|status\|renew-intermediate` | mTLS CA: create the intermediate in `--pki-dir` and the root key in `--root-dir` (outside it), each key with its own passphrase (`--passphrase-file`, `--root-passphrase-file`; files only), show expiry and where the root key is (exit 1 under 30 days or with the root key in `--pki-dir`), or issue a new intermediate with the root key. |
+| `vramgate ca init\|status\|renew-intermediate` | mTLS CA: create the intermediate in `--pki-dir` and the root key in `--root-dir` (outside it, and outside `--data-dir` if given), each key with its own passphrase (`--passphrase-file`, `--root-passphrase-file`; files only), show expiry and where the root key is (exit 1 under 30 days or with the root key in `--pki-dir`), or issue a new intermediate with the root key. |
 | `vramgate sidecar` | mTLS proxy for a component that can't do mTLS: `--server <listen>=<upstream>:<ids>` in front of it, `--client <listen>=<upstream>:<id>` (loopback) for its outbound calls; certificates from `--certs`, reloaded without restarts. |
 
 Example `models status` from the smoke test:

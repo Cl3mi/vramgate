@@ -96,6 +96,13 @@ func parse(t *testing.T, data []byte) composeFile {
 	return f
 }
 
+// The orchestrator's and the ca tool's uid and gid (one account each).
+const (
+	vramgateUser = "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+	vramgateGID  = "${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+	caUser       = "${VRAMGATE_CA_UID:?set VRAMGATE_CA_UID in .env}:${VRAMGATE_CA_GID:?set VRAMGATE_CA_GID in .env}"
+)
+
 // localImage is the orchestrator image built by "make image".
 const localImage = "${VRAMGATE_IMAGE:-vramgate:local}"
 
@@ -129,7 +136,8 @@ var exceptions = map[string]map[string]any{
 	},
 	"caddy":   {"network_mode": "service:caddy-sidecar"},
 	"litellm": {"network_mode": "service:litellm-sidecar"},
-	"ca":      {"network_mode": "none"},
+	// The orchestrator's group, which the pki files get.
+	"ca": {"network_mode": "none", "group_add": []any{vramgateGID}},
 }
 
 // policyViolations checks the container policy of every service in a
@@ -394,7 +402,7 @@ var wantWiring = map[string]wiring{
 	"ca": {
 		first: "init",
 		flags: map[string]string{
-			"pki-dir": "/pki", "root-dir": "/ca-root",
+			"data-dir": dataDir, "pki-dir": dataDir + "/pki", "root-dir": caRoot,
 			"passphrase-file": "/run/secrets/ca_passphrase", "root-passphrase-file": "/run/secrets/ca_root_passphrase",
 		},
 	},
@@ -524,10 +532,22 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 	if got := f.Services["litellm-sidecar"].Networks.attached["control"].Aliases; !slices.Equal(got, []string{"litellm"}) {
 		bad("litellm-sidecar: control aliases %v, want [litellm]", got)
 	}
-	// The sidecars read the key files as their owner.
-	for _, name := range []string{"caddy-sidecar", "litellm-sidecar"} {
-		if s := f.Services[name]; s.Image != localImage || s.User != f.Services["vramgate"].User {
-			bad("%s: image %q user %q, want vramgate's", name, s.Image, s.User)
+	// The sidecars read the key files as their owner, the orchestrator's
+	// uid; the ca tool has a uid and gid of its own, so the root key
+	// directory (0700) and key (0600) are its alone.
+	for _, name := range []string{"vramgate", "caddy-sidecar", "litellm-sidecar"} {
+		if s := f.Services[name]; s.Image != localImage || s.User != vramgateUser {
+			bad("%s: image %q user %q, want %q", name, s.Image, s.User, vramgateUser)
+		}
+	}
+	if u := f.Services["ca"].User; u != caUser {
+		bad("ca: user %q, want %q", u, caUser)
+	}
+	// The ca tool sees the pki dir and the root key directory at their host
+	// paths, so --data-dir checks the host's layout.
+	for _, vol := range doc.Services["ca"].Volumes {
+		if m, ok := vol.(map[string]any); !ok || m["source"] != m["target"] {
+			bad("ca: volume %v is not mounted at its host path", vol)
 		}
 	}
 	slices.Sort(v)

@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -69,8 +70,11 @@ func InitCA(dir, rootDir, dataDir string, rootPass, pass []byte, now time.Time) 
 			return fmt.Errorf("%s exists; refusing to overwrite a CA", f)
 		}
 	}
-	for _, d := range []string{dir, rootDir} {
-		if err := mkdirMode(d, 0o700); err != nil {
+	// The orchestrator reads the pki dir through its group (in Compose the
+	// ca tool runs as a uid of its own); the root key directory is the ca
+	// tool's alone.
+	for d, mode := range map[string]os.FileMode{dir: 0o750, rootDir: 0o700} {
+		if err := mkdirMode(d, mode); err != nil {
 			return fmt.Errorf("CA dir: %w", err)
 		}
 	}
@@ -106,7 +110,7 @@ func InitCA(dir, rootDir, dataDir string, rootPass, pass []byte, now time.Time) 
 		mode os.FileMode
 	}{
 		{filepath.Join(rootDir, RootKeyFile), encRoot, 0o600},
-		{filepath.Join(dir, IntermediateKeyFile), encInter, 0o600},
+		{filepath.Join(dir, IntermediateKeyFile), encInter, 0o640},
 		{filepath.Join(rootDir, RootFile), certPEM(root), 0o644},
 		{filepath.Join(dir, RootFile), certPEM(root), 0o644},
 		{filepath.Join(dir, IntermediateFile), certPEM(inter), 0o644},
@@ -272,7 +276,7 @@ func RenewIntermediate(dir, rootDir, dataDir string, rootPass, passphrase []byte
 		return err
 	}
 	// O_EXCL: of two concurrent renewals, the second fails here.
-	if err := writeNew(keyNew, enc, 0o600); err != nil {
+	if err := writeNew(keyNew, enc, 0o640); err != nil {
 		return err
 	}
 	if err := writeNew(certNew, certPEM(inter), 0o644); err != nil {
@@ -537,11 +541,28 @@ func readKey(path string, passphrase []byte) (*ecdsa.PrivateKey, error) {
 	return key, nil
 }
 
-// writeNew creates path with mode; it fails if path exists.
+// writeNew creates path with mode (whatever the umask) and the group of its
+// directory, as in a setgid directory; it fails if path exists.
 func writeNew(path string, data []byte, mode os.FileMode) error {
+	dir, err := os.Stat(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if st, ok := dir.Sys().(*syscall.Stat_t); ok {
+		if fst, err := f.Stat(); err == nil && fst.Sys().(*syscall.Stat_t).Gid != st.Gid {
+			if err := f.Chown(-1, int(st.Gid)); err != nil {
+				_ = f.Close()
+				return fmt.Errorf("give %s the group of its directory (join that group): %w", path, err)
+			}
+		}
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()

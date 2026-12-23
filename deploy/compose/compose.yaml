@@ -324,23 +324,37 @@ services:
   # The CA, once (README.md, Setup): docker compose --profile tools run --rm ca
   # The root key goes to VRAMGATE_CA_ROOT, encrypted with ca_root_passphrase;
   # neither is ever given to the orchestrator, and both belong off the box
-  # after init. Other subcommands: ... run --rm ca status --pki-dir=/pki
-  # --root-dir=/ca-root, or renew-intermediate with the flags of init.
+  # after init. Both directories are mounted at their host paths, so
+  # --data-dir refuses a VRAMGATE_CA_ROOT inside VRAMGATE_DATA. Other
+  # subcommands (README.md, mTLS): ... run --rm ca status
+  # --pki-dir="$VRAMGATE_DATA/pki" --root-dir="$VRAMGATE_CA_ROOT", or
+  # renew-intermediate with the flags of init.
   ca:
     image: ${VRAMGATE_IMAGE:-vramgate:local}
     profiles: [tools]
     network_mode: none
-    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    # An account of its own (vramgate-ca): the root key directory (0700) and
+    # key (0600) are its alone, not the orchestrator's. In the orchestrator's
+    # group, which the pki files get (intermediate key 0640, certificates
+    # 0644), so the orchestrator reads them.
+    user: "${VRAMGATE_CA_UID:?set VRAMGATE_CA_UID in .env}:${VRAMGATE_CA_GID:?set VRAMGATE_CA_GID in .env}"
+    group_add: ["${VRAMGATE_GID:?set VRAMGATE_GID in .env}"]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 50
     mem_limit: 256m
     entrypoint: [/vramgate, ca]
-    command: [init, --pki-dir=/pki, --root-dir=/ca-root, --passphrase-file=/run/secrets/ca_passphrase, --root-passphrase-file=/run/secrets/ca_root_passphrase]
+    command:
+      - init
+      - --data-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}
+      - --pki-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki
+      - --root-dir=${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}
+      - --passphrase-file=/run/secrets/ca_passphrase
+      - --root-passphrase-file=/run/secrets/ca_root_passphrase
     volumes:
-      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki", target: /pki, bind: {create_host_path: false}}
-      - {type: bind, source: "${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}", target: /ca-root, bind: {create_host_path: false}}
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki", target: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki", bind: {create_host_path: false}}
+      - {type: bind, source: "${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}", target: "${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}", bind: {create_host_path: false}}
     secrets: [ca_passphrase, ca_root_passphrase]
 
 networks:
