@@ -8,7 +8,8 @@
 # compose.yaml), where Docker delivers the published ports: the namespace is
 # also on the control network, and nothing there may reach LiteLLM through
 # Caddy. With the address unset, Caddy adapts this file to no sites at all
-# (it listens nowhere, never on every interface).
+# and listens nowhere, never on every interface (checked with caddy 2.11.9:
+# caddy adapt emits no http app, and caddy run opens no listening socket).
 {
 	admin off
 	persist_config off
