@@ -51,6 +51,14 @@ var errNoMaterial = errors.New("no certificate loaded")
 // §6.2): Go calls VerifyConnection on TLS 1.3 session resumption too, so a
 // resumed session is checked again against the current time and
 // allow-list.
+//
+// A rejected client gets the same TLS alert whatever the reason (an
+// expired certificate, one from an unknown CA, the wrong usage or
+// identity): crypto/tls answers every VerifyConnection error with
+// bad_certificate, and a client without a certificate gets
+// certificate_required. The reason is in the server's log only: the
+// sidecar's mtls_handshake_failed, and the orchestrator's "TLS handshake
+// error" line of net/http.
 func ServerConfig(src Source, mode Mode, allowed []string, log *slog.Logger, now Clock) *tls.Config {
 	clientAuth := tls.RequireAnyClientCert
 	if mode == Permissive {
