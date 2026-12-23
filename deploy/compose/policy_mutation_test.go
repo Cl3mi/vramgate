@@ -156,6 +156,12 @@ func TestMTLSWiringRejects(t *testing.T) {
 		{"ca root key directory at another path", set("ca", "volumes", []any{
 			map[string]any{"type": "bind", "source": dataDir + "/pki", "target": dataDir + "/pki"},
 			map[string]any{"type": "bind", "source": caRoot, "target": "/ca-root"}}), "ca: volume"},
+		{"litellm host overridden later", appendTo("litellm", "command", "--host", "0.0.0.0"), "litellm: command"},
+		{"litellm host in the = form", appendTo("litellm", "command", "--host=0.0.0.0"), "litellm: command"},
+		{"litellm on a unix socket", appendTo("litellm", "command", "--uds", "/tmp/s"), "litellm: command"},
+		{"litellm without --host", set("litellm", "command", []any{"--config", "/etc/litellm/config.yaml", "--port", "4000"}), "litellm: command"},
+		{"caddy health without its sidecar", del("caddy", "healthcheck"), "caddy: healthcheck"},
+		{"litellm health without its sidecar", set("litellm", "healthcheck", map[string]any{"test": []any{"CMD", "true"}}), "litellm: healthcheck"},
 		{"litellm on every interface", set("litellm", "command", []any{"--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"}), "litellm: command"},
 	}
 	data, err := os.ReadFile("compose.yaml")

@@ -446,9 +446,12 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 	f := parse(t, raw)
 	var doc struct {
 		Services map[string]struct {
-			Secrets    []string `yaml:"secrets"`
-			Volumes    []any    `yaml:"volumes"`
-			Entrypoint []string `yaml:"entrypoint"`
+			Secrets     []string `yaml:"secrets"`
+			Volumes     []any    `yaml:"volumes"`
+			Entrypoint  []string `yaml:"entrypoint"`
+			Healthcheck struct {
+				Test []string `yaml:"test"`
+			} `yaml:"healthcheck"`
 		} `yaml:"services"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
@@ -524,8 +527,33 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 		}
 	}
 	// LiteLLM listens on its loopback only: the sidecar is the only way in.
-	if c := f.Services["litellm"].Command; !slices.Contains(c, "--host") || slices.Index(c, "--host") == len(c)-1 || c[slices.Index(c, "--host")+1] != "127.0.0.1" {
-		bad("litellm: command %v, want --host 127.0.0.1", c)
+	// Exactly one --host, 127.0.0.1, and nothing else that sets where it
+	// listens (a later --host or a --port=/--host= form would win).
+	c := f.Services["litellm"].Command
+	hosts := 0
+	for i, arg := range c {
+		switch {
+		case arg == "--host":
+			hosts++
+			if i == len(c)-1 || c[i+1] != "127.0.0.1" {
+				bad("litellm: command %v, want --host 127.0.0.1", c)
+			}
+		case strings.HasPrefix(arg, "--host=") || strings.HasPrefix(arg, "-h") || strings.HasPrefix(arg, "--port=") ||
+			strings.HasPrefix(arg, "--uds") || strings.HasPrefix(arg, "--fd"):
+			bad("litellm: command %v sets where it listens with %q", c, arg)
+		}
+	}
+	if hosts != 1 {
+		bad("litellm: command %v has --host %d times, want once (127.0.0.1)", c, hosts)
+	}
+	// Caddy and LiteLLM are healthy only while their sidecar's health
+	// listener answers in their own namespace: a sidecar restarted alone
+	// (a new namespace) leaves them unhealthy instead of stranded.
+	for _, name := range []string{"caddy", "litellm"} {
+		test := strings.Join(doc.Services[name].Healthcheck.Test, " ")
+		if !strings.Contains(test, "http://127.0.0.1:9901/healthz") {
+			bad("%s: healthcheck %q does not probe its sidecar's 127.0.0.1:9901/healthz", name, test)
+		}
 	}
 	// The sidecar's name on the control network, which the caddy sidecar
 	// and the litellm leaf (DNS SAN litellm) use.

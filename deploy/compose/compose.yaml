@@ -45,6 +45,15 @@ services:
       # Single files: the TLS directory itself is 0700 on the host.
       - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/cert.pem", target: /certs/cert.pem, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/key.pem", target: /certs/key.pem, read_only: true, bind: {create_host_path: false}}
+    # Its sidecar's health listener, reached in this namespace, and its own
+    # edge listener: after a sidecar restarted alone, Caddy is left in the
+    # old namespace without networks and shows unhealthy.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1:9901/healthz && nc -z -w 3 \"$$VRAMGATE_EDGE_IP\" 8443"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     depends_on:
       caddy-sidecar:
         condition: service_healthy
@@ -126,7 +135,9 @@ services:
       - {type: bind, source: "${LITELLM_CONFIG:-./litellm/prod.yaml}", target: /etc/litellm/config.yaml, read_only: true, bind: {create_host_path: false}}
     secrets: [litellm_master_key, postgres_password]
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3)"]
+      # LiteLLM itself, and its sidecar's health listener in this namespace
+      # (unreachable once a sidecar restarted alone left LiteLLM behind).
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=3); u.urlopen('http://127.0.0.1:9901/healthz', timeout=3)"]
       interval: 10s
       timeout: 5s
       retries: 3
