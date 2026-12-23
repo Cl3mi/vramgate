@@ -312,14 +312,14 @@ docker compose up -d --wait
 
 ## Upgrading from M4
 
-The M5 stack needs, with the M4 stack stopped (`docker compose stop`; the orchestrator does not run while the root key is created):
+First take the M4 stack down: `vramgate models deactivate --all`, then `docker compose down` (see [Full stop](#operating)). The orchestrator must not run while the root key is created (step 4), and `down` removes M4's edge network, so that the next `up` creates it with its fixed subnet (`VRAMGATE_EDGE_SUBNET`), which the Caddy sidecar's fixed address needs. (Compose 5.8.1 also recreates a network whose settings changed on a plain `up -d`, checked with a throwaway project; `down` does not depend on that.) Then the M5 stack needs:
 
 1. The `vramgate-ca` account and the directories of Setup step 1: `pki/`, `certs/`, `certs/caddy`, `certs/litellm` and the root key directory (Compose does not create bind-mount sources and refuses to start without them).
 2. `VRAMGATE_CA_ROOT`, `VRAMGATE_CA_UID` and `VRAMGATE_CA_GID` in `.env`.
 3. `./init-secrets.sh` again: it checks the CA settings (`check-ca-settings.sh`), keeps the existing secrets and adds `ca_passphrase` and `ca_root_passphrase`.
 4. The CA (Setup step 6), and the root key and its passphrase moved off the machine.
 5. A re-rendered custom `LITELLM_CONFIG` (`vramgate litellm-config`): the old `api_base: http://vramgate:8090/v1` fails against the orchestrator's mTLS listener; the new one points at the sidecar (`http://127.0.0.1:18090/v1`). The shipped `litellm/dev.yaml` and `prod.yaml` are already rendered.
-6. `docker compose down`, then `docker compose up -d --wait`: Caddy and LiteLLM move into their sidecars' network namespaces, and the edge network gets its fixed subnet (`VRAMGATE_EDGE_SUBNET`), which Compose sets only when it creates the network; `up` alone keeps M4's edge network and fails to give the Caddy sidecar its fixed address. Stop the runtimes first (`vramgate models deactivate --all`, see [Full stop](#operating)): `down` cannot remove `vramgate-runtime` while they are attached.
+6. `docker compose up -d --wait`: Caddy and LiteLLM now run in their sidecars' network namespaces.
 
 ## Testing the stack
 
