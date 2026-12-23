@@ -95,12 +95,16 @@ type mtlsServer struct {
 	mode   pki.Mode
 	allow  []string
 	pkiDir string
-	issuer *pki.Issuer // nil when off
+	// dataDir (the directory of --state) and pkiDir are searched for root
+	// keys, storeDir is not.
+	dataDir, storeDir string
+	issuer            *pki.Issuer // nil when off
 }
 
 // setup loads the CA (so a wrong passphrase fails before anything binds)
-// and prepares the issuer; nothing is issued yet.
-func (f *mtlsFlags) setup(statePath string, log *slog.Logger) (*mtlsServer, error) {
+// and prepares the issuer; nothing is issued yet. storeDir is the model
+// store, which health does not search for root keys.
+func (f *mtlsFlags) setup(statePath, storeDir string, log *slog.Logger) (*mtlsServer, error) {
 	m := &mtlsServer{mode: pki.Mode(f.mode), allow: f.allowed}
 	if m.mode == pki.Off {
 		return m, nil
@@ -109,7 +113,7 @@ func (f *mtlsFlags) setup(statePath string, log *slog.Logger) (*mtlsServer, erro
 	if err != nil {
 		return nil, err
 	}
-	m.pkiDir = f.pkiDirFor(statePath)
+	m.pkiDir, m.dataDir, m.storeDir = f.pkiDirFor(statePath), filepath.Dir(statePath), storeDir
 	ca, err := pki.LoadCA(m.pkiDir, pass)
 	if err != nil {
 		return nil, fmt.Errorf("load CA (run vramgate ca init first): %w", err)
@@ -156,11 +160,26 @@ func (m *mtlsServer) Health() health.Report {
 	if m.issuer != nil {
 		m.issuer.Check(&r)
 	}
-	if m.pkiDir != "" && pki.RootKeyInDir(m.pkiDir) {
-		r.Degrade("the root CA key %s is in the pki dir, where the orchestrator can read it: move it off this machine (vramgate ca status)",
-			filepath.Join(m.pkiDir, pki.RootKeyFile))
+	if m.pkiDir != "" {
+		for _, key := range m.rootKeys() {
+			r.Degrade("a root CA key %s is where the orchestrator can read it: move it off this machine (vramgate ca status)", key)
+		}
 	}
 	return r
+}
+
+// rootKeys finds the root keys in the data directory and the pki dir (if
+// it lies elsewhere), each once.
+func (m *mtlsServer) rootKeys() []string {
+	var keys []string
+	for _, dir := range []string{m.dataDir, m.pkiDir} {
+		for _, key := range pki.FindRootKeys(dir, m.storeDir) {
+			if !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
+		}
+	}
+	return keys
 }
 
 // healthHandler serves the plain health listener: /healthz answers 200

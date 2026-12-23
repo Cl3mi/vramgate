@@ -154,7 +154,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		return err
 	}
 	// The CA loads before anything binds: a wrong passphrase fails fast.
-	mt, err := f.mtls.setup(f.statePath, log)
+	mt, err := f.mtls.setup(f.statePath, storeDir, log)
 	if err != nil {
 		return err
 	}

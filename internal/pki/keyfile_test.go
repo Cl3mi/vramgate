@@ -23,13 +23,13 @@ func TestEncryptedKeyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, err := encryptKey(key, []byte("correct horse"))
+	data, err := encryptKey(key, roleRoot, []byte("correct horse"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	block, _ := pem.Decode(data)
-	if block == nil || block.Type != keyPEMType || block.Headers["Iterations"] != "1000" || block.Headers["Salt"] == "" || block.Headers["Nonce"] == "" {
-		t.Fatalf("PEM block %+v, want type %q with KDF headers", block, keyPEMType)
+	if block == nil || block.Type != keyPEMType || block.Headers["Iterations"] != "1000" || block.Headers["Salt"] == "" || block.Headers["Nonce"] == "" || block.Headers["Role"] != roleRoot {
+		t.Fatalf("PEM block %+v, want type %q with KDF and role headers", block, keyPEMType)
 	}
 	got, err := decryptKey(data, []byte("correct horse"))
 	if err != nil {
@@ -41,7 +41,7 @@ func TestEncryptedKeyRoundTrip(t *testing.T) {
 	if _, err := decryptKey(data, []byte("wrong")); !errors.Is(err, ErrPassphrase) {
 		t.Fatalf("wrong passphrase: %v, want ErrPassphrase", err)
 	}
-	if _, err := encryptKey(key, nil); err == nil {
+	if _, err := encryptKey(key, roleRoot, nil); err == nil {
 		t.Fatal("empty passphrase accepted")
 	}
 	block.Headers["Iterations"] = "999999999"

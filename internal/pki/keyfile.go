@@ -21,6 +21,14 @@ import (
 // count and nonce travel in the PEM headers.
 const keyPEMType = "VRAMGATE ENCRYPTED PRIVATE KEY"
 
+// Roles of a CA key, in its key file's Role header. The header is a label,
+// not protected by the cipher: it lets FindRootKeys tell a root key under
+// another name from an intermediate key without either passphrase.
+const (
+	roleRoot         = "root"
+	roleIntermediate = "intermediate"
+)
+
 // kdfIterations is the PBKDF2 work factor of new key files (OWASP's 2023
 // figure for HMAC-SHA256). Tests lower it; reading honours the file's count.
 var kdfIterations = 600_000
@@ -45,8 +53,9 @@ const maxKDFIterations = 10_000_000
 var ErrPassphrase = errors.New("wrong passphrase or corrupted key file")
 
 // encryptKey seals key (PKCS #8) with AES-256-GCM under a key derived from
-// the passphrase with PBKDF2-HMAC-SHA256 and a random 16-byte salt.
-func encryptKey(key *ecdsa.PrivateKey, passphrase []byte) ([]byte, error) {
+// the passphrase with PBKDF2-HMAC-SHA256 and a random 16-byte salt, and
+// labels it with role.
+func encryptKey(key *ecdsa.PrivateKey, role string, passphrase []byte) ([]byte, error) {
 	if len(passphrase) == 0 {
 		return nil, errors.New("encrypt key: empty passphrase")
 	}
@@ -70,7 +79,7 @@ func encryptKey(key *ecdsa.PrivateKey, passphrase []byte) ([]byte, error) {
 		Type: keyPEMType,
 		Headers: map[string]string{
 			"KDF": "PBKDF2-HMAC-SHA256", "Iterations": strconv.Itoa(kdfIterations), "Salt": hex.EncodeToString(salt),
-			"Cipher": "AES-256-GCM", "Nonce": hex.EncodeToString(nonce),
+			"Cipher": "AES-256-GCM", "Nonce": hex.EncodeToString(nonce), "Role": role,
 		},
 		Bytes: aead.Seal(nil, nonce, der, []byte(keyPEMType)),
 	}), nil

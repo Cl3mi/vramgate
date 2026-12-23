@@ -477,3 +477,57 @@ func TestInitCATightensAnExistingDirectory(t *testing.T) {
 		t.Fatalf("pre-existing pki dir: %v, mode %v; want 0700", err, fi.Mode().Perm())
 	}
 }
+
+// TestFindRootKeys: a root key anywhere the orchestrator reads is found,
+// under its own name or another one; intermediate keys, leaf keys, the
+// skipped model store, deep or large files and links to directories are not.
+func TestFindRootKeys(t *testing.T) {
+	_, pkiDir := newTestCA(t)
+	data := filepath.Dir(pkiDir)
+	rootKey := readFile(t, filepath.Join(rootOf(pkiDir), RootKeyFile))
+	write := func(rel string, data []byte) string {
+		t.Helper()
+		p := filepath.Join(filepath.Dir(pkiDir), rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// newTestCA's root dir lies in data: found by name.
+	want := []string{filepath.Join(rootOf(pkiDir), RootKeyFile)}
+	want = append(want,
+		write("backup/ca.key", rootKey),                // renamed: found by content
+		write("a/b/c/"+RootKeyFile, []byte("x")),       // depth 4
+		write("pki.old/"+IntermediateKeyFile, rootKey), // the name does not excuse it
+	)
+	// An intermediate key under any name is not a root key.
+	write("backup/intermediate.key.bak", readFile(t, filepath.Join(pkiDir, IntermediateKeyFile)))
+	write("models/m/"+RootKeyFile, rootKey) // the skipped store
+	write("a/b/c/d/"+RootKeyFile, rootKey)  // depth 5
+	write("big.bin", append(rootKey, make([]byte, 1<<20)...))
+	write("certs/caddy/.v1/key.pem", []byte("-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n"))
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, RootKeyFile), rootKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(data, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// A link named root.key reads the key it points to.
+	if err := os.Symlink(filepath.Join(outside, RootKeyFile), filepath.Join(data, "a", RootKeyFile)); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, filepath.Join(data, "a", RootKeyFile))
+	got := FindRootKeys(data, filepath.Join(data, "models"))
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("FindRootKeys:\n got %q\nwant %q", got, want)
+	}
+	if got := FindRootKeys(filepath.Join(data, "missing")); len(got) != 0 {
+		t.Fatalf("FindRootKeys of a missing dir: %q", got)
+	}
+}

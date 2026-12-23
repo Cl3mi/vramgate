@@ -73,7 +73,8 @@ func startMTLS(t *testing.T, mode string) (*mtlsServer, string, string) {
 	stateDir := t.TempDir()
 	pkiDir := filepath.Join(stateDir, "pki")
 	pass := passFile(t, "pw")
-	if err := pki.InitCA(pkiDir, filepath.Join(filepath.Dir(pkiDir), "root"), "", []byte("root pw"), []byte("pw"), time.Now()); err != nil {
+	// The root key directory outside the data directory, as in Compose.
+	if err := pki.InitCA(pkiDir, filepath.Join(t.TempDir(), "root"), stateDir, []byte("root pw"), []byte("pw"), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	f, err := parseServeFlags(t, "--state", filepath.Join(stateDir, "state.json"), "--mtls", mode,
@@ -81,7 +82,7 @@ func startMTLS(t *testing.T, mode string) (*mtlsServer, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := f.mtls.setup(f.statePath, discard)
+	m, err := f.mtls.setup(f.statePath, filepath.Join(stateDir, "models"), discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,23 +135,46 @@ func TestServeMTLSRequired(t *testing.T) {
 	}
 }
 
-// TestServeHealthRootKeyInPKIDir: a root key where the orchestrator can read
-// it degrades health, with the path in the reason.
-func TestServeHealthRootKeyInPKIDir(t *testing.T) {
+// TestServeHealthRootKeyInDataDir: a root key anywhere in the data
+// directory (which the orchestrator mounts whole), the pki dir included and
+// under another name, degrades health with the path in the reason; an
+// intermediate key and the model store do not.
+func TestServeHealthRootKeyInDataDir(t *testing.T) {
 	m, _, certs := startMTLS(t, "required")
-	rootKey := filepath.Join(filepath.Dir(certs), "pki", pki.RootKeyFile)
-	if err := os.WriteFile(rootKey, []byte("x"), 0o600); err != nil {
+	data := filepath.Dir(certs)
+	interKey, err := os.ReadFile(filepath.Join(data, "pki", pki.IntermediateKeyFile))
+	if err != nil {
 		t.Fatal(err)
 	}
-	r := m.Health()
-	if r.Level() != health.Degraded || !strings.Contains(strings.Join(r.Reasons, "\n"), rootKey) {
-		t.Fatalf("health with %s: %+v, want degraded naming it", rootKey, r)
-	}
-	if err := os.Remove(rootKey); err != nil {
-		t.Fatal(err)
-	}
-	if r := m.Health(); r.Level() != health.OK {
-		t.Fatalf("health after removing the root key: %+v", r)
+	// A root key file, as far as the scan reads it: its role label.
+	rootKey := []byte("-----BEGIN VRAMGATE ENCRYPTED PRIVATE KEY-----\nRole: root\n\nAAAA\n-----END VRAMGATE ENCRYPTED PRIVATE KEY-----\n")
+	for _, f := range []struct {
+		path     string
+		content  []byte
+		degraded bool
+	}{
+		{filepath.Join(data, "pki", pki.RootKeyFile), []byte("x"), true},
+		{filepath.Join(data, "ca-root", pki.RootKeyFile), []byte("x"), true},
+		{filepath.Join(data, "backup", "ca.key"), rootKey, true},
+		{filepath.Join(data, "backup", "intermediate.key"), interKey, false},
+		{filepath.Join(data, "models", "m", pki.RootKeyFile), []byte("x"), false},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.path, f.content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r := m.Health()
+		if got := r.Level() == health.Degraded && strings.Contains(strings.Join(r.Reasons, "\n"), f.path); got != f.degraded {
+			t.Errorf("health with %s: %+v, want degraded naming it: %v", f.path, r, f.degraded)
+		}
+		if err := os.Remove(f.path); err != nil {
+			t.Fatal(err)
+		}
+		if r := m.Health(); r.Level() != health.OK {
+			t.Fatalf("health after removing %s: %+v", f.path, r)
+		}
 	}
 }
 
@@ -169,7 +193,7 @@ func TestServeMTLSOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := f.mtls.setup(f.statePath, discard)
+	m, err := f.mtls.setup(f.statePath, "", discard)
 	if err != nil {
 		t.Fatal(err)
 	}

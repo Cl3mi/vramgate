@@ -10,11 +10,13 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -85,7 +87,7 @@ func InitCA(dir, rootDir, dataDir string, rootPass, pass []byte, now time.Time) 
 	if err != nil {
 		return err
 	}
-	encRoot, err := encryptKey(rootKey, rootPass)
+	encRoot, err := encryptKey(rootKey, roleRoot, rootPass)
 	if err != nil {
 		return err
 	}
@@ -93,7 +95,7 @@ func InitCA(dir, rootDir, dataDir string, rootPass, pass []byte, now time.Time) 
 	if err != nil {
 		return err
 	}
-	encInter, err := encryptKey(interKey, pass)
+	encInter, err := encryptKey(interKey, roleIntermediate, pass)
 	if err != nil {
 		return err
 	}
@@ -265,7 +267,7 @@ func RenewIntermediate(dir, rootDir, dataDir string, rootPass, passphrase []byte
 	if err != nil {
 		return err
 	}
-	enc, err := encryptKey(key, passphrase)
+	enc, err := encryptKey(key, roleIntermediate, passphrase)
 	if err != nil {
 		return err
 	}
@@ -355,6 +357,91 @@ func InspectCA(dir, rootDir string, now time.Time) (*CAStatus, error) {
 func RootKeyInDir(dir string) bool {
 	_, err := os.Lstat(filepath.Join(dir, RootKeyFile))
 	return err == nil
+}
+
+// Bounds of FindRootKeys: how deep it descends, and the largest file whose
+// content it reads (a key file is under 1 KiB).
+const (
+	rootKeyScanDepth = 4
+	rootKeyScanSize  = 1 << 20
+)
+
+// FindRootKeys returns the root CA keys in dir (the orchestrator's data
+// directory, which it mounts whole): files and symbolic links named
+// root.key, and files holding a vramgate key file labelled as a root key
+// (so a renamed root key is found too, and an intermediate key under any
+// name is not). It descends at most rootKeyScanDepth levels, skips the
+// directories in skip (the model store), does not follow symbolic links to
+// directories, reads only regular files of at most rootKeyScanSize bytes,
+// and passes over what it cannot read.
+func FindRootKeys(dir string, skip ...string) []string {
+	// Links in the paths themselves are resolved: a data directory named
+	// through one is walked all the same.
+	evalLinks := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return filepath.Clean(p)
+	}
+	dir = evalLinks(dir)
+	skipped := make([]string, len(skip))
+	for i, p := range skip {
+		skipped[i] = evalLinks(p)
+	}
+	// Files are read through root: a link swapped in during the walk
+	// cannot lead outside dir.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	var found []string
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil //nolint:nilerr // unreadable: skipped, the walk goes on
+		}
+		if d.IsDir() {
+			if slices.Contains(skipped, path) || (path != dir && strings.Count(path[len(dir):], string(filepath.Separator)) >= rootKeyScanDepth) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == RootKeyFile && (d.Type().IsRegular() || d.Type()&fs.ModeSymlink != 0) {
+			found = append(found, path)
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		if fi, err := d.Info(); err != nil || fi.Size() > rootKeyScanSize {
+			return nil //nolint:nilerr // as above
+		}
+		if rel, err := filepath.Rel(dir, path); err == nil && holdsRootKey(root, rel) {
+			found = append(found, path)
+		}
+		return nil
+	})
+	return found
+}
+
+// holdsRootKey reports whether the file rel in root holds, within its
+// first rootKeyScanSize bytes, a key file labelled as a root key.
+func holdsRootKey(root *os.Root, rel string) bool {
+	f, err := root.Open(rel)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, rootKeyScanSize))
+	if err != nil {
+		return false
+	}
+	for block, rest := pem.Decode(data); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type == keyPEMType && block.Headers["Role"] == roleRoot {
+			return true
+		}
+	}
+	return false
 }
 
 // roots returns a pool holding only the root.
