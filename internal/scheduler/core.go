@@ -31,9 +31,12 @@ const (
 	Waking                  // runtime waking up; VRAM reserved
 )
 
-func (p Phase) String() string {
-	return [...]string{"idle", "loading", "ready", "draining", "unloading", "failed", "suspending", "sleeping", "waking"}[p]
-}
+var phaseNames = [...]string{"idle", "loading", "ready", "draining", "unloading", "failed", "suspending", "sleeping", "waking"}
+
+func (p Phase) String() string { return phaseNames[p] }
+
+// PhaseNames returns the name of every phase, in order.
+func PhaseNames() []string { return slices.Clone(phaseNames[:]) }
 
 // Breaker and retry settings.
 const (

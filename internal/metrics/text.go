@@ -15,7 +15,8 @@ var (
 	labelEscaper = strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
 )
 
-// formatValue writes a sample value as Prometheus parses it.
+// formatValue writes a sample value as Prometheus parses it. Whole numbers
+// below 1e15 (byte counts, counters) are written without an exponent.
 func formatValue(v float64) string {
 	switch {
 	case math.IsInf(v, 1):
@@ -24,6 +25,8 @@ func formatValue(v float64) string {
 		return "-Inf"
 	case math.IsNaN(v):
 		return "NaN"
+	case v == math.Trunc(v) && math.Abs(v) < 1e15:
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	}
 	return strconv.FormatFloat(v, 'g', -1, 64)
 }

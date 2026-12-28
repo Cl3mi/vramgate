@@ -41,7 +41,33 @@ type Config struct {
 	// ReconcileInterval is how often runtimes are checked for crashes.
 	ReconcileInterval time.Duration
 	Log               *slog.Logger
+	// Observer is told about loads, swaps and lost runtimes (metrics); nil
+	// for none.
+	Observer Observer
 }
+
+// Observer is told about scheduler events, for metrics; the gauges come
+// from Status instead. Its methods run on the scheduler loop or a worker
+// goroutine and must not block.
+type Observer interface {
+	// Loaded reports a load that finished: how long the runtime took from
+	// its start to answering (the image pull and the wait for the GPU slot
+	// not included).
+	Loaded(model string, d time.Duration)
+	// Swapped reports a swap that finished: from the command to the alias
+	// pointing at the ready target. Refused and rolled-back swaps are not
+	// reported.
+	Swapped(alias string, d time.Duration)
+	// RuntimeLost reports a runtime gone while its model was loaded: one
+	// the reconciler found crashed or stopped, or one that did not wake.
+	RuntimeLost(model string)
+}
+
+type nopObserver struct{}
+
+func (nopObserver) Loaded(string, time.Duration)  {}
+func (nopObserver) Swapped(string, time.Duration) {}
+func (nopObserver) RuntimeLost(string)            {}
 
 // Manager runs the scheduler core and carries out its actions. It
 // implements proxy.Resolver.
@@ -78,6 +104,13 @@ type Manager struct {
 	answers     []answer // replies of the event being applied; sent after publish
 	reconciling bool
 	removing    map[string]bool // container IDs being removed in the background
+	swaps       map[ReqID]swapStart
+}
+
+// swapStart is a swap waiting for its reply, for Observer.Swapped.
+type swapStart struct {
+	alias string
+	at    time.Time
 }
 
 var _ proxy.Resolver = (*Manager)(nil)
@@ -153,6 +186,9 @@ var errShuttingDown = clientError{kind: proxy.ErrUnavailable, err: errors.New("s
 func New(cfg Config) (*Manager, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
+	}
+	if cfg.Observer == nil {
+		cfg.Observer = nopObserver{}
 	}
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 2 * time.Minute
@@ -236,6 +272,7 @@ func New(cfg Config) (*Manager, error) {
 
 		instEpoch: map[string]uint64{},
 		removing:  map[string]bool{},
+		swaps:     map[ReqID]swapStart{},
 	}
 	m.runCtx, m.cancel = context.WithCancel(context.Background())
 	m.publish()
@@ -562,6 +599,7 @@ func (m *Manager) handle(ms msg) {
 		m.waiters[ev.Req] = ms.reply
 	case Swap:
 		m.waiters[ev.Req] = ms.reply
+		m.swaps[ev.Req] = swapStart{alias: ev.Alias, at: time.Now()}
 	case SetStandby:
 		m.waiters[ev.Req] = ms.reply
 	case Cancel:
@@ -609,9 +647,11 @@ func (m *Manager) apply(ev Event) {
 			if ev.Err != nil && !errors.Is(ev.Err, errShuttingDown) {
 				delete(m.insts, ev.Model)
 				delete(m.instEpoch, ev.Model)
+				m.cfg.Observer.RuntimeLost(ev.Model)
 			}
 		case Crashed:
 			if inst, ok := m.insts[ev.Model]; ok {
+				m.cfg.Observer.RuntimeLost(ev.Model)
 				delete(m.insts, ev.Model)
 				delete(m.instEpoch, ev.Model)
 				m.removing[inst.ID] = true
@@ -632,6 +672,12 @@ func (m *Manager) apply(ev Event) {
 func (m *Manager) execute(a Action) Event {
 	switch a := a.(type) {
 	case Reply:
+		if sw, ok := m.swaps[a.Req]; ok {
+			delete(m.swaps, a.Req)
+			if a.Err == nil {
+				m.cfg.Observer.Swapped(sw.alias, time.Since(sw.at))
+			}
+		}
 		w, ok := m.waiters[a.Req]
 		if !ok {
 			if a.Err == nil && a.Model != "" { // nobody is waiting: release at once

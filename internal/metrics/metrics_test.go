@@ -92,12 +92,14 @@ func TestValues(t *testing.T) {
 		set(math.NaN(), "nan")
 		set(-1.5, "negative")
 		set(1e21, "big")
+		set(6442450944, "bytes")
+		set(0.42, "ratio")
 		set(42, "dup")
 		set(43, "dup") // the last value of a label set wins
 	})
 	got := text(t, r)
 	for _, line := range []string{
-		`g{v="big"} 1e+21`, `g{v="dup"} 43`, `g{v="inf"} +Inf`, `g{v="minus-inf"} -Inf`, `g{v="nan"} NaN`, `g{v="negative"} -1.5`,
+		`g{v="big"} 1e+21`, `g{v="bytes"} 6442450944`, `g{v="ratio"} 0.42`, `g{v="dup"} 43`, `g{v="inf"} +Inf`, `g{v="minus-inf"} -Inf`, `g{v="nan"} NaN`, `g{v="negative"} -1.5`,
 	} {
 		if !strings.Contains(got, line+"\n") {
 			t.Errorf("missing %q in\n%s", line, got)

@@ -155,7 +155,9 @@ func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instan
 			measured = mib
 		}
 	}
-	m.log.Info("model ready", "model", model.ID, "load_seconds", time.Since(began).Seconds(),
+	took := time.Since(began)
+	m.cfg.Observer.Loaded(model.ID, took)
+	m.log.Info("model ready", "model", model.ID, "load_seconds", took.Seconds(),
 		"vram_mib", measured, "estimate_mib", model.VRAMEstimateMiB)
 	return inst, measured, nil
 }

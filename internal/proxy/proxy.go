@@ -32,6 +32,11 @@ type Target struct {
 	// the whole streamed response. The resolver counts the request as in
 	// flight until then. It runs on the handler goroutine and must not block.
 	Release func()
+	// Answered, if set, is called once before Release with the status of
+	// the answer the client got, when the exchange completed (not when the
+	// client went away first or the stream broke off). It runs on the
+	// handler goroutine and must not block.
+	Answered func(status int)
 	// Model, if set, is the model the request was admitted to. An alias can
 	// be swapped between Lookup and Ensure; the request is then rewritten
 	// again for this model.
@@ -89,6 +94,7 @@ type Handler struct {
 	maxBody   int64
 	maxUpload int64
 	transport http.RoundTripper
+	obs       Observer // nil: none
 }
 
 // New returns a proxy handler. See Handler for how to mount it.
@@ -104,6 +110,16 @@ func (h *Handler) WithUploadLimit(n int64) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rec := &recorder{ResponseWriter: w, obs: h.obs, began: time.Now()}
+	// Deferred: a stream that breaks off panics with http.ErrAbortHandler.
+	defer rec.done(r)
+	h.serve(rec, r)
+}
+
+// serve handles one request; it sets rec.model once the request names a
+// catalog model.
+func (h *Handler) serve(rec *recorder, r *http.Request) {
+	var w http.ResponseWriter = rec
 	route, ok := routeFor(r.URL.Path)
 	if !ok {
 		WriteError(w, http.StatusNotFound, "not_found", "unknown endpoint")
@@ -134,6 +150,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeResolveError(w, err)
 		return
 	}
+	rec.model = model.ID
 	if !slices.Contains(route.Modalities, model.Modality) {
 		WriteError(w, http.StatusBadRequest, "unsupported_model", fmt.Sprintf("model %s serves %s, not %s", name, model.Modality, route.Path))
 		return
@@ -168,6 +185,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		model = target.Model
+		rec.model = model.ID
 		if up, err = h.rewrite(route, model, r, body); err != nil {
 			WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
 			return
@@ -246,6 +264,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	rp.ServeHTTP(w, r.WithContext(ctx))
+	if target.Answered != nil && rec.status != 0 {
+		target.Answered(rec.status)
+	}
 }
 
 // rewrite adapts the request to the runtime of model, if its adapter
