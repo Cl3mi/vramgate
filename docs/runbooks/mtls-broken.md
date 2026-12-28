@@ -2,7 +2,7 @@
 
 **Trigger.** One of:
 
-- `VramgateCertificateExpiring`: a leaf with less time left than where health turns `degraded` (48 hours; a quarter of the lifetime for leaves of 6 days or less), so its renewal is overdue;
+- `VramgateCertificateExpiring`: a leaf with less time left than where health turns `degraded` (48 hours; a quarter of the lifetime for leaves of 6 days or less) for 1 minute, so its renewal is overdue;
 - `VramgateDown` (Prometheus cannot scrape the orchestrator) or `VramgateNotReady` (health `failing`), each for 2 minutes;
 - `vramgate health` (or the cron mail) reports a certificate reason or permissive mode ([reasons](README.md#alerts-and-health-reasons));
 - the edge answers `502 upstream unavailable`, or `docker compose ps` shows a sidecar, Caddy or LiteLLM `unhealthy`.

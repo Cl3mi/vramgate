@@ -44,10 +44,10 @@ The alert rules are in [`deploy/compose/prometheus/rules.yml`](../../deploy/comp
 
 | Alert | Fires when | Runbook |
 |---|---|---|
-| `VramgateCertificateExpiring` | a leaf has less left than where health turns `degraded` (`vramgate_cert_expiry_seconds < vramgate_cert_warning_seconds`: 48 h, or a quarter of a leaf lifetime of 6 days or less) | [mtls-broken](mtls-broken.md) |
+| `VramgateCertificateExpiring` | a leaf has less left than where health turns `degraded` (`vramgate_cert_expiry_seconds < vramgate_cert_warning_seconds`: 48 h, or a quarter of a leaf lifetime of 6 days or less), for 1 min | [mtls-broken](mtls-broken.md) |
 | `VramgateIntermediateCAExpiring` | the intermediate CA has less than 30 days left | [renew-intermediate-ca](renew-intermediate-ca.md) |
 | `VramgateModelFailed` | a model is `failed` (`vramgate_model_state{state="failed"}`) | [model-failed](model-failed.md) |
-| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget while requests wait (`vramgate_queue_depth`), for 10 min | [vram-pressure](vram-pressure.md) |
+| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget while requests wait (`vramgate_queue_depth` above 0 in the last 2 min), for 10 min | [vram-pressure](vram-pressure.md) |
 | `VramgateRuntimeRestartLoop` | a model's runtime lost twice or more in an hour (`vramgate_runtime_restarts_total`) | [runtime-restart-loop](runtime-restart-loop.md) |
 | `VramgateDown` | Prometheus cannot scrape the orchestrator, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
 | `VramgateNotReady` | health `failing`, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |

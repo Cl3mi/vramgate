@@ -1,6 +1,6 @@
 # VRAM pressure
 
-**Trigger.** `VramgateVRAMPressure`: reserved VRAM above 95 % of the budget (`vramgate_vram_bytes{kind="reserved",model=""}` against `kind="budget"`) while requests wait in a queue (`vramgate_queue_depth` above 0), for 10 minutes. A full budget without waiting requests does not alert: that is how on-demand models work. Or clients get `503` with `does not fit in the VRAM budget` (`<id> needs N MiB, at most M MiB can be freed`), or loads keep evicting each other.
+**Trigger.** `VramgateVRAMPressure`: reserved VRAM above 95 % of the budget (`vramgate_vram_bytes{kind="reserved",model=""}` against `kind="budget"`) while requests wait in a queue (`vramgate_queue_depth` above 0 at some point in the last 2 minutes, so waits now and then count), for 10 minutes. A full budget without waiting requests does not alert: that is how on-demand models work. Or clients get `503` with `does not fit in the VRAM budget` (`<id> needs N MiB, at most M MiB can be freed`), or loads keep evicting each other.
 
 **What it means.** The scheduler packs models into the budget (GPU total minus `--vram-margin-mib`, 512 MiB, unless `VRAMGATE_VRAM_BUDGET_MIB` sets it). A full budget with on-demand models is normal: an idle on-demand model is put to sleep or unloaded when another needs room. It is a problem when pinned models leave too little room for the rest, when requests fail because a model can never fit, or when two busy models keep evicting each other (every request pays a cold load). Each reservation is `max(vram_estimate_mib, learned)`; the learned figure is measured after each load ([design §4.5](../design/2026-12-17-vramgate-design.md#45-scheduler)).
 
@@ -43,7 +43,7 @@ Pick what fits the cause, from the least to the most invasive:
 ./bin/vramgate models status      # VRAM reserved below 95 % of the budget, or enough room for the models that need it
 ```
 
-Requests for the models that failed with `does not fit` succeed. The alert clears once the reservation stays below 95 % (it fires after 10 minutes above).
+Requests for the models that failed with `does not fit` succeed. The alert clears once the reservation is below 95 %, or no request has waited for 2 minutes (it fires after 10 minutes of both).
 
 ## Roll back
 

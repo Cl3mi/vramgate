@@ -12,10 +12,15 @@ groups:
       # renewals are failing. A leaf lifetime of 6 days or less
       # (VRAMGATE_LEAF_TTL) renews with less than 48 h left anyway; there
       # health, and this alert, use a quarter of the lifetime instead.
+      # for: 1m: a failed renewal stays under the warning (the value only
+      # falls, below zero once the leaf has expired), while a renewal a few
+      # seconds late dips under it for one evaluation; a minute is nothing
+      # against 48 h.
       - alert: VramgateCertificateExpiring
         expr: |
           vramgate_cert_expiry_seconds{service!="intermediate-ca"}
             < vramgate_cert_warning_seconds{service!="intermediate-ca"}
+        for: 1m
         labels:
           severity: warning
         annotations:
@@ -49,11 +54,14 @@ groups:
       # A full budget is normal with on-demand models (idle ones are evicted
       # when another needs room); it is pressure while requests wait.
       # Totals have model=""; ignoring(kind): one pair per orchestrator.
+      # Requests wait now and then, not at every evaluation: a wait in the
+      # last 2 minutes counts, or each empty queue would restart the 10
+      # minutes of for.
       - alert: VramgateVRAMPressure
         expr: |
           vramgate_vram_bytes{kind="reserved",model=""}
             / ignoring(kind) vramgate_vram_bytes{kind="budget",model=""} > 0.95
-          and on(job, instance) sum by (job, instance) (vramgate_queue_depth) > 0
+          and on(job, instance) max by (job, instance) (max_over_time(vramgate_queue_depth[2m])) > 0
         for: 10m
         labels:
           severity: warning

@@ -26,7 +26,11 @@ tests:
       - eval_time: 2m
         alertname: VramgateCertificateExpiring
         exp_alerts: []
+      # Under it from 3m, pending for a minute.
       - eval_time: 3m
+        alertname: VramgateCertificateExpiring
+        exp_alerts: []
+      - eval_time: 4m
         alertname: VramgateCertificateExpiring
         exp_alerts:
           - exp_labels:
@@ -35,7 +39,7 @@ tests:
               instance: vramgate:8090
               service: litellm
             exp_annotations:
-              summary: "Certificate litellm expires in 1d 23h 0m 0s"
+              summary: "Certificate litellm expires in 1d 22h 0m 0s"
               description: "Its renewal is overdue: the orchestrator cannot issue it. vramgate health and the orchestrator's log (mtls_issue_failed) say why."
               runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md"
       - eval_time: 3m
@@ -44,16 +48,22 @@ tests:
 
   # One-minute leaves (the compose test's) renew with 20 s left; health and
   # the alert warn at a quarter of the lifetime, 15 s, so a leaf that renews
-  # on time never fires (48 h would fire all the time).
+  # on time never fires (48 h would fire all the time), nor does one renewed
+  # a few seconds late, for: 1m.
   - name: a short-lived leaf uses its own warning
     interval: 15s
     input_series:
-      # Rules run once a minute. At 1m a leaf has 20 s left, the point where
-      # it renews: no alert. At 2m one has 12 s left: overdue.
+      # Rules run once a minute. caddy renews on time but at 1m: 12 s left,
+      # renewed at the next sample. litellm's renewals fail from 45s on: it
+      # stays under 15 s, then expires.
       - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="caddy"}'
-        values: '60 45 30 60 20 60 45 30 12'
+        values: '60 45 30 60 12 60 45 30 60 45 30 60 45'
       - series: 'vramgate_cert_warning_seconds{job="vramgate",instance="vramgate:8090",service="caddy"}'
-        values: '15x8'
+        values: '15x12'
+      - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="litellm"}'
+        values: '60 45 30 15 0-15x8'
+      - series: 'vramgate_cert_warning_seconds{job="vramgate",instance="vramgate:8090",service="litellm"}'
+        values: '15x12'
     alert_rule_test:
       - eval_time: 1m
         alertname: VramgateCertificateExpiring
@@ -65,9 +75,21 @@ tests:
               severity: warning
               job: vramgate
               instance: vramgate:8090
-              service: caddy
+              service: litellm
             exp_annotations:
-              summary: "Certificate caddy expires in 12s"
+              summary: "Certificate litellm expires in -1m 0s"
+              description: "Its renewal is overdue: the orchestrator cannot issue it. vramgate health and the orchestrator's log (mtls_issue_failed) say why."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md"
+      - eval_time: 3m
+        alertname: VramgateCertificateExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: vramgate
+              instance: vramgate:8090
+              service: litellm
+            exp_annotations:
+              summary: "Certificate litellm expires in -2m 0s"
               description: "Its renewal is overdue: the orchestrator cannot issue it. vramgate health and the orchestrator's log (mtls_issue_failed) say why."
               runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md"
 
@@ -161,6 +183,38 @@ tests:
               summary: "VRAM reservations at 97.5% of the budget, with requests waiting"
               description: "Requests wait for loads that wait for evictions, or fail with 503. Deactivate unused models, lower estimates, or raise the budget."
               runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/vram-pressure.md"
+
+  # Requests wait now and then: an empty queue at one evaluation does not
+  # restart the 10 minutes. Once no request has waited for 2 minutes, the
+  # alert resolves.
+  - name: VRAM pressure with intermittent waits
+    interval: 1m
+    input_series:
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="budget",model=""}'
+        values: '8589934592x15'
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="reserved",model=""}'
+        values: '8375186227x15'
+      # Waits every other minute until 10m, then none.
+      - series: 'vramgate_queue_depth{job="vramgate",instance="vramgate:8090",model="bge"}'
+        values: '1 0 1 0 1 0 1 0 1 0 1 0x5'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: VramgateVRAMPressure
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: VramgateVRAMPressure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: vramgate
+              instance: vramgate:8090
+            exp_annotations:
+              summary: "VRAM reservations at 97.5% of the budget, with requests waiting"
+              description: "Requests wait for loads that wait for evictions, or fail with 503. Deactivate unused models, lower estimates, or raise the budget."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/vram-pressure.md"
+      - eval_time: 12m
+        alertname: VramgateVRAMPressure
+        exp_alerts: []
 
   # A full budget is normal with on-demand models: no request waits.
   - name: a full budget without waiting requests does not alert

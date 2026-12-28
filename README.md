@@ -470,10 +470,10 @@ ssh -N -L 13000:127.0.0.1:13000 gpu-host      # then http://localhost:13000, use
 
 | Alert | Fires when |
 |---|---|
-| `VramgateCertificateExpiring` | a leaf has less left than where health turns `degraded`: 48 h, or a quarter of a lifetime of 6 days or less |
+| `VramgateCertificateExpiring` | a leaf has less left than where health turns `degraded`: 48 h, or a quarter of a lifetime of 6 days or less, for 1 minute |
 | `VramgateIntermediateCAExpiring` | the intermediate CA has less than 30 days left |
 | `VramgateModelFailed` | a model is `failed`: its load failed or the circuit breaker opened |
-| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget while requests wait, for 10 minutes |
+| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget while requests wait (one in the last 2 minutes), for 10 minutes |
 | `VramgateRuntimeRestartLoop` | a model's runtime was lost twice or more within an hour |
 | `VramgateDown` | Prometheus cannot scrape the orchestrator for 2 minutes |
 | `VramgateNotReady` | the orchestrator's health is `failing` for 2 minutes |

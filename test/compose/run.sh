@@ -584,7 +584,9 @@ check "metrics: the alert rules are loaded and evaluated; no lifecycle or admin 
 # Every rule of rules.yml, evaluated without error; none active, the
 # certificate alerts included: one-minute leaves warn at a quarter of their
 # lifetime (vramgate_cert_warning_seconds, 15 s), and they renew with 20 s
-# left.
+# left. A renewal a few seconds late can leave a leaf under 15 s at one
+# evaluation (pending, for: 1m): a pending rule gets 45 s, three
+# evaluations, to turn inactive; a firing one fails at once.
 want_rules=$(sed -n 's/^ *- alert: //p' deploy/compose/prometheus/rules.yml | sort | tr '\n' ' ')
 for _ in $(seq 1 60); do
   prom_rules >"$TMP/rules"
@@ -593,7 +595,14 @@ for _ in $(seq 1 60); do
 done
 [ "$(jq -r '[.data.groups[].rules[] | select(.health == "ok" and (.lastEvaluation | startswith("0001") | not)) | .name] | sort | join(" ")' "$TMP/rules") " = "$want_rules" ] ||
   fail "not every alert rule is loaded and evaluated ($want_rules): $(jq -c '[.data.groups[].rules[] | {name, health, lastEvaluation, lastError}]' "$TMP/rules" | head -c 600)"
-[ "$(jq '[.data.groups[].rules[] | select(.state != "inactive")] | length' "$TMP/rules")" = 0 ] ||
+active() { jq '[.data.groups[].rules[] | select(.state != "inactive")] | length' "$TMP/rules"; }
+deadline=$((SECONDS + 45))
+until [ "$(active)" = 0 ] || [ "$SECONDS" -ge "$deadline" ] ||
+  [ "$(jq '[.data.groups[].rules[] | select(.state == "firing")] | length' "$TMP/rules")" != 0 ]; do
+  sleep 1
+  prom_rules >"$TMP/rules"
+done
+[ "$(active)" = 0 ] ||
   fail "alerts are active: $(jq -c '[.data.groups[].rules[] | select(.state != "inactive") | {name, state, alerts}]' "$TMP/rules" | head -c 600)"
 # The certificate rules compare two series that both arrive.
 [ "$(promq 'vramgate_cert_expiry_seconds{service="litellm"} - vramgate_cert_warning_seconds{service="litellm"}' | jq length)" = 1 ] ||
