@@ -1,6 +1,6 @@
 # VRAM pressure
 
-**Trigger.** The VRAM-pressure alert: reserved VRAM above 95 % of the budget for 10 minutes (`vramgate_vram_bytes{kind="reserved",model=""}` against `kind="budget"`, *M6, in progress*). Or clients get `503` with `does not fit in the VRAM budget` (`<id> needs N MiB, at most M MiB can be freed`), or loads keep evicting each other.
+**Trigger.** `VramgateVRAMPressure`: reserved VRAM above 95 % of the budget (`vramgate_vram_bytes{kind="reserved",model=""}` against `kind="budget"`) while requests wait in a queue (`vramgate_queue_depth` above 0), for 10 minutes. A full budget without waiting requests does not alert: that is how on-demand models work. Or clients get `503` with `does not fit in the VRAM budget` (`<id> needs N MiB, at most M MiB can be freed`), or loads keep evicting each other.
 
 **What it means.** The scheduler packs models into the budget (GPU total minus `--vram-margin-mib`, 512 MiB, unless `VRAMGATE_VRAM_BUDGET_MIB` sets it). A full budget with on-demand models is normal: an idle on-demand model is put to sleep or unloaded when another needs room. It is a problem when pinned models leave too little room for the rest, when requests fail because a model can never fit, or when two busy models keep evicting each other (every request pays a cold load). Each reservation is `max(vram_estimate_mib, learned)`; the learned figure is measured after each load ([design §4.5](../design/2026-12-17-vramgate-design.md#45-scheduler)).
 

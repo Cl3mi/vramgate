@@ -1,6 +1,6 @@
 # Model failed, breaker open
 
-**Trigger.** The model-failed alert (`vramgate_model_state{state="failed"} == 1`, *M6, in progress*); the orchestrator answers `503` with `"code":"model_unavailable"`, `model failed to load: <id>: <reason>` and `Retry-After: 30`, which LiteLLM relays to clients in its own error format; `models status` shows `PHASE failed` with a `REASON`.
+**Trigger.** `VramgateModelFailed` (`vramgate_model_state{state="failed"} == 1`); the orchestrator answers `503` with `"code":"model_unavailable"`, `model failed to load: <id>: <reason>` and `Retry-After: 30`, which LiteLLM relays to clients in its own error format; `models status` shows `PHASE failed` with a `REASON`.
 
 **How the breaker works** ([`internal/scheduler/core.go`](../../internal/scheduler/core.go)). Each failed load and each crash of a loaded runtime counts. A pinned model reloads after 5 s, then 10 s. At the third failure without five minutes of `ready` in between, the model goes to `failed`: its reservation is released and requests are refused for 5 minutes. Then it tries once more, a pinned model at once and an on-demand model at its next request; one more failure opens the breaker again for 5 minutes. A failed unload also shows as `failed` (`unload failed: …`) and is retried every 10 seconds. `models activate` resets the breaker, and so does a restart of the orchestrator (failures are not saved). Health does not change for a failed model.
 

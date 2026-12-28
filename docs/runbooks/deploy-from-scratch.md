@@ -16,21 +16,24 @@ Before the setup, `clock` (without `--online`), `ca`, `certificates` and `gatewa
 
 ## Fix: set up the stack
 
-**1. Accounts and directories.** Two system accounts without a login; the operator joins the `vramgate` group (log in again afterwards).
+**1. Accounts and directories.** Two system accounts without a login; the uids of Caddy, LiteLLM and the socket proxy (64180-64182 by default) reserved with accounts of their own, or left free (`getent passwd 64180 64181 64182` prints nothing); the operator joins the `vramgate` group (log in again afterwards). Prometheus' storage lies outside the data directory.
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca
+for a in caddy:64180 litellm:64181 docker-proxy:64182; do
+  sudo groupadd --system --gid "${a#*:}" "vramgate-${a%%:*}"
+  sudo useradd --system --uid "${a#*:}" --gid "${a#*:}" --no-create-home --shell /usr/sbin/nologin "vramgate-${a%%:*}"
+done
 sudo usermod -aG vramgate "$USER"
 sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
 sudo install -d -o vramgate-ca -g vramgate -m 0750 /srv/vramgate/pki
 sudo install -d -o vramgate-ca -g vramgate-ca -m 0700 /srv/vramgate-ca-root
-sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm \
+  /srv/vramgate/certs/prometheus /srv/vramgate-prometheus
 sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 echo "d /run/vramgate 0750 vramgate vramgate -" | sudo tee /etc/tmpfiles.d/vramgate.conf
 ```
-
-*(M6, in progress)* Prometheus gets its own certificate directory: `sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs/prometheus`.
 
 **2. Image, settings, secrets, TLS.**
 
@@ -39,16 +42,17 @@ echo "d /run/vramgate 0750 vramgate vramgate -" | sudo tee /etc/tmpfiles.d/vramg
 make image
 # deploy/compose/
 cp .env.example .env
-# Set VRAMGATE_DATA, VRAMGATE_CA_ROOT, VRAMGATE_UID/GID (id -u vramgate; id -g vramgate),
-# VRAMGATE_CA_UID/GID (id -u vramgate-ca; id -g vramgate-ca), DOCKER_GID (stat -c %g /var/run/docker.sock),
-# VRAMGATE_CATALOG and LITELLM_CONFIG (the prod pair by default).
+# Set VRAMGATE_DATA, VRAMGATE_CA_ROOT, VRAMGATE_PROMETHEUS_DATA (/srv/vramgate-prometheus),
+# VRAMGATE_UID/GID (id -u vramgate; id -g vramgate), VRAMGATE_CA_UID/GID (id -u vramgate-ca; id -g vramgate-ca),
+# DOCKER_GID (stat -c %g /var/run/docker.sock), VRAMGATE_CATALOG and LITELLM_CONFIG (the prod pair by default);
+# VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID only if 64180-64182 are taken.
 ./init-secrets.sh
 install -d -m 0700 tls
 install -m 0644 /path/to/fullchain.pem tls/cert.pem
 install -m 0644 /path/to/key.pem tls/key.pem        # or ./gen-dev-cert.sh for a test host
 ```
 
-`init-secrets.sh` runs `check-ca-settings.sh` once `.env` sets `VRAMGATE_CA_ROOT`, and refuses to write anything if the root key directory lies in the data directory or the `ca` account shares the orchestrator's uid or gid. *(M6, in progress)* It also writes `grafana_admin_password`.
+`init-secrets.sh` writes the LiteLLM master key, the Postgres password, both CA passphrases and `grafana_admin_password`. It runs `check-ca-settings.sh` once `.env` sets `VRAMGATE_CA_ROOT`, and refuses to write anything if the root key directory or Prometheus' storage lies in the data directory, the `ca` account shares the orchestrator's uid or gid, or an account of Caddy, LiteLLM or the socket proxy is another's or a login of this host.
 
 If `10.231.88.0/24` is taken on this host, set `VRAMGATE_EDGE_SUBNET` and `VRAMGATE_EDGE_IP` together.
 
@@ -104,6 +108,8 @@ docker compose --profile tools run --rm ca status --pki-dir=/srv/vramgate/pki --
 # repository root
 ./bin/vramgate health                               # status: ok, exit 0
 ./bin/vramgate models status                        # pinned models ready; aliases as in the catalog
+# from an admin machine: ssh -N -L 13000:127.0.0.1:13000 gpu-host, then http://localhost:13000
+#   (user admin, secrets/grafana_admin_password): the vramgate dashboard, no firing alerts
 sudo ./bin/vramgate doctor --catalog catalog/prod.yaml --store /srv/vramgate/models \
   --pki-dir /srv/vramgate/pki --mtls-certs-dir /srv/vramgate/certs   # exit 0
 ```

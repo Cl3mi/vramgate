@@ -1,6 +1,6 @@
 # Runtime restart loop
 
-**Trigger.** The restart-loop alert: more than 3 runtime restarts of a model in 15 minutes (`vramgate_runtime_restarts_total{model}`, *M6, in progress*). Or `runtime exited` / `wake failed: …` as the `REASON` in `models status`, and `runtime crashed` in the log.
+**Trigger.** `VramgateRuntimeRestartLoop`: a model's runtime lost twice or more within an hour (`increase(vramgate_runtime_restarts_total[1h]) >= 2`). Three failures within 5 minutes open the circuit breaker instead, and `VramgateModelFailed` fires ([model failed](model-failed.md)); this alert catches a runtime that keeps getting lost more slowly than that. Or `runtime exited` / `wake failed: …` as the `REASON` in `models status`, and `runtime crashed` in the log.
 
 **What counts.** `vramgate_runtime_restarts_total` counts runtimes lost while loaded: a runtime the reconciler finds gone or stopped (it checks every 10 s, `--reconcile-interval`), and a vLLM model that failed to wake. A load that never got ready is not a restart; that is [model failed](model-failed.md). Each loss also counts toward the circuit breaker: at the third failure without five minutes of `ready` in between, the model goes to `failed` for 5 minutes.
 

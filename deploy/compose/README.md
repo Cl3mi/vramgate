@@ -402,6 +402,8 @@ Prometheus and Grafana are new services, and Caddy, LiteLLM and the socket proxy
 3. `./init-secrets.sh` again: it keeps the existing secrets, adds `grafana_admin_password` and checks the accounts (`check-ca-settings.sh`).
 4. The uids 64180-64182 free on the host, or reserved with system accounts (Setup step 1), or other values in `.env`.
 
+`up` creates the new `vramgate-grafana` network and recreates the edge network, whose driver options changed (no masquerading), with Caddy and its sidecar (Compose 5.8.1, checked with a throwaway project).
+
 The orchestrator issues Prometheus' leaf when it restarts with the new `--mtls-issue`.
 
 ## Upgrading from M4

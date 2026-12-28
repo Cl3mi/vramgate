@@ -63,17 +63,21 @@ docker compose up -d --wait
 
 M5 added mTLS and the CA. Follow the deploy README's [Upgrading from M4](../../deploy/compose/README.md#upgrading-from-m4) in order. In short: `./bin/vramgate models deactivate --all` and `docker compose down` first (the orchestrator must not run while the root key is created, and `down` lets the next `up` create the edge network with its fixed subnet); then the `vramgate-ca` account and the directories `pki/`, `certs/`, `certs/caddy`, `certs/litellm` and the root key directory; `VRAMGATE_CA_ROOT`, `VRAMGATE_CA_UID` and `VRAMGATE_CA_GID` in `.env`; `./init-secrets.sh`; the CA, with the root key and its passphrase moved off the machine; a re-rendered custom `LITELLM_CONFIG` (its `api_base` must be `http://127.0.0.1:18090/v1`, the sidecar); `docker compose up -d --wait`.
 
-### From M5 *(M6, in progress)*
+### From M5
 
-M6 adds Prometheus and Grafana. Before `docker compose up -d --wait`:
+M6 adds Prometheus and Grafana, and runs Caddy, LiteLLM and the socket proxy as accounts of their own (uids 64180-64182 by default; they own no files, so nothing changes hands). Follow the deploy README's [Upgrading from M5](../../deploy/compose/README.md#upgrading-from-m5); before `docker compose up -d --wait`:
 
 ```bash
-sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs/prometheus
+# Prometheus' certificate directory (in the data directory) and its storage (outside it)
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs/prometheus /srv/vramgate-prometheus
+# the service uids: reserve them (deploy README, Setup step 1), or check they are free
+getent passwd 64180 64181 64182; getent group 64180 64181 64182
 # deploy/compose/
-./init-secrets.sh            # adds grafana_admin_password
+echo 'VRAMGATE_PROMETHEUS_DATA=/srv/vramgate-prometheus' >> .env   # and VRAMGATE_GRAFANA_PORT if 13000 is taken
+./init-secrets.sh            # adds grafana_admin_password; checks the accounts and the storage (check-ca-settings.sh)
 ```
 
-Compose refuses to start a service whose bind-mount source is missing, so the directory comes first. Grafana's listener is `127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}`.
+Compose refuses to start a service whose bind-mount source is missing, so the directories come first. Grafana's listener is `127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}`. `up` creates the new `vramgate-grafana` network and recreates the edge network with its new driver option (no masquerading), with Caddy and its sidecar; checked with Compose 5.8.1 and a throwaway project. Runtimes keep running and are adopted.
 
 ## Verify
 

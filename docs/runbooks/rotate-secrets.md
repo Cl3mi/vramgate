@@ -64,7 +64,7 @@ docker compose up -d --force-recreate postgres litellm
 
 **Verify:** `docker compose ps` shows LiteLLM healthy, and a request through the edge with a key succeeds (LiteLLM checks keys in the database). **Roll back:** the same steps with the old value from the backup.
 
-## Grafana admin password *(M6, in progress)*
+## Grafana admin password
 
 Grafana uses `GF_SECURITY_ADMIN_PASSWORD__FILE` (the secret `grafana_admin_password`) only when it creates the admin user, on its first start with an empty `/var/lib/grafana` volume. Changing the file later changes nothing by itself.
 

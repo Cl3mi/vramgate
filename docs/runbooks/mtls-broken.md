@@ -2,9 +2,9 @@
 
 **Trigger.** One of:
 
-- the certificate-expiry alert: a leaf with less than 48 hours left (`vramgate_cert_expiry_seconds{service}`, *M6, in progress*);
+- `VramgateCertificateExpiring`: a leaf with less time left than where health turns `degraded` (48 hours; a quarter of the lifetime for leaves of 6 days or less), so its renewal is overdue;
+- `VramgateDown` (Prometheus cannot scrape the orchestrator) or `VramgateNotReady` (health `failing`), each for 2 minutes;
 - `vramgate health` (or the cron mail) reports a certificate reason or permissive mode ([reasons](README.md#alerts-and-health-reasons));
-- the orchestrator is not ready, or Prometheus cannot scrape it;
 - the edge answers `502 upstream unavailable`, or `docker compose ps` shows a sidecar, Caddy or LiteLLM `unhealthy`.
 
 **How it normally works.** The orchestrator issues every leaf at its start and renews each at two thirds of its lifetime (7 days, so every 4.7 days), into `/srv/vramgate/certs/<service>/`. A failed issue is retried every minute. The sidecars look for a new `current` every 10 seconds and use it for the next handshake. Leaves are backdated 5 minutes against clock skew. Health is `degraded` from 48 hours before a leaf expires and `failing` once one has expired or could not be issued at all ([deploy README, mTLS](../../deploy/compose/README.md#mtls)).
@@ -90,7 +90,7 @@ docker compose logs --tail 50 vramgate
 
 At start it loads the CA before it binds anything: a wrong `ca_passphrase`, a missing `pki/` or an expired intermediate stops it with that error, and Compose restarts it in a loop. A missing bind-mount source (`/run/vramgate` after a reboot, a `certs/` directory) keeps the container from being created: see [host reboot](host-reboot.md).
 
-If the orchestrator is healthy but Prometheus cannot scrape it *(M6, in progress)*, check Prometheus's own leaf: `certs/prometheus/` must exist, belong to `vramgate`, and be in `--mtls-issue` (`compose.yaml`).
+If the orchestrator is healthy but Prometheus cannot scrape it (`VramgateDown`), check Prometheus' own leaf: `certs/prometheus/` must exist, belong to `vramgate`, and be in `--mtls-issue` (`compose.yaml`). The targets page in Grafana's Explore view (or `up{job="vramgate"}`) and `docker compose logs prometheus` show the scrape error. A single failed scrape right at a rotation of Prometheus' leaf is expected (it reads the certificate and the key one after the other); `VramgateDown` needs 2 minutes of failures.
 
 ### Permissive mode: the escape hatch
 
@@ -128,7 +128,7 @@ Use it only to find out which client lacks a valid certificate. In permissive mo
 docker compose ps              # every service healthy
 ```
 
-Then one request through the edge with a key. With metrics, `vramgate_cert_expiry_seconds` is above 172800 for every service and the alert clears.
+Then one request through the edge with a key. With metrics, `vramgate_cert_expiry_seconds` is above `vramgate_cert_warning_seconds` for every service and the alert clears.
 
 ## Roll back
 

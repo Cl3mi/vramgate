@@ -8,12 +8,13 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | [Upgrade](upgrade.md) | a new vramgate version, or a stack from M4 or M5 |
 | [Add a model](add-a-model.md) | a model the catalog does not have yet |
 | [Swap a model](swap-a-model.md) | an alias should serve another model |
-| [Model failed, breaker open](model-failed.md) | model-failed alert; `503 model_unavailable`; `failed` in `models status` |
-| [Certificate expiry, mTLS broken](mtls-broken.md) | certificate-expiry alert; orchestrator not ready; health reasons about certificates or permissive mode; edge `502` |
-| [Renew the intermediate CA](renew-intermediate-ca.md) | `intermediate CA expires in N days`; `ca status` exits 1 |
+| [Model failed, breaker open](model-failed.md) | `VramgateModelFailed`; `503 model_unavailable`; `failed` in `models status` |
+| [Certificate expiry, mTLS broken](mtls-broken.md) | `VramgateCertificateExpiring`, `VramgateDown`, `VramgateNotReady`; health reasons about certificates or permissive mode; edge `502` |
+| [Renew the intermediate CA](renew-intermediate-ca.md) | `VramgateIntermediateCAExpiring`; `intermediate CA expires in N days`; `ca status` exits 1 |
 | [Rotate secrets](rotate-secrets.md) | a leaked or due secret: master key, Postgres password, Grafana admin, CA passphrases, TLS certificate |
-| [VRAM pressure](vram-pressure.md) | VRAM-pressure alert; `503` "does not fit in the VRAM budget" |
-| [Runtime restart loop](runtime-restart-loop.md) | restart-loop alert; `runtime exited` in `models status` |
+| [VRAM pressure](vram-pressure.md) | `VramgateVRAMPressure`; `503` "does not fit in the VRAM budget" |
+| [Runtime restart loop](runtime-restart-loop.md) | `VramgateRuntimeRestartLoop`; `runtime exited` in `models status` |
+| [Remove old weights](add-a-model.md#roll-back) | a disk filling with revisions the catalog no longer pins (`vramgate models gc`) |
 | [Restore after a host reboot](host-reboot.md) | the host restarted |
 | [Create and revoke API keys](api-keys.md) | a new team or app; a leaked or unused key |
 
@@ -39,15 +40,17 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 
 ## Alerts and health reasons
 
-The alert rules (`deploy/compose/prometheus/rules.yml`) are *(M6, in progress)*. They fire in Prometheus and show in Grafana; there is no Alertmanager, so nothing sends them. Until something does, run `vramgate health` from cron as the deploy README's [mTLS section](../../deploy/compose/README.md#mtls) shows.
+The alert rules are in [`deploy/compose/prometheus/rules.yml`](../../deploy/compose/prometheus/rules.yml); each one's `runbook_url` annotation links the runbook below. They fire in Prometheus and show in Grafana; there is no Alertmanager, so nothing sends them. Until something does, run `vramgate health` from cron as the deploy README's [mTLS section](../../deploy/compose/README.md#mtls) shows.
 
-| Alert (M6 plan) | Runbook |
-|---|---|
-| A certificate has less than 48 h left (`vramgate_cert_expiry_seconds`) | [mtls-broken](mtls-broken.md) |
-| A model is `failed` (`vramgate_model_state{state="failed"}`) | [model-failed](model-failed.md) |
-| VRAM reserved above 95 % of the budget for 10 min (`vramgate_vram_bytes`) | [vram-pressure](vram-pressure.md) |
-| More than 3 runtime restarts in 15 min (`vramgate_runtime_restarts_total`) | [runtime-restart-loop](runtime-restart-loop.md) |
-| Orchestrator not ready, or the scrape down, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
+| Alert | Fires when | Runbook |
+|---|---|---|
+| `VramgateCertificateExpiring` | a leaf has less left than where health turns `degraded` (`vramgate_cert_expiry_seconds < vramgate_cert_warning_seconds`: 48 h, or a quarter of a leaf lifetime of 6 days or less) | [mtls-broken](mtls-broken.md) |
+| `VramgateIntermediateCAExpiring` | the intermediate CA has less than 30 days left | [renew-intermediate-ca](renew-intermediate-ca.md) |
+| `VramgateModelFailed` | a model is `failed` (`vramgate_model_state{state="failed"}`) | [model-failed](model-failed.md) |
+| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget while requests wait (`vramgate_queue_depth`), for 10 min | [vram-pressure](vram-pressure.md) |
+| `VramgateRuntimeRestartLoop` | a model's runtime lost twice or more in an hour (`vramgate_runtime_restarts_total`) | [runtime-restart-loop](runtime-restart-loop.md) |
+| `VramgateDown` | Prometheus cannot scrape the orchestrator, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
+| `VramgateNotReady` | health `failing`, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
 
 `vramgate health` (and `/readyz`, and `vramgate_health_status`) reports these reasons. `degraded` exits 1, `failing` exits 2 and makes `/readyz` answer `503`.
 
