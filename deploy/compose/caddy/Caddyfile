@@ -183,8 +183,8 @@
 
 # Grafana: plain HTTP on a port that compose publishes on 127.0.0.1 only
 # (an SSH tunnel, as for the admin listener); Grafana checks its own login.
-# It is on the control network (grafana:3000), which Caddy's namespace
-# reaches. Headers for a browser UI rather than security_headers: a
+# It is on the grafana network (grafana:3000), which Caddy's namespace
+# shares with Grafana and Prometheus only. Headers for a browser UI rather than security_headers: a
 # no-referrer policy makes browsers send "Origin: null" on Grafana's own
 # POST requests, which its CSRF check refuses; HSTS means nothing on plain
 # HTTP, and Grafana sets its own caching of its hashed assets.

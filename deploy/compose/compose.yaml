@@ -17,8 +17,13 @@
 #
 # Prometheus scrapes the orchestrator's /metrics over mTLS as the identity
 # prometheus and evaluates the alert rules; Grafana shows its dashboard
-# through Caddy's loopback-only listener. Both are on the control network
-# only, without internet access.
+# through Caddy's loopback-only listener. Prometheus is on the control
+# network (for the scrape) and on the grafana network, Grafana on the
+# grafana network only (with Prometheus and Caddy's namespace); neither has
+# internet access. The edge network does not masquerade, and Caddy's
+# namespace has no DNS server for public names, so Caddy, which sees
+# requests in plaintext, cannot connect out either (README.md, Residual
+# risks).
 #
 # Every service runs as a non-root user on a read-only root filesystem with
 # all capabilities dropped (checked by compose_test.go). Bind mounts use the
@@ -90,6 +95,10 @@ services:
       - sidecar
       - --certs=/certs
       - --client=127.0.0.1:14000=litellm:4443:litellm
+    # Public names do not resolve in this namespace (Caddy's too): Docker's
+    # embedded DNS still answers for the stack's containers and forwards
+    # every other name to this namespace's loopback, where nothing listens.
+    dns: ["127.0.0.1"]
     ports:
       - "${VRAMGATE_HTTPS_PORT:-443}:8443"
       # The admin listener (LiteLLM key API): host loopback only.
@@ -100,6 +109,8 @@ services:
       edge:
         ipv4_address: ${VRAMGATE_EDGE_IP:-10.231.88.10}
       control: {}
+      # Grafana's network: Caddy's :13000 site reaches grafana:3000.
+      grafana: {}
     volumes:
       # Only its own directory, written by vramgate (it must exist before the
       # first start: README.md, Setup).
@@ -319,7 +330,8 @@ services:
       # copy. Outside the data directory, so the orchestrator does not mount
       # the TSDB, nor walk it in its root-key scan.
       - {type: bind, source: "${VRAMGATE_PROMETHEUS_DATA:?set VRAMGATE_PROMETHEUS_DATA in .env}", target: /prometheus, bind: {create_host_path: false}}
-    networks: [control]
+    # control for the scrape, grafana for Grafana's queries.
+    networks: [control, grafana]
     healthcheck:
       test: ["CMD", "/bin/promtool", "check", "ready", "--url=http://127.0.0.1:9090"]
       interval: 10s
@@ -334,7 +346,9 @@ services:
   # Dashboards (grafana/): the Prometheus datasource and the vramgate
   # dashboard are provisioned from files. Reached only through Caddy's
   # listener on the host's loopback (:13000); its own port is not
-  # published. Grafana -> Prometheus is plain HTTP on the control network.
+  # published. Grafana -> Prometheus is plain HTTP on the grafana network,
+  # which only Prometheus and Caddy's namespace share: the control network
+  # does not reach Grafana's login.
   grafana:
     image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     restart: unless-stopped
@@ -386,7 +400,7 @@ services:
       # A new named volume takes the image's ownership (uid 472).
       - grafana-data:/var/lib/grafana
     secrets: [grafana_admin_password]
-    networks: [control]
+    networks: [grafana]
     healthcheck:
       test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 10s
@@ -499,6 +513,12 @@ networks:
     ipam:
       config:
         - subnet: ${VRAMGATE_EDGE_SUBNET:-10.231.88.0/24}
+    # Not internal (Docker publishes no ports from internal networks), but
+    # without masquerading: published ports work (Docker translates the
+    # destination), while a connection out leaves with the private source
+    # address and gets no answer.
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
   control:
     name: vramgate-control
     internal: true
@@ -507,6 +527,9 @@ networks:
     internal: true
   docker-api:
     name: vramgate-docker-api
+    internal: true
+  grafana:
+    name: vramgate-grafana
     internal: true
   egress:
     name: vramgate-egress

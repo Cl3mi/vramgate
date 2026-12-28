@@ -20,5 +20,7 @@ networks:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-control
   docker-api:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-docker-api
+  grafana:
+    name: vramgate-test-${VRAMGATE_TEST_ID:?}-grafana
   egress:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-egress

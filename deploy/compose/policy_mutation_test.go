@@ -49,6 +49,8 @@ func TestServicePolicyRejects(t *testing.T) {
 		{"docker socket elsewhere", set("litellm", "volumes", []any{"/var/run/docker.sock:/var/run/docker.sock:ro"}), "litellm: volume"},
 		{"docker socket writable", set("docker-proxy", "volumes", []any{"/var/run/docker.sock:/var/run/docker.sock"}), "docker-proxy: volume"},
 		{"group_add elsewhere", set("litellm", "group_add", []any{"967"}), "litellm: group_add"},
+		{"caddy-sidecar with a public DNS server", set("caddy-sidecar", "dns", []any{"1.1.1.1"}), "caddy-sidecar: dns"},
+		{"dns elsewhere", set("vramgate", "dns", []any{"127.0.0.1"}), "vramgate: dns"},
 		{"ca in the docker group", set("ca", "group_add", []any{"${DOCKER_GID:?set DOCKER_GID in .env}"}), "ca: group_add"},
 		{"root user", set("postgres", "user", "0:0"), "postgres: user"},
 		{"user without a group", set("postgres", "user", "70"), "postgres: user"},

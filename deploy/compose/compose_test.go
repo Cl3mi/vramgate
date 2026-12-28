@@ -57,9 +57,10 @@ func (n *networks) UnmarshalYAML(v *yaml.Node) error {
 }
 
 type network struct {
-	Name     string `yaml:"name"`
-	Internal bool   `yaml:"internal"`
-	IPAM     struct {
+	Name       string            `yaml:"name"`
+	Internal   bool              `yaml:"internal"`
+	DriverOpts map[string]string `yaml:"driver_opts"`
+	IPAM       struct {
 		Config []struct {
 			Subnet string `yaml:"subnet"`
 		} `yaml:"config"`
@@ -135,7 +136,10 @@ var exceptions = map[string]map[string]any{
 	"docker-proxy": {
 		"group_add": []any{"${DOCKER_GID:?set DOCKER_GID in .env}"},
 	},
-	"caddy":   {"network_mode": "service:caddy-sidecar"},
+	"caddy": {"network_mode": "service:caddy-sidecar"},
+	// No DNS server for public names in Caddy's namespace (the embedded DNS
+	// forwards them to its loopback, where nothing listens).
+	"caddy-sidecar": {"dns": []any{"127.0.0.1"}},
 	"litellm": {"network_mode": "service:litellm-sidecar"},
 	// The orchestrator's group, which the pki files get.
 	"ca": {"network_mode": "none", "group_add": []any{vramgateGID}},
@@ -298,6 +302,7 @@ func TestNetworks(t *testing.T) {
 		"runtime":    {Name: "${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}", Internal: true},
 		"docker-api": {Name: "vramgate-docker-api", Internal: true},
 		"egress":     {Name: "vramgate-egress"},
+		"grafana":    {Name: "vramgate-grafana", Internal: true},
 	}
 	if got := slices.Sorted(maps.Keys(f.Networks)); !slices.Equal(got, slices.Sorted(maps.Keys(want))) {
 		t.Errorf("networks %v, want %v", got, slices.Sorted(maps.Keys(want)))
@@ -310,12 +315,21 @@ func TestNetworks(t *testing.T) {
 		if sub := got.subnet(); (name == "edge") != (sub != "") || (name == "edge" && sub != edgeSubnet) {
 			t.Errorf("network %s: subnet %q (only edge has one: %s)", name, sub, edgeSubnet)
 		}
+		// The edge network publishes ports but does not masquerade: nothing
+		// in Caddy's namespace connects out.
+		wantOpts := map[string]string(nil)
+		if name == "edge" {
+			wantOpts = map[string]string{"com.docker.network.bridge.enable_ip_masquerade": "false"}
+		}
+		if !maps.Equal(got.DriverOpts, wantOpts) {
+			t.Errorf("network %s: driver_opts %v, want %v", name, got.DriverOpts, wantOpts)
+		}
 	}
 	// Caddy and LiteLLM share the network namespace of their sidecars, the
 	// ca tool has none (network_mode, checked by the policy and below).
 	members := map[string][]string{
 		"caddy":           nil,
-		"caddy-sidecar":   {"control", "edge"},
+		"caddy-sidecar":   {"control", "edge", "grafana"},
 		"litellm":         nil,
 		"litellm-sidecar": {"control"},
 		"postgres":        {"control"},
@@ -323,9 +337,11 @@ func TestNetworks(t *testing.T) {
 		"docker-proxy":    {"docker-api"},
 		"pull":            {"egress"},
 		"ca":              nil,
-		// Internal only: Grafana has no way out (it phones home by default).
-		"prometheus": {"control"},
-		"grafana":    {"control"},
+		// Internal only: Grafana has no way out (it phones home by default),
+		// and the control network does not reach it: its network has only
+		// Prometheus and Caddy's namespace.
+		"prometheus": {"control", "grafana"},
+		"grafana":    {"grafana"},
 	}
 	if got := slices.Sorted(maps.Keys(f.Services)); !slices.Equal(got, slices.Sorted(maps.Keys(members))) {
 		t.Fatalf("services %v, want %v", got, slices.Sorted(maps.Keys(members)))

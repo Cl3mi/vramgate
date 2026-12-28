@@ -54,7 +54,7 @@ for f in state.json pki certs; do
     exit 1
   fi
 done
-for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api vramgate-egress; do
+for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api vramgate-egress vramgate-grafana; do
   if docker network inspect "$net" >/dev/null 2>&1; then
     echo "network $net exists: a vramgate stack is deployed on this host; stop it first" >&2
     exit 1

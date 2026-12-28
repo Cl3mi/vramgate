@@ -138,6 +138,8 @@ flowchart LR
         pg[("Postgres<br/>keys · spend logs")]
         vg["vramgate serve<br/>mTLS · CA · issues leaves"]
         prom["Prometheus<br/>scrape · alert rules"]
+    end
+    subgraph grafananet["grafana (internal)"]
         graf["Grafana<br/>dashboard"]
     end
     subgraph runtime["runtime (internal)"]
@@ -158,7 +160,7 @@ flowchart LR
     vg --> sp --> docker["Docker Engine"]
 ```
 
-The hops behind the edge are mutual TLS: Caddy and LiteLLM each get a `vramgate sidecar` in their network namespace and speak plain HTTP only on their own loopback, and the orchestrator serves its API with mTLS itself: the data API to LiteLLM only, `/metrics` to Prometheus only ([design §6.2](docs/design/2026-12-17-vramgate-design.md#62-mtls-between-components)). Grafana is reached through Caddy on the host's loopback, like LiteLLM's admin API.
+The hops behind the edge are mutual TLS: Caddy and LiteLLM each get a `vramgate sidecar` in their network namespace and speak plain HTTP only on their own loopback, and the orchestrator serves its API with mTLS itself: the data API to LiteLLM only, `/metrics` to Prometheus only ([design §6.2](docs/design/2026-12-17-vramgate-design.md#62-mtls-between-components)). Grafana is reached through Caddy on the host's loopback, like LiteLLM's admin API, on a network of its own that only Prometheus and Caddy share. The edge network does not masquerade and Caddy's namespace resolves no public names, so Caddy cannot connect out either.
 
 ### How a request is served
 

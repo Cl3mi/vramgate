@@ -95,7 +95,8 @@ cleanup() {
     "$TMP/vramgate" models deactivate --all --timeout 60s --admin-socket "$VRAMGATE_RUN/admin.sock" >/dev/null 2>&1 || true
   fi
   docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" | xargs -r docker rm -f >/dev/null || true
-  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  # --profile tools: also the egress network, created for the positive control.
+  compose --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
   docker rm -fv "$REGISTRY" >/dev/null 2>&1 || true
   if [ -n "$FAKE" ]; then
     docker image rm "$FAKE" ${digest:+"${FAKE%:*}@$digest"} >/dev/null 2>&1 || true
@@ -404,24 +405,29 @@ if compose exec -T litellm python3 -c "import urllib.request; urllib.request.url
   fail "litellm reached 1.1.1.1"
 fi
 
-check "egress: no internal component reaches the internet (TCP to 1.1.1.1:443, DNS of a public name)"
-# The positive control first: the same probe on a network that is not
-# internal (the edge network) connects, if this host has internet access.
+check "egress: nothing but pull reaches the internet (TCP to 1.1.1.1:443, DNS of a public name)"
+# The positive control first: the same probe on the egress network (pull's,
+# created for this without starting pull) connects, if this host has
+# internet access.
 egress='nc -z -w 5 1.1.1.1 443 && echo tcp; nslookup huggingface.co >/dev/null 2>&1 && echo dns; true'
-got=$(docker run --rm --network "vramgate-test-$RUN_ID-edge" --user 65534:65534 --read-only --cap-drop ALL \
+compose --profile tools create pull >/dev/null 2>&1 || fail "could not create the pull service (for its egress network)"
+got=$(docker run --rm --network "vramgate-test-$RUN_ID-egress" --user 65534:65534 --read-only --cap-drop ALL \
   --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c "$egress" | xargs)
+compose --profile tools rm -f pull >/dev/null 2>&1 || true
 if [ "$got" = "tcp dns" ]; then
-  echo "positive control: the probe on the edge network reaches 1.1.1.1:443 and resolves huggingface.co"
+  echo "positive control: the probe on the egress network reaches 1.1.1.1:443 and resolves huggingface.co"
 elif [ -n "${CI:-}" ] || [ "${ONLINE:-}" = 1 ]; then
   # CI runners and ONLINE=1 hosts have internet access: without it the
   # blocks below would pass for the wrong reason.
-  fail "positive control: the probe on the edge network got '$got', not 'tcp dns' (CI or ONLINE=1 is set)"
+  fail "positive control: the probe on the egress network got '$got', not 'tcp dns' (CI or ONLINE=1 is set)"
 else
-  echo "NOTE: the probe on the edge network got '$got', not 'tcp dns': this host has no internet access, so the blocks below are not shown against a reachable target (ONLINE=1 makes this a failure)"
+  echo "NOTE: the probe on the egress network got '$got', not 'tcp dns': this host has no internet access, so the blocks below are not shown against a reachable target (ONLINE=1 makes this a failure)"
 fi
 # In each component's network namespace (a probe shares it: vramgate and the
-# runtime are distroless).
-for svc in litellm postgres vramgate prometheus grafana runtime; do
+# runtime are distroless). The caddy sidecar's is Caddy's: on the edge
+# network, which publishes ports but does not masquerade, without a DNS
+# server for public names.
+for svc in litellm postgres vramgate prometheus grafana caddy-sidecar runtime; do
   cid=$RUNTIME_CID
   [ "$svc" = runtime ] || cid=$(compose ps -q "$svc")
   got=$(probe "$cid" "$egress" | xargs)
@@ -491,6 +497,11 @@ done
 for port in 8443 4001; do
   [ "$(TLSPROBE_NET=edge tlsprobe tcp "$VRAMGATE_EDGE_IP" "$port")" = open ] || fail "$VRAMGATE_EDGE_IP:$port is not open on the edge network"
 done
+# Grafana is on its own network (with Prometheus and Caddy's namespace):
+# the control network does not reach its login.
+got=$(tlsprobe tcp grafana 3000)
+[[ $got == error:* ]] || fail "grafana:3000 is reachable from the control network: $got"
+[ "$(TLSPROBE_NET=grafana tlsprobe tcp grafana 3000)" = open ] || fail "grafana:3000 is not reachable on its own network (the positive control)"
 curl -fsS --max-time 30 -o /dev/null "$ADMIN/v1/models" -H "Authorization: Bearer $KEY" || fail "the published admin port does not answer"
 expect 200 "$(edge GET /v1/models "$KEY")" "the published HTTPS port"
 
