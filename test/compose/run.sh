@@ -15,6 +15,9 @@
 # command; compose.test.yaml only takes its GPU away. Everything it starts is removed on exit, also on
 # failure.
 #
+# ONLINE=1 (or CI set) makes the egress positive control a failure on a host
+# without internet access, instead of a note.
+#
 # Every run has its own id: the compose project, the networks, the runtime
 # label, the image tags, the registry and the published ports (free ports on
 # 127.0.0.1) are its own, so runs can overlap each other and a deployed stack.
@@ -409,8 +412,12 @@ got=$(docker run --rm --network "vramgate-test-$RUN_ID-edge" --user 65534:65534 
   --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c "$egress" | xargs)
 if [ "$got" = "tcp dns" ]; then
   echo "positive control: the probe on the edge network reaches 1.1.1.1:443 and resolves huggingface.co"
+elif [ -n "${CI:-}" ] || [ "${ONLINE:-}" = 1 ]; then
+  # CI runners and ONLINE=1 hosts have internet access: without it the
+  # blocks below would pass for the wrong reason.
+  fail "positive control: the probe on the edge network got '$got', not 'tcp dns' (CI or ONLINE=1 is set)"
 else
-  echo "NOTE: the probe on the edge network got '$got', not 'tcp dns': this host has no internet access, so the blocks below are not shown against a reachable target"
+  echo "NOTE: the probe on the edge network got '$got', not 'tcp dns': this host has no internet access, so the blocks below are not shown against a reachable target (ONLINE=1 makes this a failure)"
 fi
 # In each component's network namespace (a probe shares it: vramgate and the
 # runtime are distroless).
@@ -612,8 +619,11 @@ expect 200 "$(gapi -u "admin:$GRAFANA_PW" -H 'Content-Type: application/json' "$
   -d '{"from":"now-5m","to":"now","queries":[{"refId":"A","datasource":{"uid":"prometheus"},"expr":"sum(vramgate_requests_total)","instant":true}]}')" \
   "a query through Grafana"
 jq -e '[.results.A.frames[0].data.values[1][0]] | .[0] > 0' "$TMP/body" >/dev/null || fail "query through Grafana: $(head -c 300 "$TMP/body")"
-# No phone-home attempt in its log (it would fail: Grafana is on the
-# internal network), e.g. a plugin install or an update check.
+# No phone-home attempt in its log (it would fail: Grafana is on an
+# internal network), e.g. a plugin install or an update check. Weak
+# evidence: Grafana need not log every attempt. The guarantee is the
+# internal network, which the egress check below shows from Grafana's
+# namespace; the GF_* settings (compose_test.go) are the intent.
 compose logs --no-color grafana >"$TMP/grafana.log" 2>&1
 phone_home='[a-z0-9.-]*(grafana\.com|grafana\.net|gravatar\.com|raintank\.io)'
 grep -iE "$phone_home" "$TMP/grafana.log" &&
@@ -764,17 +774,25 @@ done
 got=$(promq 'up{job="vramgate"}')
 [ "$last" -gt "$((first_end + 15))" ] && [ "$(jq -r '.[0].value[1]' <<<"$got")" = 1 ] ||
   fail "no successful scrape since the first prometheus leaf expired (last at $last, expiry $first_end): $got"
-# Every scrape since Prometheus started, the expiry included, succeeded.
-got=$(promq 'min_over_time(up{job="vramgate"}[15m])')
-[ "$(jq -r '.[0].value[1]' <<<"$got")" = 1 ] || fail "a scrape failed: min_over_time(up) $got"
+# Every scrape since Prometheus started, the expiry included, succeeded,
+# but for at most one per rotation of its leaf: Prometheus reads cert.pem
+# and key.pem one after the other, so a scrape whose reads straddle the
+# swap of current gets a certificate and a key that do not match, and the
+# next one reads them again (design §6.2).
+compose logs --no-color --no-log-prefix vramgate >"$TMP/vramgate.log" 2>&1
+rotations=$(grep -c '"msg":"mtls_certificate_issued".*"service":"prometheus"' "$TMP/vramgate.log" || true)
+failed=$(promq 'count_over_time(up{job="vramgate"}[15m]) - sum_over_time(up{job="vramgate"}[15m])' | jq -r '.[0].value[1] // "none"')
+[ "$failed" != none ] && [ "$failed" -le "$rotations" ] || fail "$failed scrapes failed across $rotations rotations of Prometheus' leaf"
+# Never two in a row: the scrape after a failed one succeeds.
+got=$(promq 'max_over_time((max_over_time(up{job="vramgate"}[35s]) == bool 0)[15m:15s])')
+[ "$(jq -r '.[0].value[1] // 1' <<<"$got")" = 0 ] || fail "two scrapes in a row failed: $got"
 [ "$(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$PROM_CID")" = "$PROM_STATE" ] ||
   fail "Prometheus was restarted ($PROM_STATE -> $(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$PROM_CID"))"
 # The orchestrator refused none of Prometheus' handshakes.
 prom_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"vramgate-test-$RUN_ID-control\").IPAddress}}" "$PROM_CID")
-compose logs --no-color vramgate >"$TMP/vramgate.log" 2>&1
 grep -F "TLS handshake error from $prom_ip:" "$TMP/vramgate.log" &&
   fail "vramgate refused a handshake of Prometheus: $(grep -F "TLS handshake error from $prom_ip:" "$TMP/vramgate.log" | head -c 300)"
-echo "$((dials - PROM_DIALS)) new connections after the first prometheus leaf expired, $(promq 'count_over_time(up{job="vramgate"}[15m])' | jq -r '.[0].value[1]') scrapes, all up"
+echo "$((dials - PROM_DIALS)) new connections after the first prometheus leaf expired, $(promq 'count_over_time(up{job="vramgate"}[15m])' | jq -r '.[0].value[1]') scrapes, $failed failed across $rotations leaf rotations"
 
 check "policy: every container of the stack and every runtime complies (docker inspect)"
 go build -o "$TMP/policy" ./test/compose/policy
@@ -797,12 +815,27 @@ for rule in user read-only cap-drop no-new-privileges pids-limit memory-limit; d
   grep -q "^$PROJECT-noncompliant: $rule: " "$TMP/policy.out" || fail "the policy missed $rule on the default container: $(cat "$TMP/policy.out")"
 done
 vramgate_json=$(docker inspect "$VRAMGATE_CID")
-for mutation in 'Privileged = true' 'CapAdd = ["SYS_ADMIN"]' 'NetworkMode = "host"' 'ReadonlyRootfs = false' 'PidMode = "host"'; do
-  jq ".[0].HostConfig.$mutation | .[0].Config.Labels[\"com.docker.compose.service\"] = \"vramgate-copy\"" <<<"$vramgate_json" >"$TMP/mutated.json"
-  if "$TMP/policy" -local "$local_image" "$TMP/mutated.json" >/dev/null; then
+# Each setting breaks its own rule, on the orchestrator as it is (its
+# exceptions included).
+while read -r rule mutation; do
+  jq ".[0].HostConfig.$mutation" <<<"$vramgate_json" >"$TMP/mutated.json"
+  if "$TMP/policy" -local "$local_image" "$TMP/mutated.json" >"$TMP/policy.out"; then
     fail "the policy passed the orchestrator with HostConfig.$mutation"
   fi
-done
+  grep -q ": $rule: " "$TMP/policy.out" || fail "HostConfig.$mutation did not break $rule: $(cat "$TMP/policy.out")"
+done <<'MUTATIONS'
+privileged Privileged = true
+cap-add CapAdd = ["SYS_ADMIN"]
+host-network NetworkMode = "host"
+read-only ReadonlyRootfs = false
+MUTATIONS
+# The host PID namespace is the orchestrator's alone: under another service
+# name, the same container breaks host-pid.
+jq '.[0].HostConfig.PidMode = "host" | .[0].Config.Labels["com.docker.compose.service"] = "vramgate-copy"' <<<"$vramgate_json" >"$TMP/mutated.json"
+if "$TMP/policy" -local "$local_image" "$TMP/mutated.json" >"$TMP/policy.out"; then
+  fail "the policy passed another service in the host PID namespace"
+fi
+grep -q ": host-pid: " "$TMP/policy.out" || fail "PidMode host on another service did not break host-pid: $(cat "$TMP/policy.out")"
 jq '.[0].Config.Image = "vramgate:latest"' <<<"$vramgate_json" >"$TMP/mutated.json"
 if "$TMP/policy" -local "$local_image" "$TMP/mutated.json" >/dev/null; then
   fail "the policy passed an image pinned neither by digest nor as the local build"

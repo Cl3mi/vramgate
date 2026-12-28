@@ -386,6 +386,61 @@ func TestCaddyBindsEdgeOnly(t *testing.T) {
 	}
 }
 
+// caddyUpstreams returns the reverse_proxy upstreams of each site block of
+// a Caddyfile (a line at column 0 that opens a block and is neither a
+// snippet nor the global options), in order.
+func caddyUpstreams(caddyfile string) map[string][]string {
+	sites := map[string][]string{}
+	site := ""
+	for _, line := range strings.Split(caddyfile, "\n") {
+		switch {
+		case line == "}":
+			site = ""
+		case strings.HasSuffix(line, "{") && line != "{" && !strings.HasPrefix(line, "(") && !strings.HasPrefix(line, "\t") && !strings.HasPrefix(line, "#"):
+			site = strings.TrimSpace(strings.TrimSuffix(line, "{"))
+			sites[site] = nil
+		case site != "":
+			if f := strings.Fields(line); len(f) >= 2 && f[0] == "reverse_proxy" {
+				sites[site] = append(sites[site], strings.TrimSuffix(f[1], "{"))
+			}
+		}
+	}
+	return sites
+}
+
+// wantUpstreams: the API and admin sites reach only the caddy sidecar (mTLS
+// to LiteLLM), the Grafana site only Grafana; a changed upstream would
+// expose another service on the host's loopback or the edge.
+var wantUpstreams = map[string][]string{
+	":8443":  {"127.0.0.1:14000", "127.0.0.1:14000", "127.0.0.1:14000"},
+	":4001":  {"127.0.0.1:14000"},
+	":13000": {"grafana:3000"},
+}
+
+func TestCaddyUpstreams(t *testing.T) {
+	data, err := os.ReadFile("caddy/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := caddyUpstreams(string(data))
+	if !maps.EqualFunc(got, wantUpstreams, slices.Equal) {
+		t.Errorf("Caddyfile upstreams %v, want %v", got, wantUpstreams)
+	}
+	// The check sees a changed upstream.
+	for from, to := range map[string]string{
+		"reverse_proxy grafana:3000 {": "reverse_proxy prometheus:9090 {",
+		"\treverse_proxy 127.0.0.1:14000\n}": "\treverse_proxy grafana:3000\n}",
+	} {
+		mutated := strings.Replace(string(data), from, to, 1)
+		if mutated == string(data) {
+			t.Fatalf("%q is not in the Caddyfile", from)
+		}
+		if maps.EqualFunc(caddyUpstreams(mutated), wantUpstreams, slices.Equal) {
+			t.Errorf("the upstream check missed %q -> %q", from, to)
+		}
+	}
+}
+
 // TestTestOverlay: the compose test (test/compose/compose.test.yaml) runs
 // compose.yaml's own commands; it may only drop vramgate's GPU access and
 // rename the networks. Its GPU, budget and leaf lifetime settings go through
