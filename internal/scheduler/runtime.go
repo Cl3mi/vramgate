@@ -164,11 +164,11 @@ func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instan
 
 // wantsRemeasure reports whether a request admitted to model id should
 // report its answer: the runtime of this load was measured below a tenth of
-// the model's estimate (Model.lazy), and not measured again yet. Runs on the
-// loop.
+// the model's estimate (Model.lazy), not measured again yet, and no such
+// measurement is running. Runs on the loop.
 func (m *Manager) wantsRemeasure(id string) bool {
-	mod, inst := m.core.Models[id], m.insts[id]
-	return m.cfg.GPU != nil && mod != nil && inst.PID > 0 && mod.lazy && m.remeasured[id] != m.instEpoch[id]
+	mod, inst, epoch := m.core.Models[id], m.insts[id], m.instEpoch[id]
+	return m.cfg.GPU != nil && mod != nil && inst.PID > 0 && mod.lazy && m.remeasured[id] != epoch && m.measuring[id] != epoch
 }
 
 // remeasure measures the VRAM of model id again after its runtime's first
@@ -177,13 +177,16 @@ func (m *Manager) wantsRemeasure(id string) bool {
 // per load; the measurement replaces the learned figure like the one at
 // load (see learn). Only a serving runtime is measured; the core drops the
 // result if the runtime has slept, been unloaded or been replaced meanwhile
-// (Measured.Gen). Runs on the loop.
+// (Measured.Gen). A measurement that fails, or arrives once that serving
+// runtime is gone, does not count: a later answer measures again
+// (measuredOnce). Runs on the loop.
 func (m *Manager) remeasure(id string) {
 	mod := m.core.Models[id]
 	if !m.wantsRemeasure(id) || (mod.Phase != Ready && mod.Phase != Draining) {
 		return
 	}
-	m.remeasured[id] = m.instEpoch[id]
+	epoch := m.instEpoch[id]
+	m.measuring[id] = epoch
 	pid, estimate, gen := m.insts[id].PID, mod.EstimateMiB, mod.readyGen
 	m.background(func() msg {
 		ctx, cancel := context.WithTimeout(m.runCtx, removeTimeout)
@@ -191,11 +194,25 @@ func (m *Manager) remeasure(id string) {
 		mib, err := m.cfg.GPU.ProcessMiB(ctx, pid)
 		if err != nil {
 			m.log.Warn("measuring VRAM after the first answer", "model", id, "err", err)
-			return msg{ev: Measured{Model: id, Gen: gen}}
+			return msg{ev: Measured{Model: id, Gen: gen}, measuredEpoch: epoch}
 		}
 		m.log.Info("model measured after its first answer", "model", id, "vram_mib", mib, "estimate_mib", estimate)
-		return msg{ev: Measured{Model: id, MiB: mib, Gen: gen}}
+		return msg{ev: Measured{Model: id, MiB: mib, Gen: gen}, measuredEpoch: epoch, measuredOK: true}
 	})
+}
+
+// measuredOnce records the end of remeasure's measurement of the load at
+// epoch: it counts as the load's one measurement only if it succeeded and
+// the core applies it (the same runtime, still serving, in the same ready
+// period). Runs on the loop, before the core sees ev.
+func (m *Manager) measuredOnce(ev Measured, epoch uint64, ok bool) {
+	if m.measuring[ev.Model] == epoch {
+		delete(m.measuring, ev.Model)
+	}
+	mod := m.core.Models[ev.Model]
+	if ok && mod != nil && (mod.Phase == Ready || mod.Phase == Draining) && ev.Gen == mod.readyGen && m.instEpoch[ev.Model] == epoch {
+		m.remeasured[ev.Model] = epoch
+	}
 }
 
 var errExited = errors.New("runtime exited")

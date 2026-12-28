@@ -113,6 +113,54 @@ func TestLazyRuntimeIsMeasuredAfterItsFirstAnswer(t *testing.T) {
 	}
 }
 
+// flakyGPU fails one measurement, the failAt-th.
+type flakyGPU struct {
+	*gpu.Fake
+	calls  atomic.Int32
+	failAt int32
+}
+
+func (g *flakyGPU) ProcessMiB(ctx context.Context, pid int) (int, error) {
+	if g.calls.Add(1) == g.failAt {
+		return 0, errors.New("nvidia-smi: timed out")
+	}
+	return g.Fake.ProcessMiB(ctx, pid)
+}
+
+// TestFailedRemeasurementIsRetried: a measurement after the first answer
+// that fails (nvidia-smi timed out) does not count as the load's one
+// measurement: a later answer measures again.
+func TestFailedRemeasurementIsRetried(t *testing.T) {
+	h := newHarness(t, 4096) // estimates 1000 MiB
+	g := &flakyGPU{Fake: h.gpu, failAt: 2}
+	h.cfg.GPU = g
+	h.restart(t)
+
+	tgt := ensure(t, h.mgr, "a") // measured at load (call 1): nothing yet
+	h.gpu.SetProcess(1001, 1300)
+	finish(tgt, 200) // measured again (call 2): fails
+	waitFor(t, "a request that reports its answer again", func() bool {
+		tgt = ensure(t, h.mgr, "a")
+		if tgt.Answered != nil {
+			return true
+		}
+		tgt.Release()
+		return false
+	})
+	finish(tgt, 200) // call 3
+	waitFor(t, "a measured after the failed measurement", func() bool { return learned(h.mgr, "a") == 1300 })
+	// Measured now: once per load again.
+	if tgt := ensure(t, h.mgr, "a"); tgt.Answered != nil {
+		t.Fatal("measured again after a successful measurement")
+	} else {
+		tgt.Release()
+	}
+	settle(t, h.mgr)
+	if n := g.calls.Load(); n != 3 {
+		t.Fatalf("%d measurements, want 3: the load, the failed one, its retry", n)
+	}
+}
+
 // TestLazyRuntimeKeepsItsFigureAcrossLoads: the next load of a lazy
 // runtime reads next to nothing again. That reading must not replace the
 // figure measured after the first answer, or a load after a gateway

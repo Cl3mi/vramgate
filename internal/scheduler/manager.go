@@ -106,6 +106,7 @@ type Manager struct {
 	removing    map[string]bool // container IDs being removed in the background
 	swaps       map[ReqID]swapStart
 	remeasured  map[string]uint64 // instEpoch of the load measured again (remeasure)
+	measuring   map[string]uint64 // instEpoch of the load being measured again
 }
 
 // swapStart is a swap waiting for its reply, for Observer.Swapped.
@@ -126,9 +127,13 @@ type msg struct {
 	listed   bool               // with observed: the listing succeeded
 	removed  string             // container ID whose background removal finished
 	measure  string             // a model whose runtime answered successfully (remeasure)
-	epoch    uint64             // with observed: m.epoch when the listing began
-	bg       bool               // posted by a background goroutine
-	drain    bool               // fail the current waiters (Drain)
+	// With a Measured from remeasure: the instEpoch of the load it
+	// measured, and whether the measurement succeeded.
+	measuredEpoch uint64
+	measuredOK    bool
+	epoch         uint64 // with observed: m.epoch when the listing began
+	bg            bool   // posted by a background goroutine
+	drain         bool   // fail the current waiters (Drain)
 }
 
 type result struct {
@@ -280,6 +285,7 @@ func New(cfg Config) (*Manager, error) {
 		swaps:     map[ReqID]swapStart{},
 
 		remeasured: map[string]uint64{},
+		measuring:  map[string]uint64{},
 	}
 	m.runCtx, m.cancel = context.WithCancel(context.Background())
 	m.publish()
@@ -630,6 +636,10 @@ func (m *Manager) handle(ms msg) {
 		}
 	case Adopt:
 		m.setInst(ev.Model, ms.inst)
+	case Measured:
+		if ms.measuredEpoch != 0 {
+			m.measuredOnce(ev, ms.measuredEpoch, ms.measuredOK)
+		}
 	}
 	m.apply(ms.ev)
 	if ms.ack != nil {
