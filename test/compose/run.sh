@@ -7,8 +7,12 @@
 # on Caddy → LiteLLM → orchestrator (with leaves rotating under load, and
 # new handshakes on every hop after the first leaves expired), that no
 # prompt is stored, and that Caddy and LiteLLM recover from a restart outside
-# compose. vramgate runs compose.yaml's own command; compose.test.yaml only
-# takes its GPU away. Everything it starts is removed on exit, also on
+# compose; Prometheus' scrape over mTLS (promtool on the configuration, the
+# rules and a live scrape; new handshakes after its first leaf expired,
+# without a restart) and Grafana behind its loopback listener; the container
+# policy of every running container (test/compose/policy) and that no
+# internal component reaches the internet. vramgate runs compose.yaml's own
+# command; compose.test.yaml only takes its GPU away. Everything it starts is removed on exit, also on
 # failure.
 #
 # Every run has its own id: the compose project, the networks, the runtime
@@ -118,6 +122,9 @@ expect() { # expect WANT GOT WHAT
 }
 chat_body() { jq -nc --arg p "$PROMPT" --argjson s "${2:-false}" '{model: $ARGS.positional[0], stream: $s, messages: [{role: "user", content: $p}]}' --args "$1"; }
 
+check "promtool: the Prometheus configuration, the alert rules and their unit tests"
+test/compose/promtool.sh >/dev/null
+
 check "build the images, start the registry, push the fake runtime"
 make image IMAGE="$VRAMGATE_IMAGE" >/dev/null
 docker run -d --name "$REGISTRY" -p 127.0.0.1::5000 "$REGISTRY_IMAGE" >/dev/null
@@ -177,6 +184,15 @@ ADMIN=http://$admin_addr
 HTTPS_PORT=$(compose port caddy-sidecar 8443 | sed 's/.*://')
 EDGE=https://localhost:$HTTPS_PORT
 
+check "Grafana's listener is published on 127.0.0.1 only, Grafana's own port not at all"
+grafana_addr=$(compose port caddy-sidecar 13000)
+[[ $grafana_addr == 127.0.0.1:* ]] || fail "caddy 13000 is published as $grafana_addr"
+GRAFANA=http://$grafana_addr
+for svc in grafana prometheus; do
+  published=$(docker port "$(compose ps -q "$svc")")
+  [ -z "$published" ] || fail "$svc publishes $published"
+done
+
 # key MODELS [extra JSON]: a virtual key for the models (JSON array).
 key() {
   local extra=${2:-'{}'}
@@ -214,9 +230,10 @@ tlsprobe() {
 leaf_serial() { openssl x509 -noout -serial -in "$VRAMGATE_DATA/certs/litellm/current/cert.pem" | sed 's/^serial=//'; }
 LOAD_SERIAL=$(leaf_serial)
 LOAD_START=$(date +%s)
-# The first leaves of caddy and litellm, kept to check that they are refused
-# once expired (cert.pem holds the leaf first).
-for svc in caddy litellm; do
+# The first leaves of caddy, litellm and prometheus, kept to check that they
+# are refused once expired (cert.pem holds the leaf first) and that
+# Prometheus scrapes on with the rotated ones.
+for svc in caddy litellm prometheus; do
   install -d -m 0700 "$TMP/first/$svc/current"
   cp "$VRAMGATE_DATA/certs/$svc/current/cert.pem" "$VRAMGATE_DATA/certs/$svc/current/key.pem" "$TMP/first/$svc/current/"
 done
@@ -376,11 +393,24 @@ if compose exec -T litellm python3 -c "import urllib.request; urllib.request.url
   fail "litellm reached 1.1.1.1"
 fi
 
-check "isolation: vramgate and a runtime have no internet access"
-for cid in "$VRAMGATE_CID" "$RUNTIME_CID"; do
-  if probe "$cid" 'wget -q -T 5 -O /dev/null http://1.1.1.1/' >/dev/null 2>&1; then
-    fail "container $cid reached 1.1.1.1"
-  fi
+check "egress: no internal component reaches the internet (TCP to 1.1.1.1:443, DNS of a public name)"
+# The positive control first: the same probe on a network that is not
+# internal (the edge network) connects, if this host has internet access.
+egress='nc -z -w 5 1.1.1.1 443 && echo tcp; nslookup huggingface.co >/dev/null 2>&1 && echo dns; true'
+got=$(docker run --rm --network "vramgate-test-$RUN_ID-edge" --user 65534:65534 --read-only --cap-drop ALL \
+  --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c "$egress" | xargs)
+if [ "$got" = "tcp dns" ]; then
+  echo "positive control: the probe on the edge network reaches 1.1.1.1:443 and resolves huggingface.co"
+else
+  echo "NOTE: the probe on the edge network got '$got', not 'tcp dns': this host has no internet access, so the blocks below are not shown against a reachable target"
+fi
+# In each component's network namespace (a probe shares it: vramgate and the
+# runtime are distroless).
+for svc in litellm postgres vramgate prometheus grafana runtime; do
+  cid=$RUNTIME_CID
+  [ "$svc" = runtime ] || cid=$(compose ps -q "$svc")
+  got=$(probe "$cid" "$egress" | xargs)
+  [ -z "$got" ] || fail "$svc reaches the internet: $got"
 done
 # The positive control: the probe reaches a runtime from vramgate's netns.
 runtime_url=$(docker inspect -f '{{slice .Name 1}}:{{index .Config.Labels "vramgate.port"}}' "$RUNTIME_CID")
@@ -466,6 +496,109 @@ check "mTLS: the litellm sidecar refuses no certificate and the wrong identity"
 refused "litellm:4443 without a client certificate" CERTIFICATE_REQUIRED "$(tlsprobe http litellm 4443)"
 refused "litellm:4443 with the litellm certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=litellm tlsprobe http litellm 4443 /certs/litellm)"
 
+# promq QUERY: the result array of an instant query to Prometheus' API, from
+# a probe on the control network.
+PROM_IMAGE=$(docker inspect -f '{{.Config.Image}}' "$(compose ps -q prometheus)")
+PROM_CID=$(compose ps -q prometheus)
+promq() {
+  docker run --rm --network "vramgate-test-$RUN_ID-control" --user 65534:65534 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" \
+    -c "wget -q -T 10 -O - 'http://prometheus:9090/api/v1/query?query=$(jq -rn --arg q "$1" '$q | @uri')'" | jq -c '.data.result'
+}
+# prom_dials: TCP connections Prometheus has dialed to vramgate (its own
+# metric, from the same probe).
+prom_dials() {
+  docker run --rm --network "vramgate-test-$RUN_ID-control" --user 65534:65534 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c 'wget -q -T 10 -O - http://prometheus:9090/metrics' |
+    sed -n 's/^net_conntrack_dialer_conn_established_total{dialer_name="vramgate"} \([0-9]*\)$/\1/p'
+}
+# promtool ARGS...: promtool of the pinned image, no network, stdin passed.
+promtool() {
+  docker run --rm -i --network none --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint promtool "$PROM_IMAGE" "$@"
+}
+PROM_STATE=$(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$PROM_CID")
+
+check "metrics: Prometheus scrapes vramgate over mTLS as prometheus"
+for _ in $(seq 1 60); do
+  [ "$(promq 'up{job="vramgate"}' | jq -r '.[0].value[1] // empty')" = 1 ] && break
+  sleep 1
+done
+got=$(promq 'up{job="vramgate"}')
+[ "$(jq -r '.[0].value[1] // empty' <<<"$got")" = 1 ] || fail "up{job=\"vramgate\"}: $got, want 1"
+# The scrape carries the requests above (by catalog id).
+[ "$(promq 'sum(vramgate_requests_total{model="fake-chat",code="200"}) > 0' | jq length)" = 1 ] ||
+  fail "Prometheus has no vramgate_requests_total for fake-chat: $(promq 'vramgate_requests_total')"
+
+check "metrics: the scrape with the prometheus certificate passes promtool check metrics"
+TLSPROBE_CERTS=prometheus tlsprobe get vramgate 8090 /metrics /certs/prometheus >"$TMP/scrape"
+[ "$(head -n 1 "$TMP/scrape")" = "HTTP/1.1 200 OK" ] || fail "GET /metrics with the prometheus certificate: $(head -c 300 "$TMP/scrape")"
+tail -n +2 "$TMP/scrape" >"$TMP/metrics"
+grep -q '^vramgate_request_duration_seconds_bucket{model="fake-chat",le="+Inf"} ' "$TMP/metrics" ||
+  fail "the scrape has no request histogram for fake-chat"
+promtool check metrics <"$TMP/metrics" || fail "promtool check metrics: $(promtool check metrics <"$TMP/metrics" 2>&1 | head -c 500)"
+# The negative control: promtool refuses a broken exposition.
+if { cat "$TMP/metrics"; printf 'vramgate_broken{model="x" 1\n'; } | promtool check metrics >/dev/null 2>&1; then
+  fail "promtool check metrics accepted a broken line"
+fi
+
+check "metrics: /metrics is prometheus' only, the data API litellm's only"
+got=$(TLSPROBE_CERTS=prometheus tlsprobe http vramgate 8090 /certs/prometheus)
+[ "$got" = "HTTP/1.1 403 Forbidden" ] || fail "GET /v1/models with the prometheus certificate: $got, want 403"
+got=$(TLSPROBE_CERTS=litellm tlsprobe get vramgate 8090 /metrics /certs/litellm | head -n 1)
+[ "$got" = "HTTP/1.1 403 Forbidden" ] || fail "GET /metrics with the litellm certificate: $got, want 403"
+refused "vramgate:8090/metrics without a client certificate" CERTIFICATE_REQUIRED "$(tlsprobe get vramgate 8090 /metrics)"
+
+check "metrics: the alert rules are loaded and evaluated; no lifecycle or admin API"
+# One-minute leaves always have under 48 h left: the certificate alert fires.
+for _ in $(seq 1 45); do
+  [ "$(promq 'ALERTS{alertname="VramgateCertificateExpiring",alertstate="firing",service="litellm"}' | jq length)" = 1 ] && break
+  sleep 1
+done
+[ "$(promq 'ALERTS{alertname="VramgateCertificateExpiring",alertstate="firing",service="litellm"}' | jq length)" = 1 ] ||
+  fail "VramgateCertificateExpiring does not fire for the one-minute litellm leaf: $(promq ALERTS)"
+for alert in VramgateModelFailed VramgateVRAMPressure VramgateRuntimeRestartLoop VramgateDown VramgateNotReady; do
+  [ "$(promq "ALERTS{alertname=\"$alert\"}" | jq length)" = 0 ] || fail "$alert is active: $(promq "ALERTS{alertname=\"$alert\"}")"
+done
+probe "$PROM_CID" 'wget -q -T 5 -O - http://127.0.0.1:9090/api/v1/status/flags' >"$TMP/flags"
+jq -e '.data["web.enable-lifecycle"] == "false" and .data["web.enable-admin-api"] == "false"' "$TMP/flags" >/dev/null ||
+  fail "Prometheus' lifecycle or admin API is on: $(jq -c '.data' "$TMP/flags" | head -c 300)"
+if probe "$PROM_CID" 'wget -q -T 5 -O /dev/null --post-data "" http://127.0.0.1:9090/-/reload' >/dev/null 2>&1; then
+  fail "POST /-/reload was accepted"
+fi
+
+check "Grafana: healthy behind its listener, the datasource and the dashboard provisioned, no anonymous access"
+GRAFANA_PW=$(cat "$VRAMGATE_SECRETS/grafana_admin_password")
+gapi() { curl -sS --max-time 30 -o "$TMP/body" -w '%{http_code}' "$@"; }
+expect 200 "$(gapi -D "$TMP/headers" "$GRAFANA/api/health")" "Grafana /api/health"
+jq -e '.database == "ok"' "$TMP/body" >/dev/null || fail "Grafana health: $(cat "$TMP/body")"
+grep -qi '^x-frame-options: deny' "$TMP/headers" && grep -qi '^x-content-type-options: nosniff' "$TMP/headers" ||
+  fail "Grafana's listener lacks the security headers: $(cat "$TMP/headers")"
+grep -qi '^server:\|^via:' "$TMP/headers" && fail "Grafana's listener sends a Server or Via header"
+for path in /api/dashboards/uid/vramgate /api/search /api/datasources; do
+  expect 401 "$(gapi "$GRAFANA$path")" "anonymous GET $path"
+done
+expect 401 "$(gapi -u "admin:wrong-$RUN_ID" "$GRAFANA/api/search")" "Grafana with a wrong password"
+expect 200 "$(gapi -u "admin:$GRAFANA_PW" "$GRAFANA/api/datasources/uid/prometheus")" "the provisioned datasource"
+jq -e '.type == "prometheus" and .url == "http://prometheus:9090" and .isDefault' "$TMP/body" >/dev/null ||
+  fail "datasource: $(cat "$TMP/body")"
+expect 200 "$(gapi -u "admin:$GRAFANA_PW" "$GRAFANA/api/datasources/uid/prometheus/health")" "the datasource's health"
+jq -e '.status == "OK"' "$TMP/body" >/dev/null || fail "Grafana cannot query Prometheus: $(cat "$TMP/body")"
+expect 200 "$(gapi -u "admin:$GRAFANA_PW" "$GRAFANA/api/dashboards/uid/vramgate")" "the provisioned dashboard"
+jq -e '.meta.provisioned and .dashboard.title == "vramgate" and (.dashboard.panels | length) > 20' "$TMP/body" >/dev/null ||
+  fail "dashboard: $(head -c 300 "$TMP/body")"
+# A query of the dashboard's kind, through Grafana and Prometheus.
+expect 200 "$(gapi -u "admin:$GRAFANA_PW" -H 'Content-Type: application/json' "$GRAFANA/api/ds/query" \
+  -d '{"from":"now-5m","to":"now","queries":[{"refId":"A","datasource":{"uid":"prometheus"},"expr":"sum(vramgate_requests_total)","instant":true}]}')" \
+  "a query through Grafana"
+jq -e '[.results.A.frames[0].data.values[1][0]] | .[0] > 0' "$TMP/body" >/dev/null || fail "query through Grafana: $(head -c 300 "$TMP/body")"
+# No phone-home attempt in its log (it would fail: Grafana is on the
+# internal network), e.g. a plugin install or an update check.
+compose logs --no-color grafana >"$TMP/grafana.log" 2>&1
+phone_home='[a-z0-9.-]*(grafana\.com|grafana\.net|gravatar\.com|raintank\.io)'
+grep -iE "$phone_home" "$TMP/grafana.log" &&
+  fail "Grafana tried to reach the internet: $(grep -iE "$phone_home" "$TMP/grafana.log" | head -c 300)"
+
 check "health: vramgate health through the admin socket is ok"
 # One-minute leaves are degraded 15 s before their renewal is overdue: a
 # renewal a few seconds late may show as degraded once.
@@ -509,7 +642,7 @@ check "mTLS: after the first leaves expired, new handshakes on every hop use the
 # only), so the load alone does not show it. Each check below opens a new
 # TCP connection and so a new handshake on its hop.
 expired=0
-for svc in caddy litellm; do
+for svc in caddy litellm prometheus; do
   end=$(date -d "$(openssl x509 -noout -enddate -in "$TMP/first/$svc/current/cert.pem" | sed 's/^notAfter=//')" +%s)
   [ "$end" -gt "$expired" ] && expired=$end
 done
@@ -533,6 +666,12 @@ served=$(TLSPROBE_CERTS=litellm tlsprobe serial vramgate 8090 /certs/litellm)
 # the load), are refused now that they expired.
 refused "litellm:4443 with the expired first caddy certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=first-caddy tlsprobe http litellm 4443 /certs/first-caddy)"
 refused "vramgate:8090 with the expired first litellm certificate" BAD_CERTIFICATE "$(TLSPROBE_CERTS=first-litellm tlsprobe http vramgate 8090 /certs/first-litellm)"
+refused "vramgate:8090/metrics with the expired first prometheus certificate" BAD_CERTIFICATE \
+  "$(TLSPROBE_CERTS=first-prometheus tlsprobe get vramgate 8090 /metrics /certs/first-prometheus)"
+# Prometheus' connections so far; the check before the end needs one dialed
+# after now, when its first leaf has expired.
+PROM_DIALS=$(prom_dials)
+[[ $PROM_DIALS =~ ^[0-9]+$ ]] || fail "no net_conntrack_dialer_conn_established_total for vramgate in Prometheus' metrics"
 touch "$TMP/load.stop"
 wait "${load_pids[@]}"
 total=$(cat "$TMP/load.1" "$TMP/load.2" | wc -l)
@@ -584,5 +723,69 @@ for svc in litellm caddy; do
   echo "$svc restarted: the edge answers again after $(($(date +%s) - t0)) s"
 done
 [ "$(started caddy-sidecar) $(started litellm-sidecar)" = "$sidecars_before" ] || fail "a sidecar was restarted"
+
+check "metrics: Prometheus scrapes on after its first leaf expired, on new connections, without a restart (design §13)"
+# Prometheus reads its certificate files on every scrape and opens a new
+# connection once they changed; the server checks the certificate at the
+# handshake. A connection dialed after the first leaf expired, while every
+# scrape succeeded, shows that it presented a rotated leaf.
+for _ in $(seq 1 90); do
+  dials=$(prom_dials)
+  [ "${dials:-0}" -gt "$PROM_DIALS" ] && break
+  sleep 1
+done
+[ "${dials:-0}" -gt "$PROM_DIALS" ] || fail "Prometheus dialed no new connection to vramgate within 90 s of its first leaf's expiry ($PROM_DIALS dials)"
+first_end=$(date -d "$(openssl x509 -noout -enddate -in "$TMP/first/prometheus/current/cert.pem" | sed 's/^notAfter=//')" +%s)
+for _ in $(seq 1 30); do
+  last=$(promq 'timestamp(up{job="vramgate"})' | jq -r '.[0].value[1] // 0 | tonumber | floor')
+  [ "$last" -gt "$((first_end + 15))" ] && break
+  sleep 1
+done
+got=$(promq 'up{job="vramgate"}')
+[ "$last" -gt "$((first_end + 15))" ] && [ "$(jq -r '.[0].value[1]' <<<"$got")" = 1 ] ||
+  fail "no successful scrape since the first prometheus leaf expired (last at $last, expiry $first_end): $got"
+# Every scrape since Prometheus started, the expiry included, succeeded.
+got=$(promq 'min_over_time(up{job="vramgate"}[15m])')
+[ "$(jq -r '.[0].value[1]' <<<"$got")" = 1 ] || fail "a scrape failed: min_over_time(up) $got"
+[ "$(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$PROM_CID")" = "$PROM_STATE" ] ||
+  fail "Prometheus was restarted ($PROM_STATE -> $(docker inspect -f '{{.State.StartedAt}} {{.RestartCount}}' "$PROM_CID"))"
+# The orchestrator refused none of Prometheus' handshakes.
+prom_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"vramgate-test-$RUN_ID-control\").IPAddress}}" "$PROM_CID")
+compose logs --no-color vramgate >"$TMP/vramgate.log" 2>&1
+grep -F "TLS handshake error from $prom_ip:" "$TMP/vramgate.log" &&
+  fail "vramgate refused a handshake of Prometheus: $(grep -F "TLS handshake error from $prom_ip:" "$TMP/vramgate.log" | head -c 300)"
+echo "$((dials - PROM_DIALS)) new connections after the first prometheus leaf expired, $(promq 'count_over_time(up{job="vramgate"}[15m])' | jq -r '.[0].value[1]') scrapes, all up"
+
+check "policy: every container of the stack and every runtime complies (docker inspect)"
+go build -o "$TMP/policy" ./test/compose/policy
+local_image="$VRAMGATE_IMAGE=$(docker image inspect -f '{{.Id}}' "$VRAMGATE_IMAGE")"
+mapfile -t cids < <(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT"; docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE")
+runtimes=$(docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" | wc -l)
+[ "${#cids[@]}" -ge 12 ] && [ "$runtimes" -ge 3 ] || fail "only ${#cids[@]} containers, $runtimes of them runtimes"
+docker inspect "${cids[@]}" >"$TMP/inspect.json"
+"$TMP/policy" -local "$local_image" "$TMP/inspect.json" || fail "the running containers break the policy"
+# Negative controls: a container created as Docker's defaults make it (never
+# started; the run's label, so teardown removes it if this fails), and the
+# orchestrator's own inspect output with each dangerous setting.
+docker create --name "$PROJECT-noncompliant" --label "vramgate.instance=$VRAMGATE_INSTANCE" "$PROBE_IMAGE" >/dev/null
+docker inspect "$PROJECT-noncompliant" >"$TMP/noncompliant.json"
+docker rm -f "$PROJECT-noncompliant" >/dev/null
+if "$TMP/policy" -local "$local_image" "$TMP/noncompliant.json" >"$TMP/policy.out"; then
+  fail "the policy passed a container with Docker's defaults"
+fi
+for rule in user read-only cap-drop no-new-privileges pids-limit memory-limit; do
+  grep -q "^$PROJECT-noncompliant: $rule: " "$TMP/policy.out" || fail "the policy missed $rule on the default container: $(cat "$TMP/policy.out")"
+done
+vramgate_json=$(docker inspect "$VRAMGATE_CID")
+for mutation in 'Privileged = true' 'CapAdd = ["SYS_ADMIN"]' 'NetworkMode = "host"' 'ReadonlyRootfs = false' 'PidMode = "host"'; do
+  jq ".[0].HostConfig.$mutation | .[0].Config.Labels[\"com.docker.compose.service\"] = \"vramgate-copy\"" <<<"$vramgate_json" >"$TMP/mutated.json"
+  if "$TMP/policy" -local "$local_image" "$TMP/mutated.json" >/dev/null; then
+    fail "the policy passed the orchestrator with HostConfig.$mutation"
+  fi
+done
+jq '.[0].Config.Image = "vramgate:latest"' <<<"$vramgate_json" >"$TMP/mutated.json"
+if "$TMP/policy" -local "$local_image" "$TMP/mutated.json" >/dev/null; then
+  fail "the policy passed an image pinned neither by digest nor as the local build"
+fi
 
 echo "compose test: OK"

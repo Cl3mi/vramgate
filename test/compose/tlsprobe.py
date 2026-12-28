@@ -9,10 +9,14 @@ control network (the LiteLLM image: the stack's only image with Python).
         certificate if given; the status line, or "error: ...".
     tlsprobe.py serial HOST PORT CERTDIR
         The serial number (hex) of the certificate the server presents.
+    tlsprobe.py get HOST PORT PATH [CERTDIR]
+        GET PATH as in http; the status line, then the body (for /metrics:
+        the scrape that promtool checks).
 
 Always exits 0: the caller compares the output.
 """
 
+import http.client
 import socket
 import ssl
 import sys
@@ -26,8 +30,24 @@ def context(certdir):
     return ctx
 
 
+def get(host, port, path, certdir):
+    conn = http.client.HTTPSConnection(host, port, timeout=10, context=context(certdir))
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read().decode(errors="replace")
+        return "HTTP/1.1 %d %s\n%s" % (resp.status, resp.reason, body)
+    finally:
+        conn.close()
+
+
 def main():
     mode, host, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+    if mode == "get":
+        try:
+            return get(host, port, sys.argv[4], sys.argv[5] if len(sys.argv) > 5 else "")
+        except (OSError, ssl.SSLError, http.client.HTTPException) as e:
+            return "error: %s: %s" % (type(e).__name__, e)
     certdir = sys.argv[4] if len(sys.argv) > 4 else ""
     try:
         with socket.create_connection((host, port), timeout=5) as sock:

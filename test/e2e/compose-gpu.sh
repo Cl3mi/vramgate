@@ -5,7 +5,9 @@
 # orchestrator measures VRAM from inside its container, one request per
 # modality through Caddy and LiteLLM with a virtual key, and an alias swap
 # through the host CLI on the bind-mounted admin socket while LiteLLM's config
-# and container stay the same.
+# and container stay the same. Prometheus must have scraped the GPU's
+# figures and the loaded model's learned VRAM, and Grafana must answer on
+# its loopback listener with a working datasource.
 # Everything it starts is removed on exit, also on failure.
 #
 # VRAMGATE_DATA (default: .data, as make e2e-gpu) holds the model store; the
@@ -31,7 +33,7 @@ fi
 
 BIN=./bin/vramgate
 # Caddy's pinned image (busybox), for the chown of the ca tool's directories
-# (test/compose/ca-account.sh).
+# (test/compose/ca-account.sh) and the Prometheus queries.
 PROBE_IMAGE=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
 CATALOG=$PWD/catalog/dev.yaml
 RUN_ID=$(openssl rand -hex 4)
@@ -190,6 +192,36 @@ admin status
 learned=$(jq -r --arg k "$LARGE@" '.learned_mib // {} | to_entries[] | select(.key | startswith($k)) | .value' "$VRAMGATE_DATA/state.json")
 [ "${learned:-0}" -gt 0 ] || fail "no learned VRAM for $LARGE (pid: host or the CDI device not effective)"
 echo "$LARGE uses $learned MiB"
+
+check "metrics: Prometheus has scraped the GPU and the learned VRAM of $LARGE"
+# promq QUERY: the result of an instant query, from a probe on the control network.
+promq() {
+  docker run --rm --network vramgate-control --user 65534:65534 --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --entrypoint /bin/sh "$PROBE_IMAGE" \
+    -c "wget -q -T 10 -O - 'http://prometheus:9090/api/v1/query?query=$(jq -rn --arg q "$1" '$q | @uri')'" | jq -c '.data.result'
+}
+# Scraped every 15 s; the model's used VRAM is its learned figure while ready.
+used_query="vramgate_vram_bytes{kind=\"used\",model=\"$LARGE\"} > 0"
+for _ in $(seq 1 60); do
+  [ "$(promq "$used_query" | jq length)" = 1 ] && break
+  sleep 1
+done
+[ "$(promq 'up{job="vramgate"}' | jq -r '.[0].value[1] // empty')" = 1 ] || fail "Prometheus does not scrape vramgate: $(promq up)"
+[ "$(promq 'vramgate_gpu_memory_bytes{kind="total"} > 0' | jq length)" = 1 ] ||
+  fail "no GPU memory total in Prometheus: $(promq vramgate_gpu_memory_bytes)"
+[ "$(promq "$used_query" | jq length)" = 1 ] || fail "no used VRAM for $LARGE in Prometheus: $(promq 'vramgate_vram_bytes{kind="used"}')"
+[ "$(promq 'vramgate_vram_bytes{kind="used",model=""} > 0' | jq length)" = 1 ] || fail "no used VRAM total in Prometheus"
+for m in vramgate_gpu_utilization_ratio vramgate_gpu_temperature_celsius vramgate_gpu_power_watts; do
+  [ "$(promq "$m" | jq length)" = 1 ] || fail "no $m in Prometheus (nvidia-smi reports it on this GPU?)"
+done
+echo "GPU memory total $(promq 'vramgate_gpu_memory_bytes{kind="total"}' | jq -r '.[0].value[1]') bytes, $LARGE uses $(promq "$used_query" | jq -r '.[0].value[1]') bytes (state.json: $learned MiB)"
+
+check "Grafana answers on its loopback listener and queries Prometheus"
+grafana_addr=$(compose port caddy-sidecar 13000)
+[[ $grafana_addr == 127.0.0.1:* ]] || fail "caddy 13000 is published as $grafana_addr"
+curl -fsS --max-time 30 "http://$grafana_addr/api/health" | jq -e '.database == "ok"' >/dev/null || fail "Grafana /api/health"
+curl -fsS --max-time 30 -u "admin:$(cat "$VRAMGATE_SECRETS/grafana_admin_password")" \
+  "http://$grafana_addr/api/datasources/uid/prometheus/health" | jq -e '.status == "OK"' >/dev/null || fail "Grafana cannot query Prometheus"
 
 check "swap chat: $LARGE -> $SMALL through the host CLI; LiteLLM unchanged"
 config_before=$(sha256sum "$LITELLM_CONFIG")
