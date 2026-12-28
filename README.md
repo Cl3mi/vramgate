@@ -380,6 +380,7 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models deactivate <id>… \| --all` | Drain, unload and disable. Persistent: a disabled model isn't served, not even on demand, until it is activated again. |
 | `vramgate models list` | Catalog models and whether they're pulled. |
 | `vramgate health` | Aggregate health (`ok`, `degraded` or `failing`) with reasons and certificate expiry; exits 0, 1 or 2. |
+| `vramgate doctor` | Checks the host: NVIDIA driver, CUDA version, the container toolkit's CDI spec, Docker (`--docker-host`), free disk in `--store`, the CA (`--pki-dir`) and published leaves (`--mtls-certs-dir`), the catalog (`--catalog`), its runtime images present locally, and the running gateway's health (`--admin-socket`). The clock is compared with `--time-url` only with `--online`. Each check prints `ok`, `warn`, `fail` or `skip` with a fix; exits 0, 1 (a warning) or 2 (a failure). |
 | `vramgate ca init\|status\|renew-intermediate` | mTLS CA: create the intermediate in `--pki-dir` and the root key in `--root-dir` (outside it, and outside `--data-dir` if given), each key with its own passphrase (`--passphrase-file`, `--root-passphrase-file`; files only), show expiry and where the root key is (exit 1 under 30 days or with the root key in `--pki-dir`), or issue a new intermediate with the root key. |
 | `vramgate sidecar` | mTLS proxy for a component that can't do mTLS: `--server <listen>=<upstream>:<ids>` in front of it, `--client <listen>=<upstream>:<id>` (loopback) for its outbound calls; certificates from `--certs`, reloaded without restarts. |
 
@@ -403,6 +404,25 @@ alias chat -> qwen2.5-1.5b-instruct
 - Flags come before positional arguments, and stray arguments are rejected.
 - Downloads honour `HTTPS_PROXY`, `NO_PROXY` and `SSL_CERT_FILE`. Runtime traffic never uses the proxy.
 
+### Metrics
+
+`GET /metrics` serves Prometheus metrics in the text format. With mTLS it is on the API listener for the identity `prometheus` only (the data API is for `litellm` only; anything else gets `403`); with `--mtls off` it is on the loopback health listener (`--health-listen`). Model labels are catalog ids.
+
+| Metric | Labels |
+|---|---|
+| `vramgate_model_state` (1 for the current phase) | `model`, `state` |
+| `vramgate_queue_depth` | `model` |
+| `vramgate_vram_bytes` (totals have `model=""`) | `kind` (`budget`, `reserved`, `used`), `model` |
+| `vramgate_requests_total` | `model`, `code` |
+| `vramgate_request_duration_seconds`, `vramgate_ttft_seconds` (streams) | `model` |
+| `vramgate_model_load_seconds` | `model` |
+| `vramgate_swap_seconds` | `alias` |
+| `vramgate_runtime_restarts_total` | `model` |
+| `vramgate_cert_expiry_seconds` (seconds left) | `service` |
+| `vramgate_health_status` (1 for the current status) | `status` |
+| `vramgate_gpu_utilization_ratio`, `vramgate_gpu_temperature_celsius`, `vramgate_gpu_power_watts` | |
+| `vramgate_gpu_memory_bytes` | `kind` (`used`, `total`) |
+
 ## Security model
 
 | Layer | Control |
@@ -413,7 +433,7 @@ alias chat -> qwen2.5-1.5b-instruct
 | **Request path** | Only the five API endpoints are forwarded, each only to models of its modality; runtime admin endpoints are unreachable. `Authorization`, `Cookie` and API-key headers are stripped before requests reach runtimes. Gateway errors use the OpenAI error schema. Runtime errors pass through for chat, completions, embeddings and vLLM; rerank and transcription are rewritten routes, where non-2xx runtime responses are converted to the OpenAI format. |
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 | **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only, matched on the exact raw path (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers and every client `X-Litellm-*` header stripped, LiteLLM's response headers removed, keys and query strings kept out of the access log. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
-| **Internal mTLS** (Compose) | Caddy → LiteLLM → orchestrator is mutual TLS 1.3 with SPIFFE-style identities (`spiffe://vramgate/<service>`) and an allow-list per listener: the orchestrator's API accepts only `litellm`, LiteLLM's sidecar only `caddy`, and every client checks the server's identity. LiteLLM listens on its own loopback only. Caddy listens only on its edge address, not on the control network. Own CA (root 10 years, intermediate 1 year, name-constrained to `spiffe://vramgate/`), keys encrypted at rest; the orchestrator gets the intermediate and its passphrase only, the root key and its own passphrase stay with the `ca` tool and belong off the machine (health turns `degraded` if a root key is in the orchestrator's `pki/`). 7-day leaves renewed at two thirds of their life, loaded per handshake, so rotation drops nothing (tested under load with one-minute leaves). Health turns `degraded` 48 hours before a leaf or 30 days before the intermediate expires, and in the permissive escape-hatch mode. |
+| **Internal mTLS** (Compose) | Caddy → LiteLLM → orchestrator is mutual TLS 1.3 with SPIFFE-style identities (`spiffe://vramgate/<service>`) and an allow-list per listener: the orchestrator's API serves its data API only to `litellm` and `/metrics` only to `prometheus` (`403` otherwise), LiteLLM's sidecar accepts only `caddy`, and every client checks the server's identity. LiteLLM listens on its own loopback only. Caddy listens only on its edge address, not on the control network. Own CA (root 10 years, intermediate 1 year, name-constrained to `spiffe://vramgate/`), keys encrypted at rest; the orchestrator gets the intermediate and its passphrase only, the root key and its own passphrase stay with the `ca` tool and belong off the machine (health turns `degraded` if a root key is in the orchestrator's `pki/`). 7-day leaves renewed at two thirds of their life, loaded per handshake, so rotation drops nothing (tested under load with one-minute leaves). Health turns `degraded` 48 hours before a leaf or 30 days before the intermediate expires, and in the permissive escape-hatch mode. |
 | **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres and the orchestrator have no internet access; only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file. |
 
 ### Verifying a release
@@ -452,7 +472,7 @@ make e2e-compose-gpu  # the same models through the Compose stack (also needs op
 - The prod profile has not run on prod hardware yet. `catalog/prod.yaml` is parsed and dry-run in CI, and vLLM is covered by adapter tests against a fake. Two assumptions stay open until it runs (design §13): vLLM sleep mode works for the chosen models in the pinned vLLM version, and several vLLM instances share one GPU with their computed `--gpu-memory-utilization`.
 - vLLM models need a real GPU reader: `--gpu none` with a vLLM model in the catalog is refused at startup.
 - vLLM fetches remote `image_url` content from any host. Outside the Compose stack, runtimes on the default bridge network have egress, so this is a server-side request path there.
-- ASR models' learned VRAM reads 0, because speaches loads the model on the first request; the catalog estimate is reserved.
+- speaches loads an ASR model on its first request, so the measurement at load finds next to nothing. A model measured below a tenth of its estimate is measured again after its first successful request (once per load); until then, and for the load in progress, the catalog estimate is reserved.
 - A runtime found asleep when the gateway starts is not adopted: it is removed, and its model is loaded again when needed.
 - Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
 - A wake that is running when `serve` stops is aborted and its runtime removed. Sleeping runtimes are not adopted after a restart; they are removed and load cold.
