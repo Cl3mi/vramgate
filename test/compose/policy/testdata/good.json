@@ -1,0 +1,120 @@
+[
+  {
+    "Id": "0d1f6c2a9b3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a",
+    "Created": "2026-12-28T12:00:00.000000000Z",
+    "Name": "/vramgate-vramgate-1",
+    "Image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+    "State": {"Status": "running", "Running": true, "Pid": 4242},
+    "HostConfig": {
+      "NetworkMode": "vramgate-control",
+      "PidMode": "host",
+      "IpcMode": "private",
+      "CapAdd": null,
+      "CapDrop": ["ALL"],
+      "GroupAdd": null,
+      "Privileged": false,
+      "ReadonlyRootfs": true,
+      "SecurityOpt": ["no-new-privileges:true"],
+      "Tmpfs": {"/tmp": ""},
+      "Memory": 1073741824,
+      "PidsLimit": 256,
+      "DeviceRequests": [{"Driver": "cdi", "DeviceIDs": ["nvidia.com/gpu=all"]}]
+    },
+    "Config": {
+      "User": "1000:1000",
+      "Image": "vramgate:test-1",
+      "Cmd": ["serve", "--mtls=required"],
+      "Labels": {
+        "com.docker.compose.project": "vramgate",
+        "com.docker.compose.service": "vramgate"
+      }
+    }
+  },
+  {
+    "Id": "1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f",
+    "Name": "/vramgate-caddy-1",
+    "Image": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+    "HostConfig": {
+      "NetworkMode": "container:5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b",
+      "PidMode": "",
+      "CapAdd": null,
+      "CapDrop": ["ALL"],
+      "Privileged": false,
+      "ReadonlyRootfs": true,
+      "SecurityOpt": ["no-new-privileges:true"],
+      "Memory": 268435456,
+      "PidsLimit": 100
+    },
+    "Config": {
+      "User": "1000:1000",
+      "Image": "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+      "Labels": {"com.docker.compose.project": "vramgate", "com.docker.compose.service": "caddy"}
+    }
+  },
+  {
+    "Id": "2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a",
+    "Name": "/vramgate-docker-proxy-1",
+    "Image": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+    "HostConfig": {
+      "NetworkMode": "vramgate-docker-api",
+      "CapDrop": ["ALL"],
+      "GroupAdd": ["984"],
+      "ReadonlyRootfs": true,
+      "SecurityOpt": ["no-new-privileges:true"],
+      "Memory": 67108864,
+      "PidsLimit": 50
+    },
+    "Config": {
+      "User": "65534:65534",
+      "Image": "wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045",
+      "Labels": {"com.docker.compose.project": "vramgate", "com.docker.compose.service": "docker-proxy"}
+    }
+  },
+  {
+    "Id": "3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b",
+    "Name": "/vramgate-postgres-1",
+    "Image": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+    "HostConfig": {
+      "NetworkMode": "vramgate-control",
+      "IpcMode": "private",
+      "CapDrop": ["ALL"],
+      "ReadonlyRootfs": true,
+      "SecurityOpt": ["no-new-privileges:true"],
+      "ShmSize": 268435456,
+      "Memory": 1073741824,
+      "PidsLimit": 200
+    },
+    "Config": {
+      "User": "70:70",
+      "Image": "postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
+      "Labels": {"com.docker.compose.project": "vramgate", "com.docker.compose.service": "postgres"}
+    }
+  },
+  {
+    "Id": "4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c",
+    "Name": "/vramgate-compose-whisper-small",
+    "Image": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+    "HostConfig": {
+      "NetworkMode": "vramgate-runtime",
+      "CapAdd": null,
+      "CapDrop": ["ALL"],
+      "GroupAdd": ["1000"],
+      "Init": true,
+      "ReadonlyRootfs": true,
+      "SecurityOpt": ["no-new-privileges:true"],
+      "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=1g"},
+      "Memory": 17179869184,
+      "MemorySwap": 17179869184,
+      "PidsLimit": 4096
+    },
+    "Config": {
+      "User": "65534:65534",
+      "Image": "127.0.0.1:5000/vramgate-fakeruntime@sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "Labels": {
+        "vramgate.managed": "true",
+        "vramgate.instance": "compose",
+        "vramgate.model": "whisper-small"
+      }
+    }
+  }
+]
