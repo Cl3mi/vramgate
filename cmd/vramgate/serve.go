@@ -185,10 +185,11 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if !f.runtimeGPU {
 		be = be.WithoutGPU()
 	}
+	met := newServeMetrics(cat)
 	mgr, err := scheduler.New(scheduler.Config{
 		Catalog: cat, Store: store.New(storeDir), Backend: be, Adapters: adapters,
 		GPU: g, BudgetMiB: budget, StatePath: f.statePath, Instance: f.instance,
-		DrainTimeout: f.drainTimeout, ReconcileInterval: f.reconcile, Log: log,
+		DrainTimeout: f.drainTimeout, ReconcileInterval: f.reconcile, Log: log, Observer: met,
 	})
 	if err == nil {
 		err = mgr.Start(ctx)
@@ -203,17 +204,16 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	defer stopIssuer()
 	go mt.run(issuerCtx)
 
-	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20)
+	met.watch(mgr.Status, mt, gpuStatsOf(g), time.Now)
+	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20).WithObserver(met)
 	models := modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })
-	srv := &http.Server{
-		Addr:              f.listen,
-		Handler:           newMux(api, models, mt.mode == pki.Off),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		// No WriteTimeout: responses stream for as long as the model generates;
-		// per-model request timeouts bound them instead.
+	srv := apiServer(f.listen, apiHandler(mt.mode, api, models, met.reg.Handler()))
+	// With mTLS off, /metrics is on the loopback health listener instead.
+	var healthMetrics http.Handler
+	if mt.mode == pki.Off {
+		healthMetrics = met.reg.Handler()
 	}
-	healthSrv := &http.Server{Handler: healthHandler(mt), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
+	healthSrv := &http.Server{Handler: healthHandler(mt, healthMetrics), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second}
 	adminSrv := admin.NewServer(mgr, mt, log)
 	errc := make(chan error, 3)
 	go func() { errc <- srv.Serve(mt.listener(ln, log)) }()
@@ -256,17 +256,46 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	return serveErr
 }
 
-// newMux routes the API: every route of the proxy's table goes to api. The
-// catch-all matches any method, so unknown paths and method mismatches get
-// an OpenAI-format JSON error instead of the mux's plain-text 404/405.
-// healthz keeps /healthz on the API listener (mTLS off only: with mTLS it
-// would need a client certificate; the health listener serves it always).
-func newMux(api http.Handler, models http.HandlerFunc, healthz bool) http.Handler {
+// apiServer is the HTTP server of the API listener. ConnContext hands each
+// request the identity its mTLS handshake verified (authorize).
+func apiServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ConnContext:       pki.ConnContext,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		// No WriteTimeout: responses stream for as long as the model generates;
+		// per-model request timeouts bound them instead.
+	}
+}
+
+// apiHandler is the API listener's handler. With mTLS it serves /metrics
+// beside the data API, each path for its identity (authorize). With mTLS
+// off it serves the data API and /healthz, and the metrics move to the
+// loopback health listener.
+func apiHandler(mode pki.Mode, api http.Handler, models http.HandlerFunc, metrics http.Handler) http.Handler {
+	if mode == pki.Off {
+		return newMux(api, models, nil, true)
+	}
+	return authorize(newMux(api, models, metrics, false), mode)
+}
+
+// newMux routes the API: every route of the proxy's table goes to api, and
+// GET /metrics to metrics unless it is nil. The catch-all matches any
+// method, so unknown paths and method mismatches get an OpenAI-format JSON
+// error instead of the mux's plain-text 404/405. healthz keeps /healthz on
+// the API listener (mTLS off only: with mTLS it would need a client
+// certificate; the health listener serves it always).
+func newMux(api http.Handler, models http.HandlerFunc, metrics http.Handler, healthz bool) http.Handler {
 	mux := http.NewServeMux()
 	for _, rt := range proxy.Routes {
 		mux.Handle("POST "+rt.Path, api)
 	}
 	mux.HandleFunc("GET /v1/models", models)
+	if metrics != nil {
+		mux.Handle("GET "+metricsPath, metrics)
+	}
 	if healthz {
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	}

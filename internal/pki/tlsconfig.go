@@ -59,6 +59,10 @@ var errNoMaterial = errors.New("no certificate loaded")
 // certificate_required. The reason is in the server's log only: the
 // sidecar's mtls_handshake_failed, and the orchestrator's "TLS handshake
 // error" line of net/http.
+//
+// Under an IdentityListener, each connection keeps the identity verified
+// in its handshake, for PeerIdentity; in Permissive mode a connection
+// without a valid certificate keeps none.
 func ServerConfig(src Source, mode Mode, allowed []string, log *slog.Logger, now Clock) *tls.Config {
 	clientAuth := tls.RequireAnyClientCert
 	if mode == Permissive {
@@ -86,10 +90,13 @@ func ServerConfig(src Source, mode Mode, allowed []string, log *slog.Logger, now
 					if m == nil {
 						return errNoMaterial
 					}
-					_, err := VerifyPeer(cs.PeerCertificates, m.Roots, x509.ExtKeyUsageClientAuth, allowed, now.now())
+					id, err := VerifyPeer(cs.PeerCertificates, m.Roots, x509.ExtKeyUsageClientAuth, allowed, now.now())
 					if err != nil && mode == Permissive {
 						log.Warn("mtls_permissive_unauthenticated", "remote", remote, "err", err.Error())
 						return nil
+					}
+					if err == nil {
+						verified(hello.Conn, id)
 					}
 					return err
 				},

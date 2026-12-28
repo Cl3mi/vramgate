@@ -54,6 +54,7 @@ func TestServeMTLSFlags(t *testing.T) {
 		{"--mtls", "required", "--mtls-issue", "Caddy"},
 		{"--mtls", "required", "--mtls-issue", "vramgate"},
 		{"--mtls", "required", "--mtls-allow", ""},
+		{"--mtls", "required", "--mtls-allow", "litellm,caddy"},
 		{"--mtls", "off", "--mtls-issue", "caddy"},
 		{"--health-listen", ""},
 	} {
@@ -220,7 +221,7 @@ func TestHealthHandler(t *testing.T) {
 	}{{health.OK, 200}, {health.Degraded, 200}, {health.Failing, 503}} {
 		srv := httptest.NewServer(healthHandler(staticHealth(health.Report{Status: tc.status, MTLS: "required",
 			Reasons:      []string{"certificate caddy: issue failed: mkdir /srv/vramgate/certs/caddy: permission denied"},
-			Certificates: []health.Cert{{Name: "caddy", Error: "mkdir /srv/vramgate/certs/caddy: permission denied"}}})))
+			Certificates: []health.Cert{{Name: "caddy", Error: "mkdir /srv/vramgate/certs/caddy: permission denied"}}}), nil))
 		resp, err := http.Get(srv.URL + "/healthz")
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("%s: /healthz %v %v", tc.status, resp, err)

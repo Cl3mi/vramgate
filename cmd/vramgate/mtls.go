@@ -42,7 +42,7 @@ func (f *mtlsFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&f.passFile, "ca-passphrase-file", "/run/secrets/ca_passphrase", "file holding the CA key passphrase")
 	fs.StringVar(&f.certsDir, "mtls-certs-dir", "", "where the leaves of --mtls-issue are published, as <dir>/<service>/current/{cert,key,ca}.pem (default <dir of --state>/certs)")
 	fs.StringVar(&f.issue, "mtls-issue", "", "comma-separated services to issue and renew leaves for, e.g. caddy,litellm")
-	fs.StringVar(&f.allow, "mtls-allow", "litellm,prometheus", "comma-separated identities allowed to call --listen")
+	fs.StringVar(&f.allow, "mtls-allow", "litellm,prometheus", "comma-separated identities allowed to call --listen: litellm (the data API, /v1/...), prometheus (/metrics) or both")
 	fs.DurationVar(&f.leafTTL, "mtls-leaf-ttl", 168*time.Hour, "leaf certificate lifetime (at least 1m); leaves renew at 2/3 of it")
 	fs.StringVar(&f.healthListen, "health-listen", "127.0.0.1:8091", "plain HTTP listener for /healthz (liveness) and /readyz (aggregate health)")
 }
@@ -69,6 +69,11 @@ func (f *mtlsFlags) validate() error {
 	}
 	if f.allowed, err = pki.ParseServices(f.allow); err != nil || len(f.allowed) == 0 {
 		return fmt.Errorf("%w: --mtls-allow must list identities: %v", errUsage, err) //nolint:errorlint // as above
+	}
+	for _, id := range f.allowed {
+		if !slices.Contains(apiIdentities, id) {
+			return fmt.Errorf("%w: --mtls-allow: %q may call no path of the API (litellm the data API, prometheus /metrics)", errUsage, id)
+		}
 	}
 	if f.leafTTL < minLeafTTL {
 		return fmt.Errorf("%w: --mtls-leaf-ttl must be at least %s", errUsage, minLeafTTL)
@@ -143,12 +148,13 @@ func (m *mtlsServer) run(ctx context.Context) {
 }
 
 // listener wraps ln in TLS with the orchestrator's own leaf, accepting the
-// --mtls-allow identities; with mTLS off it returns ln.
+// --mtls-allow identities, and keeps each connection's verified identity
+// for authorize; with mTLS off it returns ln.
 func (m *mtlsServer) listener(ln net.Listener, log *slog.Logger) net.Listener {
 	if m.issuer == nil {
 		return ln
 	}
-	return tls.NewListener(ln, pki.ServerConfig(m.issuer, m.mode, m.allow, log, nil))
+	return tls.NewListener(pki.IdentityListener(ln), pki.ServerConfig(m.issuer, m.mode, m.allow, log, nil))
 }
 
 // Health is the orchestrator's aggregate health (admin.HealthSource).
@@ -186,9 +192,13 @@ func (m *mtlsServer) rootKeys() []string {
 // while the process runs; /readyz returns the aggregate status, 503 when
 // failing. The listener is unauthenticated, so /readyz carries only the
 // verdict; the reasons (paths, CA state) are on the admin socket
-// (vramgate health).
-func healthHandler(h admin.HealthSource) http.Handler {
+// (vramgate health). metrics, if not nil, is served at /metrics (with
+// mTLS off; with mTLS the API listener serves it to Prometheus only).
+func healthHandler(h admin.HealthSource, metrics http.Handler) http.Handler {
 	mux := http.NewServeMux()
+	if metrics != nil {
+		mux.Handle("GET "+metricsPath, metrics)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		r := h.Health()

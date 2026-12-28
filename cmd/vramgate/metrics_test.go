@@ -1,0 +1,111 @@
+package main
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/gpu"
+	"github.com/Cl3mi/vramgate/internal/health"
+	"github.com/Cl3mi/vramgate/internal/proxy"
+)
+
+func scrape(t *testing.T, m *serveMetrics) string {
+	t.Helper()
+	var b strings.Builder
+	if _, err := m.reg.WriteTo(&b); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
+func TestServeMetrics(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	cat := &catalog.Catalog{Models: []catalog.Model{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+	m := newServeMetrics(cat)
+	rep := health.Report{Status: health.Degraded, Certificates: []health.Cert{
+		{Name: "vramgate", NotAfter: now.Add(48 * time.Hour)},
+		{Name: "litellm", NotAfter: now.Add(-time.Minute)},
+		{Name: "caddy", Error: "never issued"},
+		{Name: "intermediate-ca", NotAfter: now.Add(24 * time.Hour)},
+	}}
+	stats := gpu.Stats{
+		UtilizationPercent: gpu.Reading{Value: 42, OK: true}, PowerW: gpu.Reading{Value: 41.5, OK: true},
+		MemoryUsedMiB: gpu.Reading{Value: 1024, OK: true}, MemoryTotalMiB: gpu.Reading{Value: 6144, OK: true},
+	}
+	m.watch((&fakeController{}).Status, staticHealth(rep), func() (gpu.Stats, error) { return stats, nil }, func() time.Time { return now })
+
+	var obs proxy.Observer = m
+	obs.Request("a", 200, 1500*time.Millisecond)
+	obs.Request("", 404, time.Millisecond)
+	obs.FirstByte("a", 300*time.Millisecond)
+	m.Loaded("a", 12*time.Second)
+	m.Swapped("chat", 30*time.Second)
+	m.RuntimeLost("b")
+
+	got := scrape(t, m)
+	for _, line := range []string{
+		`vramgate_model_state{model="a",state="ready"} 1`,
+		`vramgate_model_state{model="a",state="idle"} 0`,
+		`vramgate_model_state{model="c",state="sleeping"} 1`,
+		`vramgate_queue_depth{model="b"} 0`,
+		`vramgate_vram_bytes{kind="budget",model=""} 5905580032`,
+		`vramgate_vram_bytes{kind="reserved",model=""} 1388314624`, // 1024 + 300 MiB
+		`vramgate_vram_bytes{kind="reserved",model="c"} 314572800`,
+		`vramgate_vram_bytes{kind="used",model="a"} 943718400`, // learned 900 MiB of the ready model
+		`vramgate_vram_bytes{kind="used",model=""} 943718400`,
+		`vramgate_requests_total{model="a",code="200"} 1`,
+		`vramgate_requests_total{model="",code="404"} 1`,
+		`vramgate_request_duration_seconds_count{model="a"} 1`,
+		`vramgate_ttft_seconds_bucket{model="a",le="0.5"} 1`,
+		`vramgate_model_load_seconds_sum{model="a"} 12`,
+		`vramgate_swap_seconds_count{alias="chat"} 1`,
+		`vramgate_runtime_restarts_total{model="a"} 0`, // there before the first restart
+		`vramgate_runtime_restarts_total{model="b"} 1`,
+		`vramgate_cert_expiry_seconds{service="vramgate"} 172800`,
+		`vramgate_cert_expiry_seconds{service="litellm"} -60`,
+		`vramgate_cert_expiry_seconds{service="intermediate-ca"} 86400`,
+		`vramgate_health_status{status="degraded"} 1`,
+		`vramgate_health_status{status="ok"} 0`,
+		`vramgate_gpu_utilization_ratio 0.42`,
+		`vramgate_gpu_power_watts 41.5`,
+		`vramgate_gpu_memory_bytes{kind="used"} 1073741824`,
+		`vramgate_gpu_memory_bytes{kind="total"} 6442450944`,
+	} {
+		if !strings.Contains(got, line+"\n") {
+			t.Errorf("missing %s", line)
+		}
+	}
+	for _, absent := range []string{
+		`kind="used",model="b"`, `kind="used",model="c"`, // not awake: nothing measured to report
+		`service="caddy"`,                                   // never issued
+		`vramgate_gpu_temperature_celsius`,                  // [N/A]
+		`vramgate_request_duration_seconds_count{model=""}`, // no model, no latency
+	} {
+		if strings.Contains(got, absent) {
+			t.Errorf("unexpected %s", absent)
+		}
+	}
+	if t.Failed() {
+		t.Log(got)
+	}
+}
+
+func TestServeMetricsWithoutGPUStats(t *testing.T) {
+	for name, stats := range map[string]func() (gpu.Stats, error){
+		"no GPU reader":    nil,
+		"nvidia-smi fails": func() (gpu.Stats, error) { return gpu.Stats{}, errors.New("nvidia-smi: GPU lost") },
+	} {
+		m := newServeMetrics(&catalog.Catalog{})
+		m.watch((&fakeController{}).Status, staticHealth(health.Report{}), stats, time.Now)
+		got := scrape(t, m)
+		if strings.Contains(got, "vramgate_gpu_") {
+			t.Errorf("%s: GPU metrics reported:\n%s", name, got)
+		}
+		if !strings.Contains(got, `vramgate_health_status{status="ok"} 1`) {
+			t.Errorf("%s: health missing:\n%s", name, got)
+		}
+	}
+}
