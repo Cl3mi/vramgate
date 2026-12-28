@@ -11,15 +11,15 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Cl3mi/vramgate/badge)](https://scorecard.dev/viewer/?uri=github.com/Cl3mi/vramgate)
 [![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Milestone](https://img.shields.io/badge/milestone-M5%20of%206-orange)](#roadmap)
+[![Milestone](https://img.shields.io/badge/milestone-M6%20of%206-green)](#roadmap)
 
-[Why](#why-vramgate) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Deployment](#deployment) · [Operations](#operating-the-gateway) · [Security](#security-model) · [Testing](#testing) · [Roadmap](#roadmap)
+[Why](#why-vramgate) · [Prior art](#prior-art) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Deployment](#deployment) · [Operations](#operating-the-gateway) · [Observability](#observability) · [Security](#security-model) · [Testing](#testing) · [Documentation](#documentation) · [Roadmap](#roadmap)
 
 </div>
 
 ---
 
-> **Status: early development.** Milestones M1 to M5 are done: verified model pulls, hardened runtimes, the VRAM scheduler, every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches, and a Docker Compose deployment with API keys, rate limits, a TLS edge and self-rotating mTLS between its components. Observability follows (see the [roadmap](#roadmap)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
+> **Status: v1 feature-complete, not yet released.** All six milestones are done: verified model pulls, hardened runtimes, the VRAM scheduler, every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches, a Docker Compose deployment with API keys, rate limits, a TLS edge and self-rotating mTLS between its components, metrics, dashboards and alerts, `vramgate doctor`, a signed release pipeline, a threat model and runbooks. No release has been tagged yet, and the prod profile has not run on prod hardware (see [Limitations](#limitations)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
 
 ## Why vramgate
 
@@ -31,6 +31,24 @@ Companies that must keep prompts and documents in-house end up running local mod
 - **Supply chain.** Weights downloaded from a hub are rarely verified, and runtime images are rarely pinned.
 
 vramgate is a small Go orchestrator that owns these problems. Its scheduler core is pure and property-tested, the scheduler goroutine is the only one that changes state, and every load, eviction and swap follows written invariants.
+
+## Prior art
+
+Three widely used projects cover parts of this. vramgate builds on one of them and differs from the other two in scope.
+
+- **[llama-swap](https://github.com/mostlygeek/llama-swap)** is a Go proxy in front of local OpenAI-compatible servers, llama.cpp's `llama-server` first and others such as vLLM. Each model is a command in a YAML file. A request for another model stops the running server and starts the one that serves it, a `ttl` unloads idle models, and a `matrix` lets chosen sets of models run at the same time. Servers run as processes, or as containers through `cmd` and `cmdStop`. Which models may share the GPU is the operator's configuration: it does not account for VRAM.
+- **[Ollama](https://github.com/ollama/ollama)** runs the models itself, with llama.cpp among its backends, and pulls them from its own library by name. It keeps several models loaded while they fit in VRAM (`OLLAMA_MAX_LOADED_MODELS`), unloads idle ones after `keep_alive` (5 minutes by default), queues requests, and serves its own REST API and a subset of the OpenAI API. It is one runtime: servers such as vLLM, TEI or faster-whisper are outside it.
+- **[LiteLLM](https://github.com/BerriAI/litellm)** is a Python SDK and an AI gateway that calls 100+ providers in the OpenAI format, with virtual keys, spend tracking, rate limits, budgets, load balancing and fallbacks. It routes requests to model servers, Ollama and vLLM among them, but does not start, stop or place them. vramgate's Compose stack uses LiteLLM for exactly that API product ([ADR 0002](docs/adr/0002-litellm-for-the-api-product.md)) and sits behind it.
+
+What vramgate adds:
+
+- **VRAM-budget scheduling across runtimes and modalities.** One scheduler packs llama.cpp, vLLM, TEI and speaches models (chat, OCR, embeddings, rerank, speech-to-text) into a budget. It reserves the larger of the catalog estimate and the VRAM it measured, evicts the least recently used idle model or puts a vLLM model to sleep, and refuses at once what can never fit.
+- **Swaps with rollback behind stable aliases.** Clients call `chat`. `models swap` loads the new model beside the old one when both fit, flips the alias atomically, drains the old one, and keeps or reloads the old one if the new one fails. A restarted gateway adopts its running runtimes instead of reloading them.
+- **A verified model supply chain.** Weights are pinned to a Hugging Face commit and checked file by file against the hub's SHA-256, pickle formats are refused, and runtime images are pinned by digest.
+- **mTLS with rotation.** Its own CA issues 7-day certificates and renews them at two thirds of their life; sidecars give Caddy and LiteLLM mutual TLS that rotates without restarts.
+- **Hardened containers.** Every service and runtime runs non-root on a read-only root filesystem without capabilities, the internal components have no internet access, and Docker is reached only through an allowlisting proxy. Tests inspect the running containers.
+
+What it does not do: more than one GPU per gateway, backends other than Docker, a model library (catalog entries are written by hand), or a web UI. It is also much younger and far less used than any of the three.
 
 ## Features
 
@@ -57,7 +75,8 @@ vramgate is a small Go orchestrator that owns these problems. Its scheduler core
 | ✅ | **Self-rotating internal mTLS** | Caddy → LiteLLM → orchestrator is mutual TLS with SPIFFE-style identities and a per-hop allow-list. The orchestrator runs its own CA and renews every certificate at two thirds of its 7-day life; sidecars give Caddy and LiteLLM mTLS and pick up new certificates without a restart or a dropped request (tested under load). `vramgate health` warns before anything expires. |
 | ✅ | **Metrics, dashboards and alerts** | `/metrics` for Prometheus only (mTLS, per-path authorization), scraped by the Compose stack's Prometheus with a self-rotating client certificate; a provisioned Grafana dashboard behind a loopback-only listener; alert rules unit-tested with `promtool`. |
 | ✅ | **Hardening tested at runtime** | The compose test inspects every running container against the policy and shows that no internal component reaches the internet (TCP and DNS). |
-| 🚧 | Signed releases (SBOM, cosign, SLSA), threat model and runbooks | Milestone M6 |
+| ✅ | **Signed releases** | A tag builds static binaries and a multi-arch image with GoReleaser, each with an SBOM, a cosign keyless signature and SLSA build provenance ([verifying a release](SECURITY.md#verifying-a-release)). |
+| ✅ | **Operator documentation** | A [threat model](docs/THREAT_MODEL.md), [runbooks](docs/runbooks/README.md) for every alert and routine task, and [ADRs](docs/adr/README.md) for the decisions that are expensive to reverse. |
 
 ## Architecture
 
@@ -261,7 +280,7 @@ Every number below was measured on the development machine: a **GTX 1660 SUPER (
 
 Notes:
 - **Overhead.** The gateway-overhead benchmark runs in-process against a fake runtime that answers instantly, so it isolates what vramgate adds: alias resolution, admission through the event loop, and one extra HTTP hop. Against a real model's response time of tens to thousands of milliseconds, 0.14 ms is noise.
-- **Cold loads.** The 50–56 s cold loads on this card are dominated by runtime start-up, not by reading the weights. A likely cause is CUDA's kernel cache not surviving between containers; this is being looked at in M3. That cost is exactly what adoption avoids on every gateway restart.
+- **Cold loads.** The 50–56 s cold loads on this card are dominated by runtime start-up, not by reading the weights. A likely cause is CUDA's kernel cache not surviving between containers (not confirmed). That cost is exactly what adoption avoids on every gateway restart.
 - **Reservations stay conservative.** The scheduler reserves `max(estimate, learned)`, so a model that uses less than its estimate still reserves the estimate. Tighten `vram_estimate_mib` in the catalog to pack more models.
 
 ## Quickstart
@@ -433,7 +452,39 @@ alias chat -> qwen2.5-1.5b-instruct
 
 ### Observability
 
-The Compose stack runs Prometheus and Grafana on its internal control network ([setup guide, Observability](deploy/compose/README.md#observability)). Prometheus scrapes `/metrics` over mTLS with a leaf the orchestrator issues and renews like the sidecars'; it reads the files on every scrape, so rotation needs no restart (checked with one-minute leaves). Grafana's provisioned dashboard covers health, GPU and VRAM, models, requests, latency and time to first token, queues and certificates; it is reached only through an SSH tunnel to Caddy's listener on the host's loopback (`127.0.0.1:13000`), with the admin password from `secrets/`, and has every phone-home feature off. The alert rules (certificate expiry under 48 h, a failed model, VRAM pressure, a restart loop, the orchestrator down or failing) are unit-tested with `promtool test rules` (`make prometheus-check`); there is no Alertmanager in v1, so firing alerts show in Prometheus and Grafana but notify nobody.
+**Prometheus and Grafana.** The Compose stack runs both on its internal control network, without internet access ([setup guide, Observability](deploy/compose/README.md#observability)). Prometheus scrapes `/metrics` every 15 s over mTLS with a leaf the orchestrator issues and renews like the sidecars'; it reads the files on every scrape, so rotation needs no restart (checked with one-minute leaves). Grafana's provisioned dashboard covers health, GPU and VRAM, models, requests, latency and time to first token, queues and certificates, and has every phone-home feature off. Neither publishes a port of its own: Grafana is reached through an SSH tunnel to Caddy's listener on the host's loopback, with the admin password from `secrets/grafana_admin_password`, and Prometheus through Grafana's Explore view.
+
+```bash
+ssh -N -L 13000:127.0.0.1:13000 gpu-host      # then http://localhost:13000, user admin
+```
+
+**Alerts.** The rules in [`deploy/compose/prometheus/rules.yml`](deploy/compose/prometheus/rules.yml) are unit-tested with `promtool test rules` (`make prometheus-check`), and each has a runbook ([alerts and runbooks](docs/runbooks/README.md#alerts-and-health-reasons)):
+
+| Alert | Fires when |
+|---|---|
+| `VramgateCertificateExpiring` | a certificate (a leaf, the orchestrator's own, the intermediate) has less than 48 h left |
+| `VramgateModelFailed` | a model is `failed`: its load failed or the circuit breaker opened |
+| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget for 10 minutes |
+| `VramgateRuntimeRestartLoop` | a model's runtime was lost more than 3 times in 15 minutes |
+| `VramgateDown` | Prometheus cannot scrape the orchestrator for 2 minutes |
+| `VramgateNotReady` | the orchestrator's health is `failing` for 2 minutes |
+
+There is no Alertmanager in v1: firing alerts show in Prometheus and Grafana but notify nobody. Run `vramgate health` from cron until something sends them.
+
+**`vramgate health`** reads the running gateway's aggregate health through the admin socket: `ok`, `degraded` (a certificate close to expiry, mTLS permissive, a root CA key where the orchestrator can read it) or `failing` (a certificate expired or not issued), with the reasons and every certificate's expiry, and exits 0, 1 or 2:
+
+```bash
+vramgate health --admin-socket /run/vramgate/admin.sock
+# /etc/cron.d/vramgate: daily, mail on a non-zero exit
+0 7 * * * vramgate /path/to/bin/vramgate health --admin-socket /run/vramgate/admin.sock >/dev/null || echo "vramgate health: exit $?"
+```
+
+**`vramgate doctor`** checks the host before and after a deployment: the NVIDIA driver, CUDA, the container toolkit's CDI spec, Docker, free disk in the store, the CA and the published leaves, the catalog, its runtime images, the running gateway's health and, with `--online`, the clock. Each check prints `ok`, `warn`, `fail` or `skip` with a fix, and it exits 0, 1 (a warning) or 2 (a failure):
+
+```bash
+sudo ./bin/vramgate doctor --catalog catalog/prod.yaml --store /srv/vramgate/models \
+  --pki-dir /srv/vramgate/pki --mtls-certs-dir /srv/vramgate/certs
+```
 
 ## Security model
 
@@ -446,7 +497,7 @@ The Compose stack runs Prometheus and Grafana on its internal control network ([
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 | **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only, matched on the exact raw path (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers and every client `X-Litellm-*` header stripped, LiteLLM's response headers removed, keys and query strings kept out of the access log. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
 | **Internal mTLS** (Compose) | Caddy → LiteLLM → orchestrator is mutual TLS 1.3 with SPIFFE-style identities (`spiffe://vramgate/<service>`) and an allow-list per listener: the orchestrator's API serves its data API only to `litellm` and `/metrics` only to `prometheus` (`403` otherwise), LiteLLM's sidecar accepts only `caddy`, and every client checks the server's identity. LiteLLM listens on its own loopback only. Caddy listens only on its edge address, not on the control network. Own CA (root 10 years, intermediate 1 year, name-constrained to `spiffe://vramgate/`), keys encrypted at rest; the orchestrator gets the intermediate and its passphrase only, the root key and its own passphrase stay with the `ca` tool and belong off the machine (health turns `degraded` if a root key is in the orchestrator's `pki/`). 7-day leaves renewed at two thirds of their life, loaded per handshake, so rotation drops nothing (tested under load with one-minute leaves). Health turns `degraded` 48 hours before a leaf or 30 days before the intermediate expires, and in the permissive escape-hatch mode. |
-| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus and Grafana have no internet access, TCP or DNS (tested from each network namespace); only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file, and the compose test inspects every running container and runtime. |
+| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus and Grafana have no internet access, TCP or DNS (tested from each network namespace); only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace; Caddy, LiteLLM and the socket proxy run as uids of their own, so no host process of a shared uid reads their environment through `/proc`. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file, and the compose test inspects every running container and runtime. |
 
 ### Verifying a release
 
@@ -458,7 +509,7 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 
 | Layer | What it covers | Command |
 |---|---|---|
-| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (299 test functions across all layers) | `make test` |
+| **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (over 400 test functions across all layers) | `make test` |
 | **Property-based** | Random event sequences against the pure core, checking the six invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
 | **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors, certificate rotation under load through the sidecar chain (3-second leaves) | `go test -race ./test/integration` |
 | **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, the socket proxy's refusals, mTLS refusals (no certificate, wrong identity, LiteLLM unreachable except through its sidecar), over 70 s of requests across a certificate rotation with none failed, no prompts in Postgres; Prometheus' scrape (`promtool check metrics` on a live scrape, per-path `403`s, scraping on across its own rotation without a restart), Grafana behind its listener, the policy of every running container (with negative controls), no TCP or DNS to the internet from any internal component | `make compose-test` |
@@ -501,7 +552,16 @@ make e2e-compose-gpu  # the same models through the Compose stack (also needs op
 | **M3 All runtimes** | vLLM (warm standby via sleep mode), TEI embed + rerank, speaches ASR, VL OCR | ✅ |
 | **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ✅ |
 | **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ✅ |
-| **M6 Production polish** | Metrics and dashboards, `doctor`, egress-block tests, signed releases (SBOM, cosign, SLSA), threat model. Done so far: metrics, `doctor`, Prometheus and Grafana with alert rules, the runtime container-policy and egress-block tests | 🚧 |
+| **M6 Production polish** | Metrics, Prometheus, Grafana and alert rules, `doctor`, `models gc`, the runtime container-policy and egress-block tests, signed releases (SBOM, cosign, SLSA), threat model, runbooks, ADRs | ✅ |
+
+## Documentation
+
+- [Design spec](docs/design/2026-12-17-vramgate-design.md): goals, architecture, scheduling, security, with "as built" notes per milestone.
+- [Docker Compose setup guide](deploy/compose/README.md): deploying and operating the stack, its residual risks.
+- [Threat model](docs/THREAT_MODEL.md): assets, trust boundaries, STRIDE per component, residual risks.
+- [Runbooks](docs/runbooks/README.md): deploy, upgrade, add or swap a model, every alert, secret rotation, CA renewal, host reboot, API keys.
+- [Architecture decision records](docs/adr/README.md).
+- [`SECURITY.md`](SECURITY.md): reporting a vulnerability, supported versions, verifying a release.
 
 ## License
 
