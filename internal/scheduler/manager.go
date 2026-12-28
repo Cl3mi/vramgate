@@ -105,6 +105,7 @@ type Manager struct {
 	reconciling bool
 	removing    map[string]bool // container IDs being removed in the background
 	swaps       map[ReqID]swapStart
+	remeasured  map[string]uint64 // instEpoch of the load measured again (remeasure)
 }
 
 // swapStart is a swap waiting for its reply, for Observer.Swapped.
@@ -124,6 +125,7 @@ type msg struct {
 	observed []backend.Instance // reconciler result (ev is nil)
 	listed   bool               // with observed: the listing succeeded
 	removed  string             // container ID whose background removal finished
+	measure  string             // a model whose runtime answered successfully (remeasure)
 	epoch    uint64             // with observed: m.epoch when the listing began
 	bg       bool               // posted by a background goroutine
 	drain    bool               // fail the current waiters (Drain)
@@ -133,6 +135,9 @@ type result struct {
 	model    string
 	endpoint string
 	err      error
+	// remeasure: report a successful answer, so the model's VRAM is
+	// measured again (see remeasure).
+	remeasure bool
 }
 
 type answer struct {
@@ -273,6 +278,8 @@ func New(cfg Config) (*Manager, error) {
 		instEpoch: map[string]uint64{},
 		removing:  map[string]bool{},
 		swaps:     map[ReqID]swapStart{},
+
+		remeasured: map[string]uint64{},
 	}
 	m.runCtx, m.cancel = context.WithCancel(context.Background())
 	m.publish()
@@ -368,7 +375,16 @@ func (m *Manager) target(r result) (proxy.Target, error) {
 	model, _ := m.cfg.Catalog.Get(r.model)
 	var once sync.Once
 	release := func() { once.Do(func() { m.post(msg{ev: Done{Model: r.model}}) }) }
-	return proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release, Model: model}, nil
+	t := proxy.Target{Endpoint: r.endpoint, Timeout: model.RequestTimeout, Release: release, Model: model}
+	if r.remeasure {
+		var answered sync.Once
+		t.Answered = func(status int) {
+			if status >= 200 && status <= 299 {
+				answered.Do(func() { m.post(msg{measure: r.model}) })
+			}
+		}
+	}
+	return t, nil
 }
 
 var _ proxy.RewriterSource = (*Manager)(nil)
@@ -572,6 +588,10 @@ func (m *Manager) handle(ms msg) {
 		m.failWaiters()
 		return
 	}
+	if ms.measure != "" {
+		m.remeasure(ms.measure)
+		return
+	}
 	if ms.bg {
 		m.outstanding--
 	}
@@ -686,7 +706,9 @@ func (m *Manager) execute(a Action) Event {
 			return nil
 		}
 		delete(m.waiters, a.Req)
-		m.answers = append(m.answers, answer{to: w, res: result{model: a.Model, endpoint: m.insts[a.Model].Endpoint, err: a.Err}})
+		res := result{model: a.Model, endpoint: m.insts[a.Model].Endpoint, err: a.Err}
+		res.remeasure = a.Err == nil && m.wantsRemeasure(a.Model)
+		m.answers = append(m.answers, answer{to: w, res: res})
 	case Load:
 		if m.closing.Load() {
 			return Loaded{Model: a.Model, Err: errShuttingDown}

@@ -214,6 +214,14 @@ type (
 		Model string
 		Err   error
 	}
+	// Measured reports a measurement of a loaded model's VRAM after its
+	// load (a runtime that loads its weights on the first request). 0 is
+	// no measurement. It changes what the next load reserves, not the
+	// current reservation, like the measurement in Loaded.
+	Measured struct {
+		Model string
+		MiB   int
+	}
 )
 
 func (Request) isEvent()      {}
@@ -230,6 +238,7 @@ func (Tick) isEvent()         {}
 func (SetStandby) isEvent()   {}
 func (Slept) isEvent()        {}
 func (Woken) isEvent()        {}
+func (Measured) isEvent()     {}
 
 // Action is an output of Decide.
 type Action interface{ isAction() }
@@ -310,6 +319,11 @@ func Decide(s *State, now time.Time, ev Event) []Action {
 		d.slept(ev)
 	case Woken:
 		d.woken(ev)
+	case Measured:
+		if m := s.Models[ev.Model]; m != nil && ev.MiB > 0 && ev.MiB != m.LearnedMiB {
+			m.LearnedMiB = ev.MiB
+			d.emit(Save{})
+		}
 	}
 	d.schedule()
 	return d.out

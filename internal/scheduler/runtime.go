@@ -162,6 +162,44 @@ func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instan
 	return inst, measured, nil
 }
 
+// lazyRatio: a runtime measured below 1/lazyRatio of its model's estimate
+// at load probably loads its weights on the first request (speaches).
+const lazyRatio = 10
+
+// wantsRemeasure reports whether a request admitted to model id should
+// report its answer: the model's VRAM is measured below a tenth of its
+// estimate, and not measured again yet in this load. Runs on the loop.
+func (m *Manager) wantsRemeasure(id string) bool {
+	mod, inst := m.core.Models[id], m.insts[id]
+	return m.cfg.GPU != nil && mod != nil && inst.PID > 0 && mod.LearnedMiB*lazyRatio < mod.EstimateMiB &&
+		m.remeasured[id] != m.instEpoch[id]
+}
+
+// remeasure measures the VRAM of model id again after its runtime's first
+// successful answer (decision 13 of the M6 plan): speaches loads the model
+// on the first request, so at load its runtime holds next to nothing. Once
+// per load; the measurement replaces the learned figure like the one at
+// load. Runs on the loop.
+func (m *Manager) remeasure(id string) {
+	mod := m.core.Models[id]
+	if !m.wantsRemeasure(id) || (mod.Phase != Ready && mod.Phase != Draining) {
+		return
+	}
+	m.remeasured[id] = m.instEpoch[id]
+	pid, estimate := m.insts[id].PID, mod.EstimateMiB
+	m.background(func() msg {
+		ctx, cancel := context.WithTimeout(m.runCtx, removeTimeout)
+		defer cancel()
+		mib, err := m.cfg.GPU.ProcessMiB(ctx, pid)
+		if err != nil {
+			m.log.Warn("measuring VRAM after the first answer", "model", id, "err", err)
+			return msg{ev: Measured{Model: id}}
+		}
+		m.log.Info("model measured after its first answer", "model", id, "vram_mib", mib, "estimate_mib", estimate)
+		return msg{ev: Measured{Model: id, MiB: mib}}
+	})
+}
+
 var errExited = errors.New("runtime exited")
 
 // waitReady polls the runtime until it answers, and gives up early when its
