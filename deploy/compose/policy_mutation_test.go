@@ -52,6 +52,15 @@ func TestServicePolicyRejects(t *testing.T) {
 		{"ca in the docker group", set("ca", "group_add", []any{"${DOCKER_GID:?set DOCKER_GID in .env}"}), "ca: group_add"},
 		{"root user", set("postgres", "user", "0:0"), "postgres: user"},
 		{"not read-only", set("litellm", "read_only", false), "litellm: read_only"},
+		{"prometheus as root", set("prometheus", "user", "0:0"), "prometheus: user"},
+		{"prometheus on the host network", set("prometheus", "network_mode", "host"), "prometheus: network_mode"},
+		{"prometheus not read-only", set("prometheus", "read_only", false), "prometheus: read_only"},
+		{"prometheus without a pids limit", set("prometheus", "pids_limit", 0), "prometheus: pids_limit"},
+		{"grafana with a capability", set("grafana", "cap_add", []any{"NET_BIND_SERVICE"}), "grafana: cap_add"},
+		{"grafana as root", set("grafana", "user", "472:0"), "grafana: user"},
+		{"grafana not read-only", set("grafana", "read_only", false), "grafana: read_only"},
+		{"grafana unpinned", set("grafana", "image", "grafana/grafana:latest"), "grafana: image"},
+		{"grafana without a memory limit", set("grafana", "mem_limit", ""), "grafana: mem_limit"},
 	}
 	data, err := os.ReadFile("compose.yaml")
 	if err != nil {
@@ -110,6 +119,15 @@ func TestMTLSWiringRejects(t *testing.T) {
 	volume := func(source string, readOnly bool) map[string]any {
 		return map[string]any{"type": "bind", "source": source, "target": "/x", "read_only": readOnly}
 	}
+	replaceVolume := func(name string, i int, v any) func(map[string]any) {
+		return func(services map[string]any) { svc(services, name)["volumes"].([]any)[i] = v }
+	}
+	setEnv := func(name, key string, v any) func(map[string]any) {
+		return func(services map[string]any) { svc(services, name)["environment"].(map[string]any)[key] = v }
+	}
+	delEnv := func(name, key string) func(map[string]any) {
+		return func(services map[string]any) { delete(svc(services, name)["environment"].(map[string]any), key) }
+	}
 	both := func(fs ...func(map[string]any)) func(map[string]any) {
 		return func(services map[string]any) {
 			for _, f := range fs {
@@ -163,6 +181,32 @@ func TestMTLSWiringRejects(t *testing.T) {
 		{"caddy health without its sidecar", del("caddy", "healthcheck"), "caddy: healthcheck"},
 		{"litellm health without its sidecar", set("litellm", "healthcheck", map[string]any{"test": []any{"CMD", "true"}}), "litellm: healthcheck"},
 		{"litellm on every interface", set("litellm", "command", []any{"--config", "/etc/litellm/config.yaml", "--host", "0.0.0.0", "--port", "4000"}), "litellm: command"},
+		{"vramgate issues no prometheus leaf", replaceArg("vramgate", "--mtls-issue=caddy,litellm,prometheus", "--mtls-issue=caddy,litellm"), "vramgate: --mtls-issue="},
+		{"prometheus lifecycle API", appendTo("prometheus", "command", "--web.enable-lifecycle"), "prometheus: command"},
+		{"prometheus admin API", appendTo("prometheus", "command", "--web.enable-admin-api"), "prometheus: command"},
+		{"prometheus remote-write receiver", appendTo("prometheus", "command", "--web.enable-remote-write-receiver"), "prometheus: command"},
+		{"prometheus retention by flag", appendTo("prometheus", "command", "--storage.tsdb.retention.time=1y"), "prometheus: command"},
+		{"prometheus reads litellm's key", appendTo("prometheus", "volumes", volume(dataDir+"/certs/litellm", true)), "prometheus: mounts"},
+		{"prometheus certificates writable", replaceVolume("prometheus", 2, volume(dataDir+"/certs/prometheus", false)), "prometheus: mounts"},
+		{"prometheus mounts the data directory", appendTo("prometheus", "volumes", volume(dataDir, true)), "prometheus: mounts"},
+		{"prometheus mounts another file", appendTo("prometheus", "volumes", "./litellm/prod.yaml:/x:ro"), "prometheus: volumes"},
+		{"prometheus config writable", replaceVolume("prometheus", 0, map[string]any{"type": "bind", "source": "./prometheus/prometheus.yml", "target": "/etc/prometheus/prometheus.yml"}), "prometheus: volumes"},
+		{"prometheus as nobody", set("prometheus", "user", "65534:65534"), "prometheus: user"},
+		{"prometheus publishes", set("prometheus", "ports", []any{"9090:9090"}), "prometheus: ports"},
+		{"prometheus with a secret", appendTo("prometheus", "secrets", "litellm_master_key"), "prometheus: secrets"},
+		{"grafana reads a certificate directory", appendTo("grafana", "volumes", volume(dataDir+"/certs/prometheus", true)), "grafana: mounts"},
+		{"grafana mounts the docker socket's group dir", appendTo("grafana", "volumes", "/var/lib/docker:/x:ro"), "grafana: volumes"},
+		{"grafana gets the CA passphrase", appendTo("grafana", "secrets", "ca_passphrase"), "grafana: secrets"},
+		{"grafana without its password", del("grafana", "secrets"), "grafana: secrets"},
+		{"grafana anonymous", setEnv("grafana", "GF_AUTH_ANONYMOUS_ENABLED", "true"), "grafana: environment GF_AUTH_ANONYMOUS_ENABLED"},
+		{"grafana reports usage", delEnv("grafana", "GF_ANALYTICS_REPORTING_ENABLED"), "grafana: environment GF_ANALYTICS_REPORTING_ENABLED"},
+		{"grafana installs plugins", delEnv("grafana", "GF_PLUGINS_PREINSTALL_DISABLED"), "grafana: environment GF_PLUGINS_PREINSTALL_DISABLED"},
+		{"grafana with an extra setting", setEnv("grafana", "GF_AUTH_ANONYMOUS_ORG_ROLE", "Admin"), "grafana: environment GF_AUTH_ANONYMOUS_ORG_ROLE"},
+		{"grafana setting as a boolean", setEnv("grafana", "GF_AUTH_ANONYMOUS_ENABLED", false), "grafana: environment GF_AUTH_ANONYMOUS_ENABLED"},
+		{"grafana as the orchestrator's uid", set("grafana", "user", vramgateUser), "grafana: user"},
+		{"grafana publishes", set("grafana", "ports", []any{"3000:3000"}), "grafana: ports"},
+		{"grafana listener on every interface", set("caddy-sidecar", "ports", []any{
+			"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001", "13000:13000"}), "caddy-sidecar: ports"},
 	}
 	data, err := os.ReadFile("compose.yaml")
 	if err != nil {

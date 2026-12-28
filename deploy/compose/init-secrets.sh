@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Creates the secrets of the compose stack: the LiteLLM master key, the
 # Postgres password, the CA passphrase (the intermediate key, given to the
-# orchestrator) and the root CA passphrase (the root key, given only to the
-# ca tool), one file each in DIR (default: secrets/ next to this script).
-# Existing files are kept: the Postgres password is fixed in the database
-# volume when it is first created, the passphrases in the encrypted keys of
-# vramgate ca init.
+# orchestrator), the root CA passphrase (the root key, given only to the
+# ca tool) and Grafana's admin password, one file each in DIR (default:
+# secrets/ next to this script). Existing files are kept: the Postgres
+# password is fixed in the database volume when it is first created, the
+# passphrases in the encrypted keys of vramgate ca init, and Grafana's
+# password in its volume when its admin user is created on the first start.
 #
 # Move ca_root_passphrase off this machine after ca init, with the root key
 # (README.md, mTLS): it is written only together with a new ca_passphrase,
 # so a later run does not put a new, useless one in its place.
 #
 # Compose mounts file secrets with the host file's owner and mode, so the
-# files are 0644 (readable by the container users 65534 and 70, and by the
-# vramgate user) inside a 0700 directory (not readable by other host users).
+# files are 0644 (readable by the container users 65534, 70 and 472, and by
+# the vramgate user) inside a 0700 directory (not readable by other host
+# users).
 #
 # Once VRAMGATE_CA_ROOT is set (in the environment or .env), it first runs
 # check-ca-settings.sh and refuses to write anything if the settings would
@@ -52,3 +54,4 @@ else
   write ca_root_passphrase "$(openssl rand -hex 32)"
 fi
 write ca_passphrase "$(openssl rand -hex 32)"
+write grafana_admin_password "$(openssl rand -hex 24)"

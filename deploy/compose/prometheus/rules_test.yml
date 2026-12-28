@@ -1,0 +1,177 @@
+# Unit tests of rules.yml: promtool test rules rules_test.yml (run by
+# test/compose/promtool.sh). Each alert fires on its condition, not before
+# its "for" has passed, and not on the series next to it. Series carry the
+# labels of the real scrape (job vramgate, instance vramgate:8090).
+rule_files:
+  - rules.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: certificate expiry under 48 h
+    interval: 1m
+    input_series:
+      # 50 h left, one hour less per minute: 47 h at 3m.
+      - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="litellm"}'
+        values: '180000-3600x5'
+      # The intermediate, a year away.
+      - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="intermediate-ca"}'
+        values: '31536000x5'
+    alert_rule_test:
+      # 48 h exactly is not under 48 h.
+      - eval_time: 2m
+        alertname: VramgateCertificateExpiring
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: VramgateCertificateExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: vramgate
+              instance: vramgate:8090
+              service: litellm
+            exp_annotations:
+              summary: "Certificate litellm expires in 1d 23h 0m 0s"
+              description: "Renewals are failing or the intermediate CA is about to expire. Check vramgate health and the orchestrator's log; runbook: cert expiry."
+
+  - name: a failed model
+    interval: 1m
+    input_series:
+      - series: 'vramgate_model_state{job="vramgate",instance="vramgate:8090",model="qwen",state="failed"}'
+        values: '0 0 1 1'
+      - series: 'vramgate_model_state{job="vramgate",instance="vramgate:8090",model="qwen",state="ready"}'
+        values: '1 1 0 0'
+      - series: 'vramgate_model_state{job="vramgate",instance="vramgate:8090",model="bge",state="failed"}'
+        values: '0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: VramgateModelFailed
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: VramgateModelFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: vramgate
+              instance: vramgate:8090
+              model: qwen
+              state: failed
+            exp_annotations:
+              summary: "Model qwen failed"
+              description: "Its load failed or its runtime kept crashing (the circuit breaker is open): requests for it get 503. vramgate models status shows the reason."
+
+  - name: VRAM reservations over 95 % of the budget for 10 minutes
+    interval: 1m
+    input_series:
+      # A budget of 8 GiB; 7.8 GiB (97.5 %) reserved from 0m.
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="budget",model=""}'
+        values: '8589934592x15'
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="reserved",model=""}'
+        values: '8375186227x15'
+      # Per-model reservations and the used total do not count on their own.
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="reserved",model="qwen"}'
+        values: '8589934592x15'
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="used",model=""}'
+        values: '8589934592x15'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: VramgateVRAMPressure
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: VramgateVRAMPressure
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: vramgate
+              instance: vramgate:8090
+            exp_annotations:
+              summary: "VRAM reservations at 97.5% of the budget"
+              description: "Loads of on-demand models wait for evictions or fail with 503. Deactivate unused models or raise the budget."
+
+  - name: VRAM at 95 % exactly does not alert
+    interval: 1m
+    input_series:
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="budget",model=""}'
+        values: '1000x15'
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="reserved",model=""}'
+        values: '950x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: VramgateVRAMPressure
+        exp_alerts: []
+
+  - name: a runtime restart loop
+    interval: 1m
+    input_series:
+      # One loss a minute up to 4, then none.
+      - series: 'vramgate_runtime_restarts_total{job="vramgate",instance="vramgate:8090",model="qwen"}'
+        values: '0 1 2 3 4x20'
+      - series: 'vramgate_runtime_restarts_total{job="vramgate",instance="vramgate:8090",model="bge"}'
+        values: '0x24'
+    alert_rule_test:
+      # Three in 15 minutes are not more than three.
+      - eval_time: 3m
+        alertname: VramgateRuntimeRestartLoop
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: VramgateRuntimeRestartLoop
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: vramgate
+              instance: vramgate:8090
+              model: qwen
+            exp_annotations:
+              summary: "The runtime of qwen was lost 4 times in 15 minutes"
+              description: "It crashes, is OOM-killed or fails to wake. Check its container log (docker logs vramgate-<instance>-<model>)."
+      # Fifteen quiet minutes later it resolves.
+      - eval_time: 20m
+        alertname: VramgateRuntimeRestartLoop
+        exp_alerts: []
+
+  - name: the scrape fails for 2 minutes
+    interval: 1m
+    input_series:
+      - series: 'up{job="vramgate",instance="vramgate:8090"}'
+        values: '1 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: VramgateDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: VramgateDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: vramgate
+              instance: vramgate:8090
+            exp_annotations:
+              summary: "Prometheus cannot scrape the orchestrator (vramgate:8090)"
+              description: "The orchestrator is down, or the mTLS scrape fails (Prometheus' certificate, the orchestrator's /metrics). Prometheus' targets page shows the error."
+
+  - name: health failing for 2 minutes
+    interval: 1m
+    input_series:
+      - series: 'vramgate_health_status{job="vramgate",instance="vramgate:8090",status="failing"}'
+        values: '0 1 1 1 1'
+      - series: 'vramgate_health_status{job="vramgate",instance="vramgate:8090",status="degraded"}'
+        values: '1 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: VramgateNotReady
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: VramgateNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: vramgate
+              instance: vramgate:8090
+              status: failing
+            exp_annotations:
+              summary: "The orchestrator's health is failing"
+              description: "A certificate has expired or was never issued, or the intermediate CA expired. vramgate health shows the reasons."
+      # Degraded alone does not alert.
+      - eval_time: 0m
+        alertname: VramgateNotReady
+        exp_alerts: []

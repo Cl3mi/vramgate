@@ -15,6 +15,11 @@
 # in it (network_mode), speaking plain HTTP on loopback only: a crash or
 # restart of Caddy or LiteLLM rejoins the sidecar's namespace.
 #
+# Prometheus scrapes the orchestrator's /metrics over mTLS as the identity
+# prometheus and evaluates the alert rules; Grafana shows its dashboard
+# through Caddy's loopback-only listener. Both are on the control network
+# only, without internet access.
+#
 # Every service runs as a non-root user on a read-only root filesystem with
 # all capabilities dropped (checked by compose_test.go). Bind mounts use the
 # long syntax with create_host_path: false, so a missing file fails the start
@@ -87,6 +92,8 @@ services:
       - "${VRAMGATE_HTTPS_PORT:-443}:8443"
       # The admin listener (LiteLLM key API): host loopback only.
       - "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"
+      # Grafana through Caddy: host loopback only (an SSH tunnel).
+      - "127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}:13000"
     networks:
       edge:
         ipv4_address: ${VRAMGATE_EDGE_IP:-10.231.88.10}
@@ -250,7 +257,7 @@ services:
       - --mtls=required
       - --pki-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki
       - --mtls-certs-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs
-      - --mtls-issue=caddy,litellm
+      - --mtls-issue=caddy,litellm,prometheus
       - --mtls-allow=litellm,prometheus
       - --mtls-leaf-ttl=${VRAMGATE_LEAF_TTL:-168h}
     volumes:
@@ -276,6 +283,115 @@ services:
     depends_on:
       docker-proxy:
         condition: service_started
+
+  # Metrics and alert rules (prometheus/prometheus.yml, rules.yml): scrapes
+  # vramgate:8090/metrics over mTLS with its own leaf, which it reads again
+  # on every scrape, so rotation needs no restart. No lifecycle or admin API
+  # (the command is pinned by compose_test.go). Its API (:9090, plain HTTP)
+  # is on the control network only, for Grafana.
+  prometheus:
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    restart: unless-stopped
+    # The owner of its certificate files (key 0600, published by vramgate),
+    # like the sidecars; the storage directory is this account's as well.
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 1g
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.listen-address=0.0.0.0:9090
+    volumes:
+      - {type: bind, source: ./prometheus/prometheus.yml, target: /etc/prometheus/prometheus.yml, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./prometheus/rules.yml, target: /etc/prometheus/rules.yml, read_only: true, bind: {create_host_path: false}}
+      # Only its own certificate directory, as for the sidecars.
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/prometheus", target: /certs, read_only: true, bind: {create_host_path: false}}
+      # A directory of the vramgate account (README.md, Setup step 1): the
+      # image's /prometheus belongs to nobody, which a named volume would
+      # copy. Outside the data directory, so the orchestrator does not mount
+      # the TSDB, nor walk it in its root-key scan.
+      - {type: bind, source: "${VRAMGATE_PROMETHEUS_DATA:?set VRAMGATE_PROMETHEUS_DATA in .env}", target: /prometheus, bind: {create_host_path: false}}
+    networks: [control]
+    healthcheck:
+      test: ["CMD", "/bin/promtool", "check", "ready", "--url=http://127.0.0.1:9090"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      # vramgate is healthy only after it has issued the certificates.
+      vramgate:
+        condition: service_healthy
+
+  # Dashboards (grafana/): the Prometheus datasource and the vramgate
+  # dashboard are provisioned from files. Reached only through Caddy's
+  # listener on the host's loopback (:13000); its own port is not
+  # published. Grafana -> Prometheus is plain HTTP on the control network.
+  grafana:
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
+    restart: unless-stopped
+    # The image's uid, with a group of its own instead of root's: not the
+    # orchestrator's uid, and the owner of the named volume.
+    user: "472:472"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Grafana's backend plugins run as processes of their own.
+    pids_limit: 512
+    mem_limit: 1g
+    tmpfs: [/tmp]
+    # Keys from Grafana v13.4.0's conf/defaults.ini (README.md, Observability).
+    environment:
+      # Logs to stdout only: no log files on the read-only root.
+      GF_LOG_MODE: "console"
+      # Read once, when the admin user is created on the first start.
+      GF_SECURITY_ADMIN_PASSWORD__FILE: "/run/secrets/grafana_admin_password"
+      # Every request logs in; no self sign-up.
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # No phone-home (Grafana is on the internal network anyway):
+      # usage statistics to stats.grafana.org,
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      # version checks of Grafana and its plugins against grafana.com,
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      # links to Grafana's feedback forms,
+      GF_ANALYTICS_FEEDBACK_LINKS_ENABLED: "false"
+      # avatars from gravatar.com (hashes of the users' e-mail addresses),
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      # the news feed from grafana.com,
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # plugin downloads from grafana.com at start, the plugin catalog
+      # (installs and updates from the UI) and the plugin-signing key fetched
+      # from grafana.com every 10 days (the bundled key is used),
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PLUGIN_ADMIN_ENABLED: "false"
+      GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED: "true"
+      # publishing snapshots to snapshots.raintank.io, public (unauthenticated)
+      # dashboard links and the migration to Grafana Cloud.
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_PUBLIC_DASHBOARDS_ENABLED: "false"
+      GF_CLOUD_MIGRATION_ENABLED: "false"
+    volumes:
+      - {type: bind, source: ./grafana/provisioning, target: /etc/grafana/provisioning, read_only: true, bind: {create_host_path: false}}
+      - {type: bind, source: ./grafana/dashboards, target: /etc/grafana/dashboards, read_only: true, bind: {create_host_path: false}}
+      # A new named volume takes the image's ownership (uid 472).
+      - grafana-data:/var/lib/grafana
+    secrets: [grafana_admin_password]
+    networks: [control]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      # The first start migrates its database.
+      start_period: 60s
+    depends_on:
+      prometheus:
+        condition: service_healthy
 
   # Allows exactly the Docker API calls of internal/backend/docker (pinned
   # by TestSocketProxyAllowlist there). It does not filter create bodies
@@ -399,6 +515,9 @@ secrets:
   # Only the ca tool: keep it off the box after ca init (README.md, mTLS).
   ca_root_passphrase:
     file: ${VRAMGATE_SECRETS:-./secrets}/ca_root_passphrase
+  grafana_admin_password:
+    file: ${VRAMGATE_SECRETS:-./secrets}/grafana_admin_password
 
 volumes:
   pgdata:
+  grafana-data:

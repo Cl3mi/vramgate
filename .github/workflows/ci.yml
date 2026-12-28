@@ -35,7 +35,9 @@ jobs:
           version: v2.16.0
 
   # The whole compose stack with fake runtimes (no GPU): keys, limits, the
-  # edge allowlist, isolation and privacy (test/compose/run.sh).
+  # edge allowlist, isolation and privacy, metrics, the running containers'
+  # policy and egress (test/compose/run.sh). First the Prometheus
+  # configuration and the alert rules' unit tests (promtool).
   compose:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -47,4 +49,5 @@ jobs:
         with:
           go-version-file: go.mod
       - run: docker compose version
+      - run: make prometheus-check
       - run: make compose-test

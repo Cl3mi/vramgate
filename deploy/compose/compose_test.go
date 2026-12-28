@@ -186,8 +186,10 @@ func policyViolations(t *testing.T, data []byte) []string {
 		if s.MemLimit == "" {
 			bad("%s: mem_limit is not set", name)
 		}
-		if uid, _, _ := strings.Cut(s.User, ":"); uid == "" || uid == "0" || uid == "root" {
-			bad("%s: user %q is not a non-root user", name, s.User)
+		// The primary group too: root's group reads what the image leaves to
+		// it (the Grafana image's own user is 472 in group 0).
+		if uid, gid, _ := strings.Cut(s.User, ":"); uid == "" || uid == "0" || uid == "root" || gid == "0" || gid == "root" {
+			bad("%s: user %q is not a non-root user and group", name, s.User)
 		}
 		volumes, _ := raw.Services[name]["volumes"].([]any)
 		for _, vol := range volumes {
@@ -264,6 +266,9 @@ func TestNetworks(t *testing.T) {
 		"docker-proxy":    {"docker-api"},
 		"pull":            {"egress"},
 		"ca":              nil,
+		// Internal only: Grafana has no way out (it phones home by default).
+		"prometheus": {"control"},
+		"grafana":    {"control"},
 	}
 	if got := slices.Sorted(maps.Keys(f.Services)); !slices.Equal(got, slices.Sorted(maps.Keys(members))) {
 		t.Fatalf("services %v, want %v", got, slices.Sorted(maps.Keys(members)))
@@ -319,8 +324,8 @@ func TestCaddyBindsEdgeOnly(t *testing.T) {
 			t.Errorf("Caddyfile site %q does not start with bind {$VRAMGATE_EDGE_IP}", line)
 		}
 	}
-	if sites != 2 {
-		t.Errorf("Caddyfile has %d sites, want 2 (:8443 and :4001)", sites)
+	if sites != 3 {
+		t.Errorf("Caddyfile has %d sites, want 3 (:8443, :4001 and :13000)", sites)
 	}
 }
 
@@ -375,13 +380,16 @@ type wiring struct {
 const (
 	dataDir = "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}"
 	caRoot  = "${VRAMGATE_CA_ROOT:?set VRAMGATE_CA_ROOT in .env}"
+	// Prometheus' storage, outside the data directory: the orchestrator does
+	// not mount it, and its root-key scan does not walk the TSDB.
+	promData = "${VRAMGATE_PROMETHEUS_DATA:?set VRAMGATE_PROMETHEUS_DATA in .env}"
 )
 
 var wantWiring = map[string]wiring{
 	"vramgate": {
 		first: "serve",
 		flags: map[string]string{
-			"listen": "0.0.0.0:8090", "mtls": "required", "mtls-allow": "litellm,prometheus", "mtls-issue": "caddy,litellm",
+			"listen": "0.0.0.0:8090", "mtls": "required", "mtls-allow": "litellm,prometheus", "mtls-issue": "caddy,litellm,prometheus",
 			"pki-dir": dataDir + "/pki", "mtls-certs-dir": dataDir + "/certs",
 			"runtime-network": "${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}",
 			"gpu":             "${VRAMGATE_GPU:-nvidia-smi}", "vram-budget-mib": "${VRAMGATE_VRAM_BUDGET_MIB:-0}",
@@ -414,16 +422,19 @@ var wantSecrets = map[string][]string{
 	"postgres": {"postgres_password"},
 	"vramgate": {"ca_passphrase"},
 	"ca":       {"ca_passphrase", "ca_root_passphrase"},
+	"grafana":  {"grafana_admin_password"},
 }
 
-// wantMounts are, per service, the mounts from the data directory or the
-// root key directory (source -> read-only); the others have none.
+// wantMounts are, per service, the mounts from the data directory, the
+// root key directory or Prometheus' storage (source -> read-only); the
+// others have none. Grafana gets no certificate directory.
 var wantMounts = map[string]map[string]bool{
 	"vramgate":        {dataDir: false},
 	"caddy-sidecar":   {dataDir + "/certs/caddy": true},
 	"litellm-sidecar": {dataDir + "/certs/litellm": true},
 	"pull":            {dataDir + "/models": false},
 	"ca":              {dataDir + "/pki": false, caRoot: false},
+	"prometheus":      {dataDir + "/certs/prometheus": true, promData: false},
 }
 
 // wantEntrypoints are the only entrypoints; the orchestrator and the
@@ -434,10 +445,93 @@ var wantEntrypoints = map[string][]string{
 	"ca":      {"/vramgate", "ca"},
 }
 
-// wantPorts: only the caddy sidecar publishes, the admin listener on the
-// host's loopback only.
+// wantPorts: only the caddy sidecar publishes, the admin listener and
+// Grafana (through Caddy) on the host's loopback only.
 var wantPorts = map[string][]string{
-	"caddy-sidecar": {"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001"},
+	"caddy-sidecar": {
+		"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001",
+		"127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}:13000",
+	},
+}
+
+// wantVolumes are the complete volume lists (source>target, ":ro" if
+// read-only) of the services that need nothing beyond their own files:
+// Prometheus its configuration, its certificate directory and its
+// storage; Grafana its provisioning, the dashboards and its named volume.
+var wantVolumes = map[string][]string{
+	"prometheus": {
+		"./prometheus/prometheus.yml>/etc/prometheus/prometheus.yml:ro",
+		"./prometheus/rules.yml>/etc/prometheus/rules.yml:ro",
+		dataDir + "/certs/prometheus>/certs:ro",
+		promData + ">/prometheus",
+	},
+	"grafana": {
+		"./grafana/provisioning>/etc/grafana/provisioning:ro",
+		"./grafana/dashboards>/etc/grafana/dashboards:ro",
+		"grafana-data>/var/lib/grafana",
+	},
+}
+
+// wantCommands are commands pinned whole. Prometheus: no lifecycle or admin
+// API, no remote-write or OTLP receiver, retention in prometheus.yml.
+var wantCommands = map[string][]string{
+	"prometheus": {
+		"--config.file=/etc/prometheus/prometheus.yml",
+		"--storage.tsdb.path=/prometheus",
+		"--web.listen-address=0.0.0.0:9090",
+	},
+}
+
+// grafanaUser is the Grafana image's own uid, with a group of the same
+// number instead of the image's root group: not the orchestrator's uid,
+// whose processes the orchestrator can reach through /proc (host PID
+// namespace), and the owner of the named volume's copy of the image's
+// /var/lib/grafana.
+const grafanaUser = "472:472"
+
+// wantGrafanaEnv is Grafana's whole environment, so that no setting comes
+// back unnoticed. The keys are Grafana v13.4.0's (conf/defaults.ini).
+var wantGrafanaEnv = map[string]string{
+	"GF_LOG_MODE":                      "console",
+	"GF_SECURITY_ADMIN_PASSWORD__FILE": "/run/secrets/grafana_admin_password",
+	"GF_AUTH_ANONYMOUS_ENABLED":        "false",
+	"GF_USERS_ALLOW_SIGN_UP":           "false",
+	// Phone-home and outbound features, all off.
+	"GF_ANALYTICS_REPORTING_ENABLED":           "false",
+	"GF_ANALYTICS_CHECK_FOR_UPDATES":           "false",
+	"GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES":    "false",
+	"GF_ANALYTICS_FEEDBACK_LINKS_ENABLED":      "false",
+	"GF_SECURITY_DISABLE_GRAVATAR":             "true",
+	"GF_NEWS_NEWS_FEED_ENABLED":                "false",
+	"GF_PLUGINS_PREINSTALL_DISABLED":           "true",
+	"GF_PLUGINS_PLUGIN_ADMIN_ENABLED":          "false",
+	"GF_PLUGINS_PUBLIC_KEY_RETRIEVAL_DISABLED": "true",
+	"GF_SNAPSHOTS_EXTERNAL_ENABLED":            "false",
+	"GF_PUBLIC_DASHBOARDS_ENABLED":             "false",
+	"GF_CLOUD_MIGRATION_ENABLED":               "false",
+}
+
+// volumeSpec is a volume entry as source>target, with ":ro" if read-only.
+func volumeSpec(vol any) string {
+	switch m := vol.(type) {
+	case string:
+		parts := strings.Split(m, ":")
+		spec := parts[0]
+		if len(parts) > 1 {
+			spec += ">" + parts[1]
+		}
+		if len(parts) > 2 && parts[2] == "ro" {
+			spec += ":ro"
+		}
+		return spec
+	case map[string]any:
+		spec := fmt.Sprintf("%v>%v", m["source"], m["target"])
+		if ro, _ := m["read_only"].(bool); ro {
+			spec += ":ro"
+		}
+		return spec
+	}
+	return fmt.Sprint(vol)
 }
 
 // wiringViolations checks the wiring of a compose file.
@@ -446,9 +540,10 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 	f := parse(t, raw)
 	var doc struct {
 		Services map[string]struct {
-			Secrets     []string `yaml:"secrets"`
-			Volumes     []any    `yaml:"volumes"`
-			Entrypoint  []string `yaml:"entrypoint"`
+			Secrets     []string       `yaml:"secrets"`
+			Volumes     []any          `yaml:"volumes"`
+			Entrypoint  []string       `yaml:"entrypoint"`
+			Environment map[string]any `yaml:"environment"`
 			Healthcheck struct {
 				Test []string `yaml:"test"`
 			} `yaml:"healthcheck"`
@@ -499,10 +594,19 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 			bad("%s: entrypoint %v, want %v", name, s.Entrypoint, wantEntrypoints[name])
 		}
 		mounts := map[string]bool{}
+		var volumes []string
 		for _, vol := range s.Volumes {
-			if source, readOnly := mount(vol); strings.Contains(source, "${VRAMGATE_DATA") || strings.Contains(source, "${VRAMGATE_CA_ROOT") {
+			volumes = append(volumes, volumeSpec(vol))
+			if source, readOnly := mount(vol); strings.Contains(source, "${VRAMGATE_DATA") || strings.Contains(source, "${VRAMGATE_CA_ROOT") ||
+				strings.Contains(source, "${VRAMGATE_PROMETHEUS_DATA") {
 				mounts[source] = readOnly
 			}
+		}
+		if want, ok := wantVolumes[name]; ok && !slices.Equal(volumes, want) {
+			bad("%s: volumes %v, want %v", name, volumes, want)
+		}
+		if want, ok := wantCommands[name]; ok && !slices.Equal(f.Services[name].Command, want) {
+			bad("%s: command %v, want %v", name, f.Services[name].Command, want)
 		}
 		if want := wantMounts[name]; !maps.Equal(mounts, want) {
 			bad("%s: mounts %v, want %v", name, mounts, want)
@@ -570,6 +674,33 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 	}
 	if u := f.Services["ca"].User; u != caUser {
 		bad("ca: user %q, want %q", u, caUser)
+	}
+	// Prometheus reads its key (0600) as its owner, like the sidecars.
+	if u := f.Services["prometheus"].User; u != vramgateUser {
+		bad("prometheus: user %q, want %q", u, vramgateUser)
+	}
+	if u := f.Services["grafana"].User; u != grafanaUser {
+		bad("grafana: user %q, want %q", u, grafanaUser)
+	}
+	env := map[string]string{}
+	for k, val := range doc.Services["grafana"].Environment {
+		s, ok := val.(string)
+		if !ok {
+			bad("grafana: environment %s is %v (%T), want a quoted string", k, val, val)
+		}
+		env[k] = s
+	}
+	if !maps.Equal(env, wantGrafanaEnv) {
+		for _, k := range slices.Sorted(maps.Keys(wantGrafanaEnv)) {
+			if env[k] != wantGrafanaEnv[k] {
+				bad("grafana: environment %s=%q, want %q", k, env[k], wantGrafanaEnv[k])
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(env)) {
+			if _, ok := wantGrafanaEnv[k]; !ok {
+				bad("grafana: environment %s=%q is not expected", k, env[k])
+			}
+		}
 	}
 	// The ca tool sees the pki dir and the root key directory at their host
 	// paths, so --data-dir checks the host's layout.

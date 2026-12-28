@@ -35,8 +35,8 @@ TMP=$(mktemp -d)
 # The runtimes (uid 65534) read the model store below it.
 chmod 0755 "$TMP"
 # Port 0: Docker picks free ports, read back after compose up.
-export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0
-export VRAMGATE_DATA=$TMP/data VRAMGATE_RUN=$TMP/run VRAMGATE_CA_ROOT=$TMP/ca-root
+export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0 VRAMGATE_GRAFANA_PORT=0
+export VRAMGATE_DATA=$TMP/data VRAMGATE_RUN=$TMP/run VRAMGATE_CA_ROOT=$TMP/ca-root VRAMGATE_PROMETHEUS_DATA=$TMP/prometheus
 VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
 DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
@@ -140,7 +140,8 @@ if VRAMGATE_CA_ROOT=$TMP/ca-root-link deploy/compose/check-ca-settings.sh 2>/dev
 fi
 # The bind-mount sources of the ca service and the sidecars (README.md, Setup).
 ca_dirs_create
-install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
+install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm" "$VRAMGATE_DATA/certs/prometheus" \
+  "$VRAMGATE_PROMETHEUS_DATA"
 sed -e "s|127\.0\.0\.1:5000/|$REGISTRY_ADDR/|" -e "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
 go run ./test/compose/seed --catalog "$VRAMGATE_CATALOG" --store "$VRAMGATE_DATA/models"
 go build -o "$TMP/vramgate" ./cmd/vramgate

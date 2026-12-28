@@ -60,9 +60,9 @@ for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api v
 done
 
 TMP=$(mktemp -d)
-export VRAMGATE_DATA VRAMGATE_RUN=$TMP/run VRAMGATE_CA_ROOT=$TMP/ca-root
+export VRAMGATE_DATA VRAMGATE_RUN=$TMP/run VRAMGATE_CA_ROOT=$TMP/ca-root VRAMGATE_PROMETHEUS_DATA=$TMP/prometheus
 # Port 0: Docker picks free ports, read back after compose up.
-export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0
+export VRAMGATE_HTTPS_PORT=127.0.0.1:0 VRAMGATE_ADMIN_PORT=0 VRAMGATE_GRAFANA_PORT=0
 VRAMGATE_UID=$(id -u)
 VRAMGATE_GID=$(id -g)
 DOCKER_GID=$(stat -c %g "$DOCKER_SOCKET")
@@ -142,7 +142,8 @@ deploy/compose/check-ca-settings.sh
 # The bind-mount sources of the ca service and the sidecars (deploy/compose/README.md, Setup).
 ca_created=1
 ca_dirs_create
-install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm"
+install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm" "$VRAMGATE_DATA/certs/prometheus" \
+  "$VRAMGATE_PROMETHEUS_DATA"
 compose --profile tools run --rm -q ca >/dev/null
 # The orchestrator's uid (this script's) cannot read the root key directory.
 [ ! -e "$VRAMGATE_DATA/pki/root.key" ] && ! ls "$VRAMGATE_CA_ROOT" >/dev/null 2>&1 ||

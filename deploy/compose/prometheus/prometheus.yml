@@ -1,0 +1,41 @@
+# Prometheus of the compose stack (design §9): scrapes the orchestrator's
+# /metrics over mTLS as the identity prometheus and evaluates the alert
+# rules in rules.yml. There is no Alertmanager in v1: firing alerts are
+# shown on Prometheus' alerts page and in Grafana (README.md, Observability).
+#
+# The client certificate is the leaf the orchestrator issues into
+# $VRAMGATE_DATA/certs/prometheus, mounted read-only at /certs. Prometheus
+# reads the three files again on every scrape (prometheus/common v0.74.0,
+# config/http_config.go: tlsRoundTripper.RoundTrip hashes them and builds a
+# new transport when they changed; the certificate and key are loaded per
+# TLS handshake), so a rotated leaf needs no restart. The compose test
+# checks it with one-minute leaves (design §13).
+global:
+  scrape_interval: 15s
+  scrape_timeout: 10s
+  evaluation_interval: 15s
+
+rule_files:
+  - rules.yml
+
+# Retention in the configuration file: the command-line flags are
+# deprecated in Prometheus 3.17. Whichever limit is reached first applies.
+storage:
+  tsdb:
+    retention:
+      time: 30d
+      size: 10GB
+
+scrape_configs:
+  - job_name: vramgate
+    scheme: https
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["vramgate:8090"]
+    tls_config:
+      ca_file: /certs/current/ca.pem
+      cert_file: /certs/current/cert.pem
+      key_file: /certs/current/key.pem
+      # The orchestrator's leaf has the DNS name vramgate (its service name).
+      server_name: vramgate
+      min_version: TLS13

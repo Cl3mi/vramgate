@@ -1,0 +1,17 @@
+# Grafana's only datasource: the stack's Prometheus, plain HTTP on the
+# internal control network (Prometheus' API has no authentication; only
+# the control network's members reach it, README.md Residual risks).
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      # Prometheus' scrape interval (prometheus.yml).
+      timeInterval: 15s

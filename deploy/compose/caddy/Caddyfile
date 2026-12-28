@@ -3,8 +3,10 @@
 # the OpenAI error format. :4001 is the admin listener (key API), published
 # on the host's loopback only and reached through an SSH tunnel. Both proxy
 # to 127.0.0.1:14000: the caddy sidecar in this network namespace, which
-# carries the requests over mTLS to LiteLLM (design §6.2). Both bind only
-# the fixed address on the edge network (VRAMGATE_EDGE_IP, set by
+# carries the requests over mTLS to LiteLLM (design §6.2). :13000 is
+# Grafana's only way in, published on the host's loopback like the admin
+# listener. All three bind only the fixed address on the edge network
+# (VRAMGATE_EDGE_IP, set by
 # compose.yaml), where Docker delivers the published ports: the namespace is
 # also on the control network, and nothing there may reach LiteLLM through
 # Caddy. With the address unset, Caddy adapts this file to no sites at all
@@ -177,4 +179,29 @@
 	bind {$VRAMGATE_EDGE_IP}
 	import access_log
 	reverse_proxy 127.0.0.1:14000
+}
+
+# Grafana: plain HTTP on a port that compose publishes on 127.0.0.1 only
+# (an SSH tunnel, as for the admin listener); Grafana checks its own login.
+# It is on the control network (grafana:3000), which Caddy's namespace
+# reaches. Headers for a browser UI rather than security_headers: a
+# no-referrer policy makes browsers send "Origin: null" on Grafana's own
+# POST requests, which its CSRF check refuses; HSTS means nothing on plain
+# HTTP, and Grafana sets its own caching of its hashed assets.
+:13000 {
+	bind {$VRAMGATE_EDGE_IP}
+	import access_log
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		-Server
+		-Via
+	}
+	reverse_proxy grafana:3000 {
+		header_down -Server
+		transport http {
+			dial_timeout 5s
+		}
+	}
 }

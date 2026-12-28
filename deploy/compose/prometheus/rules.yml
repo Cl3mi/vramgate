@@ -1,0 +1,63 @@
+# Alert rules of the compose stack (design §9). No Alertmanager in v1: the
+# alerts show on Prometheus' alerts page (/alerts) and in Grafana. Checked
+# with promtool (check rules, and test rules with rules_test.yml) by
+# test/compose/promtool.sh, which make compose-test and CI run.
+groups:
+  - name: vramgate
+    rules:
+      # A leaf is renewed at two thirds of its life (7-day leaves: with
+      # 56 h left), so under 48 h means renewals are failing. vramgate health
+      # turns degraded at the same point.
+      - alert: VramgateCertificateExpiring
+        expr: vramgate_cert_expiry_seconds < 48 * 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: "Certificate {{ $labels.service }} expires in {{ $value | humanizeDuration }}"
+          description: "Renewals are failing or the intermediate CA is about to expire. Check vramgate health and the orchestrator's log; runbook: cert expiry."
+
+      - alert: VramgateModelFailed
+        expr: vramgate_model_state{state="failed"} == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "Model {{ $labels.model }} failed"
+          description: "Its load failed or its runtime kept crashing (the circuit breaker is open): requests for it get 503. vramgate models status shows the reason."
+
+      # Totals have model="". ignoring(kind): one pair per orchestrator.
+      - alert: VramgateVRAMPressure
+        expr: |
+          vramgate_vram_bytes{kind="reserved",model=""}
+            / ignoring(kind) vramgate_vram_bytes{kind="budget",model=""} > 0.95
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "VRAM reservations at {{ $value | humanizePercentage }} of the budget"
+          description: "Loads of on-demand models wait for evictions or fail with 503. Deactivate unused models or raise the budget."
+
+      - alert: VramgateRuntimeRestartLoop
+        expr: increase(vramgate_runtime_restarts_total[15m]) > 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "The runtime of {{ $labels.model }} was lost {{ $value | humanize }} times in 15 minutes"
+          description: "It crashes, is OOM-killed or fails to wake. Check its container log (docker logs vramgate-<instance>-<model>)."
+
+      - alert: VramgateDown
+        expr: up{job="vramgate"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus cannot scrape the orchestrator ({{ $labels.instance }})"
+          description: "The orchestrator is down, or the mTLS scrape fails (Prometheus' certificate, the orchestrator's /metrics). Prometheus' targets page shows the error."
+
+      - alert: VramgateNotReady
+        expr: vramgate_health_status{status="failing"} == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The orchestrator's health is failing"
+          description: "A certificate has expired or was never issued, or the intermediate CA expired. vramgate health shows the reasons."
