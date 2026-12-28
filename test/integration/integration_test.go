@@ -406,3 +406,33 @@ func TestLearnedVRAMIsPersisted(t *testing.T) {
 		t.Fatalf("learned = %d, want 1300", got)
 	}
 }
+
+// TestLazyRuntimeIsMeasuredAfterItsFirstAnswer: a runtime that holds no
+// VRAM when it is ready (speaches loads its model on the first request) is
+// measured again once the proxy has seen its first successful answer.
+func TestLazyRuntimeIsMeasuredAfterItsFirstAnswer(t *testing.T) {
+	s := newStack(t, 4096, map[string][]string{"a": {"FAKE_LOAD_DELAY=50ms", "FAKE_VRAM_MIB=0"}})
+	if err := s.mgr.Activate(context.Background(), "a", state.Pinned); err != nil {
+		t.Fatal(err)
+	}
+	learned := func() int {
+		for _, m := range s.mgr.Status().Models {
+			if m.ID == "a" {
+				return m.LearnedMiB
+			}
+		}
+		return -1
+	}
+	if got := learned(); got != 0 {
+		t.Fatalf("learned %d MiB at load, want 0", got)
+	}
+	s.gpu.SetProcess(5001, 1300) // the first container's runtime, its model now in VRAM
+	s.mustChat("a")
+	deadline := time.Now().Add(5 * time.Second)
+	for learned() != 1300 {
+		if time.Now().After(deadline) {
+			t.Fatalf("learned %d MiB after the first answer, want 1300", learned())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
