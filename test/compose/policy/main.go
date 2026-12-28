@@ -3,15 +3,20 @@
 // from the files given or from stdin (one array or several in a row). A
 // container complies when it
 //
-//   - runs as a user and primary group other than root, without the
-//     supplementary group root,
+//   - runs as a numeric uid:gid, neither of them root (0, also written 00
+//     or +0), with numeric supplementary groups other than root: a name,
+//     or a uid without a gid, is resolved in the image, to root's group
+//     unless the image says otherwise,
 //   - has a read-only root filesystem,
 //   - drops all capabilities (CapDrop ALL) and adds none,
 //   - sets no-new-privileges,
 //   - has a pids and a memory limit,
 //   - is not privileged,
-//   - does not share the host's network namespace, nor its PID namespace
-//     unless it is the orchestrator (compose service vramgate),
+//   - shares none of the host's namespaces (network, PID, IPC, UTS,
+//     user), except the orchestrator (compose service vramgate) its PID
+//     namespace,
+//   - joins no other container's namespace (container:<id>), except caddy
+//     and litellm the network namespace of their mTLS sidecar,
 //   - runs an image pinned by digest, or a local build by its image ID:
 //     -local <ref>=<image id> (repeatable) names the build a container
 //     created from <ref> must run.
@@ -19,9 +24,12 @@
 // The compose file grants no capability, so there is no allowance for
 // CapAdd. Every violation is printed; the exit status is 0 when all
 // containers comply, 1 with violations and 2 for unusable input. The
-// compose test runs it on every container of the stack and every runtime:
+// compose test runs it on every container of the stack and every runtime;
+// the runtimes are not part of the compose project, they carry the label
+// vramgate.instance of the orchestrator's --instance:
 //
 //	docker inspect $(docker ps -q --filter label=com.docker.compose.project=vramgate) \
+//	  $(docker ps -q --filter label=vramgate.instance="${VRAMGATE_INSTANCE:-compose}") \
 //	  | go run ./test/compose/policy -local "$VRAMGATE_IMAGE=$(docker image inspect -f '{{.Id}}' "$VRAMGATE_IMAGE")"
 package main
 

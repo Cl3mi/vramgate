@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +14,11 @@ import (
 const orchestratorService = "vramgate"
 
 const serviceLabel = "com.docker.compose.service"
+
+// sidecarClients are the compose services that run in their mTLS sidecar's
+// network namespace (network_mode: service:<name>-sidecar): the only
+// containers allowed to join another container's namespace.
+var sidecarClients = []string{"caddy", "litellm"}
 
 var (
 	digestRef = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
@@ -38,6 +44,9 @@ type container struct {
 		Privileged     bool     `json:"Privileged"`
 		NetworkMode    string   `json:"NetworkMode"`
 		PidMode        string   `json:"PidMode"`
+		IpcMode        string   `json:"IpcMode"`
+		UTSMode        string   `json:"UTSMode"`
+		UsernsMode     string   `json:"UsernsMode"`
 		GroupAdd       []string `json:"GroupAdd"`
 	} `json:"HostConfig"`
 }
@@ -60,16 +69,8 @@ func check(c container, local map[string]string) []violation {
 	}
 	hc := c.HostConfig
 
-	uid, gid, _ := strings.Cut(c.Config.User, ":")
-	switch {
-	case uid == "":
-		bad("user", "no user set: the image's default, root unless the image sets one")
-	case isRoot(uid):
-		bad("user", "runs as %s", c.Config.User)
-	case isRoot(gid):
-		bad("user", "primary group root (%s)", c.Config.User)
-	case slices.ContainsFunc(hc.GroupAdd, isRoot):
-		bad("user", "supplementary group root (%v)", hc.GroupAdd)
+	if detail := checkUser(c.Config.User, hc.GroupAdd); detail != "" {
+		bad("user", "%s", detail)
 	}
 	if !hc.ReadonlyRootfs {
 		bad("read-only", "the root filesystem is writable")
@@ -92,11 +93,24 @@ func check(c container, local map[string]string) []violation {
 	if hc.Privileged {
 		bad("privileged", "runs privileged")
 	}
-	if hc.NetworkMode == "host" {
-		bad("host-network", "shares the host's network namespace")
-	}
-	if hc.PidMode == "host" && c.Config.Labels[serviceLabel] != orchestratorService {
-		bad("host-pid", "shares the host's PID namespace (only the compose service %s may)", orchestratorService)
+	service := c.Config.Labels[serviceLabel]
+	for _, ns := range []struct {
+		kind, mode   string
+		host, joined bool // allowed: the host's namespace, another container's
+	}{
+		{"network", hc.NetworkMode, false, slices.Contains(sidecarClients, service)},
+		{"pid", hc.PidMode, service == orchestratorService, false},
+		{"ipc", hc.IpcMode, false, false},
+		{"uts", hc.UTSMode, false, false},
+		{"userns", hc.UsernsMode, false, false},
+	} {
+		other, joins := strings.CutPrefix(ns.mode, "container:")
+		switch {
+		case ns.mode == "host" && !ns.host:
+			bad("host-"+ns.kind, "shares the host's %s namespace", ns.kind)
+		case joins && !ns.joined:
+			bad("shared-"+ns.kind, "joins the %s namespace of container %s", ns.kind, other)
+		}
 	}
 	ref := c.Config.Image
 	want, isLocal := local[ref]
@@ -113,7 +127,43 @@ func check(c container, local map[string]string) []violation {
 	return vs
 }
 
-func isRoot(s string) bool { return s == "0" || s == "root" }
+// checkUser returns what is wrong with the user and supplementary groups of
+// a container, or "". Only numeric IDs are accepted: a name is resolved in
+// the image's passwd or group file, and a uid without a gid takes its
+// primary group from the passwd file, root's unless the image says
+// otherwise.
+func checkUser(user string, groups []string) string {
+	if user == "" {
+		return "no user set: the image's default, root unless the image sets one"
+	}
+	uid, gid, hasGID := strings.Cut(user, ":")
+	u, uok := numericID(uid)
+	g, gok := numericID(gid)
+	switch {
+	case !hasGID || !uok || !gok:
+		return fmt.Sprintf("%q is not a numeric uid:gid: names and a missing group are resolved in the image, to root's group unless it says otherwise", user)
+	case u == 0:
+		return fmt.Sprintf("runs as root (%s)", user)
+	case g == 0:
+		return fmt.Sprintf("primary group root (%s)", user)
+	}
+	for _, grp := range groups {
+		switch n, ok := numericID(grp); {
+		case !ok:
+			return fmt.Sprintf("supplementary group %q is not a numeric gid (%v)", grp, groups)
+		case n == 0:
+			return fmt.Sprintf("supplementary group root (%v)", groups)
+		}
+	}
+	return ""
+}
+
+// numericID parses a uid or gid as runc does (strconv.Atoi: "00" and "+0"
+// are 0); a negative one is not an ID.
+func numericID(s string) (int, bool) {
+	n, err := strconv.Atoi(s)
+	return n, err == nil && n >= 0
+}
 
 // isNoNewPrivileges matches the forms Docker accepts for the option.
 func isNoNewPrivileges(opt string) bool {

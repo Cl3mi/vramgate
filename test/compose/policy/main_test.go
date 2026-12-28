@@ -59,8 +59,10 @@ func TestEachViolation(t *testing.T) {
 		orchestrator = 0
 		caddy        = 1
 		proxy        = 2
+		postgres     = 3
 		runtime      = 4
 	)
+	const other = "container:5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b"
 	limit := func(n int64) *int64 { return &n }
 	for _, tc := range []struct {
 		name   string
@@ -73,7 +75,21 @@ func TestEachViolation(t *testing.T) {
 		{"uid 0", caddy, func(c *container) { c.Config.User = "0:1000" }, nil, "user"},
 		{"root by name", caddy, func(c *container) { c.Config.User = "root" }, nil, "user"},
 		{"group root", runtime, func(c *container) { c.Config.User = "65534:0" }, nil, "user"},
+		// A uid alone takes the primary group from the image's passwd file.
+		{"uid without a group", caddy, func(c *container) { c.Config.User = "1000" }, nil, "user"},
+		{"uid with an empty group", caddy, func(c *container) { c.Config.User = "1000:" }, nil, "user"},
+		{"empty uid", caddy, func(c *container) { c.Config.User = ":1000" }, nil, "user"},
+		{"user by name", caddy, func(c *container) { c.Config.User = "nobody:nogroup" }, nil, "user"},
+		{"group by name", caddy, func(c *container) { c.Config.User = "1000:users" }, nil, "user"},
+		{"negative uid", caddy, func(c *container) { c.Config.User = "-1:1000" }, nil, "user"},
+		{"uid 00", caddy, func(c *container) { c.Config.User = "00:1000" }, nil, "user"},
+		{"uid 0000", runtime, func(c *container) { c.Config.User = "0000:65534" }, nil, "user"},
+		{"uid +0", runtime, func(c *container) { c.Config.User = "+0:65534" }, nil, "user"},
+		{"group 00", caddy, func(c *container) { c.Config.User = "1000:00" }, nil, "user"},
+		{"group 0000", runtime, func(c *container) { c.Config.User = "65534:0000" }, nil, "user"},
 		{"supplementary group root", proxy, func(c *container) { c.HostConfig.GroupAdd = []string{"984", "0"} }, nil, "user"},
+		{"supplementary group 000", runtime, func(c *container) { c.HostConfig.GroupAdd = []string{"000"} }, nil, "user"},
+		{"supplementary group by name", proxy, func(c *container) { c.HostConfig.GroupAdd = []string{"docker"} }, nil, "user"},
 		{"writable root filesystem", caddy, func(c *container) { c.HostConfig.ReadonlyRootfs = false }, nil, "read-only"},
 		{"capabilities kept", runtime, func(c *container) { c.HostConfig.CapDrop = nil }, nil, "cap-drop"},
 		{"some capabilities dropped", runtime, func(c *container) { c.HostConfig.CapDrop = []string{"NET_RAW"} }, nil, "cap-drop"},
@@ -89,6 +105,17 @@ func TestEachViolation(t *testing.T) {
 		{"host network of the orchestrator", orchestrator, func(c *container) { c.HostConfig.NetworkMode = "host" }, []string{localBuild}, "host-network"},
 		{"host pid namespace outside the orchestrator", caddy, func(c *container) { c.HostConfig.PidMode = "host" }, nil, "host-pid"},
 		{"a runtime in the host pid namespace", runtime, func(c *container) { c.HostConfig.PidMode = "host" }, nil, "host-pid"},
+		// Only caddy and litellm join another container's network namespace:
+		// their sidecar's (network_mode: service:<name>-sidecar).
+		{"another container's network namespace", postgres, func(c *container) { c.HostConfig.NetworkMode = other }, nil, "shared-network"},
+		{"a runtime in another container's network namespace", runtime, func(c *container) { c.HostConfig.NetworkMode = other }, nil, "shared-network"},
+		{"another container's pid namespace", caddy, func(c *container) { c.HostConfig.PidMode = other }, nil, "shared-pid"},
+		{"the orchestrator in another container's pid namespace", orchestrator, func(c *container) { c.HostConfig.PidMode = other }, []string{localBuild}, "shared-pid"},
+		{"host ipc namespace", postgres, func(c *container) { c.HostConfig.IpcMode = "host" }, nil, "host-ipc"},
+		{"the orchestrator in the host ipc namespace", orchestrator, func(c *container) { c.HostConfig.IpcMode = "host" }, []string{localBuild}, "host-ipc"},
+		{"another container's ipc namespace", caddy, func(c *container) { c.HostConfig.IpcMode = other }, nil, "shared-ipc"},
+		{"host uts namespace", runtime, func(c *container) { c.HostConfig.UTSMode = "host" }, nil, "host-uts"},
+		{"host user namespace", caddy, func(c *container) { c.HostConfig.UsernsMode = "host" }, nil, "host-userns"},
 		{"image by tag", caddy, func(c *container) { c.Config.Image = "caddy:2.11.9-alpine" }, nil, "image"},
 		{"local build not declared", orchestrator, func(*container) {}, nil, "image"},
 		{"another local build", orchestrator, func(*container) {}, []string{"vramgate:test-1=sha256:" + strings.Repeat("9", 64)}, "image"},
@@ -101,6 +128,17 @@ func TestEachViolation(t *testing.T) {
 				t.Fatalf("violations %v, want one of rule %s", vs, tc.rule)
 			}
 		})
+	}
+}
+
+// TestSidecarNetworkNamespace: litellm, like caddy, runs in its sidecar's
+// network namespace.
+func TestSidecarNetworkNamespace(t *testing.T) {
+	c := load(t)[1] // caddy, in its sidecar's namespace
+	c.Name = "/vramgate-litellm-1"
+	c.Config.Labels = map[string]string{serviceLabel: "litellm"}
+	if vs := check(c, nil); len(vs) != 0 {
+		t.Fatalf("litellm in its sidecar's network namespace: %v", vs)
 	}
 }
 
