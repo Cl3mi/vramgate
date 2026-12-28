@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-const apiVersion = "v1.45"
+const apiVersion = "v" + APIVersion
 
 // APIError is a non-2xx answer of the Docker Engine API.
 type APIError struct {
