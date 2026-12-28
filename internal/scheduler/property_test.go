@@ -241,6 +241,26 @@ func (w *world) fireDrainTimer(t *rapid.T, ev DrainTimeout) {
 	}
 }
 
+// measured sends a measurement taken after a first answer. One of a runtime
+// that is not serving, or not the one serving now, must change nothing; one
+// of the serving runtime changes the learned figure, never the reservation.
+func (w *world) measured(t *rapid.T, ev Measured) {
+	m := w.s.Models[ev.Model]
+	if m == nil {
+		w.apply(t, ev)
+		return
+	}
+	before := *m
+	current := (m.Phase == Ready || m.Phase == Draining) && ev.Gen == m.readyGen
+	w.apply(t, ev)
+	if !current && m.LearnedMiB != before.LearnedMiB {
+		t.Fatalf("stale %+v (current gen %d, %v) changed learned %d to %d", ev, before.readyGen, before.Phase, before.LearnedMiB, m.LearnedMiB)
+	}
+	if m.ReservedMiB != before.ReservedMiB {
+		t.Fatalf("%+v changed the reservation of %s from %d to %d", ev, m.ID, before.ReservedMiB, m.ReservedMiB)
+	}
+}
+
 // inPhase returns the models in one of the phases, in id order.
 func (w *world) inPhase(phases ...Phase) []string {
 	var ids []string
@@ -536,6 +556,28 @@ func TestCoreInvariants(t *testing.T) {
 					ev.Err = errors.New("wake failed")
 				}
 				w.apply(t, ev)
+			},
+			"measured": func(t *rapid.T) {
+				// Manager.remeasure measures in the background: the figure can
+				// arrive in any phase, after the runtime it measured is gone.
+				id := rapid.SampledFrom(append(slices.Clone(w.ids), "unknown")).Draw(t, "model")
+				var gen uint64
+				if m := w.s.Models[id]; m != nil {
+					gen = m.readyGen
+				}
+				if !rapid.Bool().Draw(t, "of the current runtime") {
+					gen = rapid.Uint64Range(0, gen+1).Draw(t, "gen")
+				}
+				w.measured(t, Measured{Model: id, MiB: rapid.IntRange(0, 3500).Draw(t, "mib"), Gen: gen})
+			},
+			"measured-ready": func(t *rapid.T) {
+				// A measurement of a serving runtime, as remeasure sends it.
+				ids := w.inPhase(Ready, Draining)
+				if len(ids) == 0 {
+					t.Skip("nothing serving")
+				}
+				id := rapid.SampledFrom(ids).Draw(t, "model")
+				w.measured(t, Measured{Model: id, MiB: rapid.IntRange(0, 3500).Draw(t, "mib"), Gen: w.s.Models[id].readyGen})
 			},
 			"tick": func(t *rapid.T) {
 				w.now = w.now.Add(time.Duration(rapid.IntRange(1, 600).Draw(t, "seconds")) * time.Second)

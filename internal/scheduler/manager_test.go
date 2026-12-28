@@ -33,6 +33,7 @@ type fakeBackend struct {
 	removed    []string
 	next       int
 	block      chan struct{} // if set, Start waits for it
+	rmBlock    chan struct{} // if set, Remove waits for it
 	startErr   error
 	dieOnStart bool     // containers stop right after Start
 	meter      *opMeter // if set, Start and Remove are metered GPU operations
@@ -73,6 +74,9 @@ func (b *fakeBackend) Start(ctx context.Context, spec backend.Spec) (backend.Ins
 func (b *fakeBackend) Remove(_ context.Context, id string, _ time.Duration) error {
 	if b.meter != nil {
 		b.meter.op()
+	}
+	if b.rmBlock != nil {
+		<-b.rmBlock
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()

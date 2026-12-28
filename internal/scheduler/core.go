@@ -85,11 +85,29 @@ type Model struct {
 	hold        bool      // loading for a swap: never evicted, loads without requests
 	drainGen    uint64    // bumped by every drain; matches the live drain timer
 	sleepReqs   []ReqID   // SetStandby calls waiting for Slept
+	// readyGen is bumped each time the model becomes ready (a load, an
+	// adoption, a wake): a Measured with an earlier one is of a runtime that
+	// is gone or has slept since.
+	readyGen uint64
+	// lazy: the runtime of this load was measured below a tenth of the
+	// estimate (0, no measurement, included), or, adopted, the learned
+	// figure is. It probably loads its weights on the first request, so the
+	// Manager measures it again after its first answer.
+	lazy bool
 }
 
 // NeedMiB is the VRAM a load reserves: the larger of the catalog estimate and
 // the last measurement.
 func (m *Model) NeedMiB() int { return max(m.EstimateMiB, m.LearnedMiB) }
+
+// lazyRatio: a runtime measured below 1/lazyRatio of its model's estimate
+// has probably not loaded its weights yet (speaches loads them on the first
+// request).
+const lazyRatio = 10
+
+// lazyReading reports whether mib is too low to be the VRAM of the model
+// loaded: below a tenth of its estimate.
+func (m *Model) lazyReading(mib int) bool { return mib*lazyRatio < m.EstimateMiB }
 
 // CanSleep reports whether the model's runtime can be put to sleep.
 func (m *Model) CanSleep() bool { return m.StandbyMiB > 0 }
@@ -217,10 +235,13 @@ type (
 	// Measured reports a measurement of a loaded model's VRAM after its
 	// load (a runtime that loads its weights on the first request). 0 is
 	// no measurement. It changes what the next load reserves, not the
-	// current reservation, like the measurement in Loaded.
+	// current reservation, like the measurement in Loaded. Gen is the
+	// model's ready generation when the measurement began; it counts only
+	// while that runtime still serves (ready or draining).
 	Measured struct {
 		Model string
 		MiB   int
+		Gen   uint64
 	}
 )
 
@@ -320,9 +341,8 @@ func Decide(s *State, now time.Time, ev Event) []Action {
 	case Woken:
 		d.woken(ev)
 	case Measured:
-		if m := s.Models[ev.Model]; m != nil && ev.MiB > 0 && ev.MiB != m.LearnedMiB {
-			m.LearnedMiB = ev.MiB
-			d.emit(Save{})
+		if m := s.Models[ev.Model]; m != nil && (m.Phase == Ready || m.Phase == Draining) && ev.Gen == m.readyGen {
+			d.learn(m, ev.MiB)
 		}
 	}
 	d.schedule()
@@ -432,11 +452,21 @@ func (d *decider) loaded(ev Loaded) {
 		d.notReady(m)
 		return
 	}
-	if ev.MeasuredMiB > 0 && ev.MeasuredMiB != m.LearnedMiB {
-		m.LearnedMiB = ev.MeasuredMiB
-		d.emit(Save{})
-	}
+	m.lazy = m.lazyReading(ev.MeasuredMiB)
+	d.learn(m, ev.MeasuredMiB)
 	d.ready(m)
+}
+
+// learn records a measurement of m's VRAM (0 is none). A reading below a
+// tenth of the estimate, of a runtime that has not loaded its weights yet,
+// does not replace a learned figure of a tenth or more: the one measured
+// after an earlier first answer is what the next load must reserve.
+func (d *decider) learn(m *Model, mib int) {
+	if mib <= 0 || mib == m.LearnedMiB || (m.lazyReading(mib) && !m.lazyReading(m.LearnedMiB)) {
+		return
+	}
+	m.LearnedMiB = mib
+	d.emit(Save{})
 }
 
 // ready finishes a load or wake: the model serves its queue, or drains if it
@@ -444,6 +474,7 @@ func (d *decider) loaded(ev Loaded) {
 func (d *decider) ready(m *Model) {
 	sw := d.s.swap
 	m.Phase = Ready
+	m.readyGen++
 	m.ReadySince, m.RetryAt = d.now, time.Time{}
 	if m.Mode == state.Disabled { // deactivated while loading
 		d.drain(m)
@@ -612,6 +643,8 @@ func (d *decider) adopt(ev Adopt) {
 		return
 	}
 	m.Phase = Ready
+	m.readyGen++
+	m.lazy = m.lazyReading(m.LearnedMiB) // not measured at adoption
 	m.ReadySince = d.now
 	m.ReservedMiB = m.NeedMiB()
 	d.s.clock++
