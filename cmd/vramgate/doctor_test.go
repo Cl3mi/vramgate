@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Cl3mi/vramgate/internal/doctor"
 )
@@ -52,5 +55,30 @@ func TestDoctorCommand(t *testing.T) {
 	}
 	if err := run(context.Background(), func() {}, []string{"doctor", "extra"}, &bytes.Buffer{}, discard); !errors.Is(err, errUsage) {
 		t.Fatalf("stray argument: %v", err)
+	}
+}
+
+// TestHTTPDate: a response from a cache (huggingface.co is behind a CDN)
+// carries the Date of the cached original; its Age says how old that is.
+func TestHTTPDate(t *testing.T) {
+	date := time.Date(2026, 12, 28, 17, 47, 44, 0, time.UTC)
+	for _, tc := range []struct {
+		age  string
+		want time.Time
+	}{{"", date}, {"25", date.Add(25 * time.Second)}, {"junk", date}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodHead {
+				t.Errorf("method %s", r.Method)
+			}
+			w.Header().Set("Date", date.Format(http.TimeFormat))
+			if tc.age != "" {
+				w.Header().Set("Age", tc.age)
+			}
+		}))
+		got, err := httpDate(context.Background(), srv.URL)
+		srv.Close()
+		if err != nil || !got.Equal(tc.want) {
+			t.Errorf("Age %q: %v, %v; want %v", tc.age, got, err, tc.want)
+		}
 	}
 }

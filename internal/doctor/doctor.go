@@ -73,7 +73,8 @@ type Env struct {
 	// Docker is nil when --docker-host cannot be used; DockerErr says why.
 	Docker    Docker
 	DockerErr error
-	// HTTPDate returns the Date header of a response from url.
+	// HTTPDate returns the time of an answer from url (its Date, plus its
+	// Age when it comes from a cache).
 	HTTPDate func(ctx context.Context, url string) (time.Time, error)
 	// Health asks the running gateway, through its admin socket.
 	Health func(ctx context.Context) (health.Report, error)

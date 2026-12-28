@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -87,8 +88,10 @@ func runCommand(ctx context.Context, name string, args ...string) (string, error
 	return string(out), err
 }
 
-// httpDate returns the Date header of a HEAD request to url (through
-// HTTPS_PROXY, if set).
+// httpDate returns the time of an answer to a HEAD request to url
+// (through HTTPS_PROXY, if set): its Date plus its Age. A CDN cache
+// (huggingface.co's) answers with the Date of the cached original, and Age
+// says how old that is.
 func httpDate(ctx context.Context, url string) (time.Time, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
@@ -103,7 +106,14 @@ func httpDate(ctx context.Context, url string) (time.Time, error) {
 	if date == "" {
 		return time.Time{}, fmt.Errorf("%s sent no Date header", url)
 	}
-	return http.ParseTime(date)
+	t, err := http.ParseTime(date)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if age, err := strconv.Atoi(resp.Header.Get("Age")); err == nil && age > 0 {
+		t = t.Add(time.Duration(age) * time.Second)
+	}
+	return t, nil
 }
 
 // dryRunCatalog runs the catalog through the runtime adapters as serve
