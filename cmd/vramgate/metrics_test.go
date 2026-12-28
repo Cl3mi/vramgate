@@ -93,6 +93,28 @@ func TestServeMetrics(t *testing.T) {
 	}
 }
 
+// TestRequestCodeIsAnHTTPStatus: net/http passes on any upstream status
+// from 100 to 999; the code label keeps to the HTTP range, 100 to 599.
+func TestRequestCodeIsAnHTTPStatus(t *testing.T) {
+	m := newServeMetrics(&catalog.Catalog{})
+	for _, status := range []int{100, 599, 600, 999, 99, 0, -1} {
+		m.Request("a", status, time.Millisecond)
+	}
+	got := scrape(t, m)
+	for _, line := range []string{
+		`vramgate_requests_total{model="a",code="100"} 1`,
+		`vramgate_requests_total{model="a",code="599"} 1`,
+		`vramgate_requests_total{model="a",code="invalid"} 5`,
+	} {
+		if !strings.Contains(got, line+"\n") {
+			t.Errorf("missing %s in\n%s", line, got)
+		}
+	}
+	if strings.Contains(got, `code="600"`) || strings.Contains(got, `code="999"`) {
+		t.Errorf("a status outside the HTTP range is a label value:\n%s", got)
+	}
+}
+
 func TestServeMetricsWithoutGPUStats(t *testing.T) {
 	for name, stats := range map[string]func() (gpu.Stats, error){
 		"no GPU reader":    nil,

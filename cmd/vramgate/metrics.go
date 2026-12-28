@@ -50,7 +50,7 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 	m := &serveMetrics{
 		reg: reg,
 		requests: reg.Counter("vramgate_requests_total",
-			`Requests to the model endpoints, by model (the catalog id; "" when the request names no catalog model) and HTTP status (499: the client went away before an answer).`,
+			`Requests to the model endpoints, by model (the catalog id; "" when the request names no catalog model) and HTTP status (499: the client went away before an answer; "invalid": outside 100-599).`,
 			"model", "code"),
 		duration: reg.Histogram("vramgate_request_duration_seconds",
 			"Time to answer a model request in full (queueing, loading and a streamed response included), by model.", requestBuckets, "model"),
@@ -71,9 +71,14 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 }
 
 // Request implements proxy.Observer. Requests without a model count, but
-// have no latency.
+// have no latency. A status outside the HTTP range (net/http passes on any
+// upstream status from 100 to 999) counts as code "invalid".
 func (m *serveMetrics) Request(model string, status int, d time.Duration) {
-	m.requests.Inc(model, strconv.Itoa(status))
+	code := "invalid"
+	if status >= 100 && status <= 599 {
+		code = strconv.Itoa(status)
+	}
+	m.requests.Inc(model, code)
 	if model != "" {
 		m.duration.Observe(d.Seconds(), model)
 	}

@@ -114,17 +114,21 @@ func TestValues(t *testing.T) {
 func TestHistogramBucketsAreCumulative(t *testing.T) {
 	r := NewRegistry()
 	h := r.Histogram("h_seconds", "h", []float64{1, 2, 4})
-	for _, v := range []float64{0, 1, 1.5, 2, 3, 4, 5, math.Inf(1)} {
+	for _, v := range []float64{0, 1, 1.5, 2, 3, 4, 5} {
 		h.Observe(v)
 	}
-	h.Observe(math.NaN()) // not a measurement
+	// Not measurements: they would make the sum, and every rate of it,
+	// infinite or NaN for good.
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		h.Observe(v)
+	}
 	got := text(t, r)
 	want := `h_seconds_bucket{le="1"} 2
 h_seconds_bucket{le="2"} 4
 h_seconds_bucket{le="4"} 6
-h_seconds_bucket{le="+Inf"} 8
-h_seconds_sum +Inf
-h_seconds_count 8
+h_seconds_bucket{le="+Inf"} 7
+h_seconds_sum 16.5
+h_seconds_count 7
 `
 	if !strings.HasSuffix(got, want) {
 		t.Fatalf("histogram:\n%s\nwant suffix:\n%s", got, want)

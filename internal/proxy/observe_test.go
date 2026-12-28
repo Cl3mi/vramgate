@@ -161,3 +161,36 @@ func TestTargetAnsweredGetsTheStatus(t *testing.T) {
 		})
 	}
 }
+
+// TestInterimResponseIsNotTheStatus: the reverse proxy passes on a 1xx
+// (here 103 Early Hints) before the final status; the observer and
+// Answered get the final one.
+func TestInterimResponseIsNotTheStatus(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Link", "</style.css>; rel=preload")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{}`)
+	}))
+	defer upstream.Close()
+	obs := &fakeObserver{}
+	var answered []int
+	res := &fakeResolver{model: catalog.Model{ID: "qwen", Modality: catalog.ModalityChat}, target: Target{
+		Endpoint: upstream.URL,
+		Answered: func(status int) { answered = append(answered, status) },
+	}}
+	front := httptest.NewServer(New(res, discard).WithObserver(obs))
+	defer front.Close()
+	resp, err := http.Post(front.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"chat"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	front.Close() // waits for the handler
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("client got %d", resp.StatusCode)
+	}
+	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", http.StatusCreated}) || fmt.Sprint(answered) != "[201]" {
+		t.Fatalf("observed %+v, answered %v; want qwen with 201", obs.requests, answered)
+	}
+}

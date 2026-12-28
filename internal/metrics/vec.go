@@ -100,10 +100,11 @@ func (r *Registry) Histogram(name, help string, buckets []float64, labels ...str
 	return h
 }
 
-// Observe records v in the series of labelValues. NaN is ignored.
+// Observe records v in the series of labelValues. NaN and ±Inf are
+// ignored: they would turn the series' sum, for good, into ±Inf or NaN.
 func (h *Histogram) Observe(v float64, labelValues ...string) {
 	pairs := h.mustPairs(labelValues)
-	if math.IsNaN(v) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return
 	}
 	h.mu.Lock()
