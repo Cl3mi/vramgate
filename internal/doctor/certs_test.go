@@ -82,6 +82,7 @@ func TestCheckCA(t *testing.T) {
 	later := now.AddDate(1, 0, 1)
 	expect(t, run(t, checkCA, &Env{PKIDir: dir, Now: func() time.Time { return later }}), Fail, "intermediate")
 	expect(t, run(t, checkCA, &Env{PKIDir: filepath.Join(t.TempDir(), "none")}), Skip, "no CA")
+	expect(t, run(t, checkCA, &Env{PKIDir: filepath.Join(t.TempDir(), "none")}), Skip, "pass --pki-dir")
 	if err := os.WriteFile(filepath.Join(dir, pki.RootKeyFile), []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -130,5 +131,6 @@ func TestCheckLeaves(t *testing.T) {
 	expect(t, run(t, checkLeaves, &Env{PKIDir: dir, CertsDir: broken}), Fail, "caddy")
 
 	expect(t, run(t, checkLeaves, &Env{PKIDir: dir, CertsDir: filepath.Join(t.TempDir(), "none")}), Skip, "no certificates")
+	expect(t, run(t, checkLeaves, &Env{PKIDir: dir, CertsDir: filepath.Join(t.TempDir(), "none")}), Skip, "pass --mtls-certs-dir")
 	expect(t, run(t, checkLeaves, &Env{PKIDir: dir, CertsDir: t.TempDir()}), Skip, "no certificates")
 }

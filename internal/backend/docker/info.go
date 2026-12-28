@@ -17,8 +17,9 @@ type Version struct {
 }
 
 // Version asks the Engine for its version (vramgate doctor). An Engine
-// older than APIVersion answers 400. The orchestrator never calls it, so
-// the compose stack's socket proxy refuses it (403).
+// older than APIVersion answers 400 (the client's version "is too new"),
+// as does one that no longer serves it ("is too old"). The orchestrator
+// never calls it, so the compose stack's socket proxy refuses it (403).
 func (c *Client) Version(ctx context.Context) (Version, error) {
 	var v Version
 	err := c.do(ctx, http.MethodGet, "/version", nil, nil, &v)

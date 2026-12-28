@@ -28,7 +28,7 @@ const renewIntermediate = "vramgate ca renew-intermediate (needs the root key), 
 // and the root key is not where the orchestrator can read it.
 func checkCA(_ context.Context, env *Env) Result {
 	if _, err := os.Stat(env.PKIDir); errors.Is(err, fs.ErrNotExist) {
-		return Result{Status: Skip, Message: fmt.Sprintf("no CA in %s (only serve --mtls permissive or required needs one)", env.PKIDir)}
+		return Result{Status: Skip, Message: fmt.Sprintf("no CA in %s: pass --pki-dir if serve's is elsewhere (only serve --mtls permissive or required needs one)", env.PKIDir)}
 	}
 	now := env.Now()
 	st, err := pki.InspectCA(env.PKIDir, "", now)
@@ -69,7 +69,7 @@ func checkLeaves(_ context.Context, env *Env) Result {
 	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist) || (err == nil && len(dirs) == 0):
-		return Result{Status: Skip, Message: fmt.Sprintf("no certificates in %s (serve --mtls-issue publishes them)", env.CertsDir)}
+		return Result{Status: Skip, Message: fmt.Sprintf("no certificates in %s: pass --mtls-certs-dir if serve's is elsewhere (serve --mtls-issue publishes them)", env.CertsDir)}
 	case err != nil:
 		return Result{Status: Warn, Message: fmt.Sprintf("cannot read %s: %v", env.CertsDir, err), Fix: "run doctor as the orchestrator's user, who owns the certificates"}
 	}

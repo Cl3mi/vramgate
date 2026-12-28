@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -41,7 +42,6 @@ func TestCheckDocker(t *testing.T) {
 	}{
 		{"current", Env{Docker: v("29.10.2", "1.57")}, OK, "Docker 29.10.2 (API 1.57)"},
 		{"API too old", Env{Docker: v("25.0.5", "1.44")}, Fail, "API 1.44"},
-		{"engine refuses the client's API", Env{Docker: &fakeDocker{versionErr: &docker.APIError{Status: 400, Message: "client version 1.45 is too new"}}}, Fail, "too new"},
 		{"before CDI by default", Env{Docker: v("27.5.1", "1.47")}, Warn, "27.5.1"},
 		{"socket proxy", Env{Docker: &fakeDocker{versionErr: &docker.APIError{Status: http.StatusForbidden, Message: "forbidden"}}, DockerHost: "tcp://docker-proxy:2375"}, Warn, "refused /version"},
 		{"unreachable", Env{Docker: &fakeDocker{versionErr: errors.New("dial unix /var/run/docker.sock: connect: permission denied")}, DockerHost: "unix:///var/run/docker.sock"}, Fail, "permission denied"},
@@ -49,6 +49,34 @@ func TestCheckDocker(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expect(t, run(t, checkDocker, &tc.env), tc.status, tc.msg)
+		})
+	}
+}
+
+// TestCheckDockerTooOldOrTooNew: an Engine refuses API 1.45 when it is
+// older than that (the client's version is too new for it), or when it
+// no longer serves it (too old for it). Only the first is fixed by an
+// update.
+func TestCheckDockerTooOldOrTooNew(t *testing.T) {
+	refuses := func(msg string) *fakeDocker {
+		return &fakeDocker{versionErr: &docker.APIError{Status: http.StatusBadRequest, Message: msg}}
+	}
+	for _, tc := range []struct {
+		name     string
+		docker   *fakeDocker
+		msg, fix string
+	}{
+		{"too old", refuses("client version 1.45 is too new. Maximum supported API version is 1.43"), "Docker is too old for Engine API 1.45", "update Docker"},
+		{"too new", refuses("client version 1.45 is too old. Minimum supported API version is 1.47, please upgrade your client to a newer version"), "Docker is too new for Engine API 1.45", "minimum API version"},
+		{"neither said", refuses("bad request"), "Docker refuses Engine API 1.45: bad request", "update Docker"},
+		{"minimum above", &fakeDocker{version: docker.Version{Version: "31.0.0", APIVersion: "1.60", MinAPIVersion: "1.47"}}, "too new for Engine API 1.45", "minimum API version"},
+		{"maximum below", &fakeDocker{version: docker.Version{Version: "25.0.5", APIVersion: "1.44", MinAPIVersion: "1.24"}}, "too old for Engine API 1.45", "update Docker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := run(t, checkDocker, &Env{Docker: tc.docker})
+			if r.Status != Fail || !strings.Contains(r.Message, tc.msg) || !strings.Contains(r.Fix, tc.fix) {
+				t.Fatalf("got %s %q, fix %q; want fail with %q, fix with %q", r.Status, r.Message, r.Fix, tc.msg, tc.fix)
+			}
 		})
 	}
 }

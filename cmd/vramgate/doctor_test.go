@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -79,6 +80,22 @@ func TestHTTPDate(t *testing.T) {
 		srv.Close()
 		if err != nil || !got.Equal(tc.want) {
 			t.Errorf("Age %q: %v, %v; want %v", tc.age, got, err, tc.want)
+		}
+	}
+}
+
+// TestDoctorUsageNamesTheExitStatus: 2 is a failed check, and also what
+// every command exits with for a usage error.
+func TestDoctorUsageNamesTheExitStatus(t *testing.T) {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	var b bytes.Buffer
+	fs.SetOutput(&b)
+	fs.Bool("online", false, "compare the clock")
+	doctorUsage(fs)
+	text := strings.Join(strings.Fields(b.String()), " ")
+	for _, want := range []string{"Usage: vramgate doctor [flags]", "0 when every check is ok or skipped, 1 when one warns, 2 when one fails or the flags are wrong", "-online"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("usage lacks %q:\n%s", want, b.String())
 		}
 	}
 }

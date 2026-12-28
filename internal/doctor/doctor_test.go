@@ -143,6 +143,9 @@ func TestRunExitCodeAndPrint(t *testing.T) {
 	if ExitCode(failing) != 2 {
 		t.Errorf("exit %d with a failure, want 2", ExitCode(failing))
 	}
+	if code := ExitCode([]Result{{Status: Fail}, {Status: Warn}, {Status: OK}}); code != 2 {
+		t.Errorf("exit %d with a failure before a warning, want 2", code)
+	}
 	var b bytes.Buffer
 	Print(&b, failing)
 	want := `ok    good               fine

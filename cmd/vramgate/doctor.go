@@ -24,9 +24,11 @@ import (
 var doctorChecks = doctor.Checks
 
 // cmdDoctor checks whether this host can run vramgate and exits 0 (all
-// ok), 1 (a warning) or 2 (a failure).
+// ok), 1 (a warning) or 2 (a failure; also a usage error, as for every
+// command).
 func cmdDoctor(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.Usage = func() { doctorUsage(fs) }
 	var sf storeFlags
 	sf.register(fs)
 	var af adminFlags
@@ -69,6 +71,19 @@ func cmdDoctor(ctx context.Context, args []string, out io.Writer) error {
 		return &exitError{code: code}
 	}
 	return nil
+}
+
+// doctorUsage is doctor's -h: what it does, its exit status and its flags.
+func doctorUsage(fs *flag.FlagSet) {
+	fmt.Fprint(fs.Output(), `Usage: vramgate doctor [flags]
+
+Checks whether this host can run vramgate, with a fix for every finding.
+Exit status: 0 when every check is ok or skipped, 1 when one warns, 2 when
+one fails or the flags are wrong.
+
+Flags:
+`)
+	fs.PrintDefaults()
 }
 
 // runCommand runs a program and returns its standard output; a failure
