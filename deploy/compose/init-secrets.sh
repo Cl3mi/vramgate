@@ -13,9 +13,9 @@
 # so a later run does not put a new, useless one in its place.
 #
 # Compose mounts file secrets with the host file's owner and mode, so the
-# files are 0644 (readable by the container users 65534, 70 and 472, and by
-# the vramgate user) inside a 0700 directory (not readable by other host
-# users).
+# files are 0644 (readable by the container users: LiteLLM's account,
+# Postgres' 70, Grafana's 472 and the vramgate account) inside a 0700
+# directory (not readable by other host users).
 #
 # Once VRAMGATE_CA_ROOT is set (in the environment or .env), it first runs
 # check-ca-settings.sh and refuses to write anything if the settings would

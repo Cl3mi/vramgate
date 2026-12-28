@@ -16,7 +16,7 @@ The orchestrator never mounts the Docker socket. It talks to `docker-proxy` (`wo
 - allows exactly the calls that `internal/backend/docker` makes, as regular expressions on method and path, at API version 1.45 only: list and inspect containers, read their logs, inspect images, create, start, stop and delete containers, and pull images. Path segments must start with a letter or digit, so `..` never matches;
 - allows bind mounts only from the model store (`-allowbindmountfrom=$VRAMGATE_DATA/models`);
 - accepts connections only from the `vramgate` service (`-allowfrom=vramgate`);
-- runs as uid 65534 with the socket's group, read-only, without capabilities.
+- runs as an account of its own with the socket's group, read-only, without capabilities. (Until M6 it ran as uid 65534, `nobody`, which host daemons share; a host process of the proxy's uid could read its files and environment through `/proc`. It is now `VRAMGATE_DOCKER_PROXY_UID`, 64182 by default.)
 
 `TestSocketProxyAllowlist` (`internal/backend/docker/proxy_test.go`) checks the allowlist in the Compose file against the calls the backend makes and against Docker API calls it must refuse (`/info`, `/version`, exec, and others). The backend builds create bodies with fixed hardening (non-root, read-only, all capabilities dropped, limits, CDI GPU, no host network) that the catalog cannot override (design §6.4).
 

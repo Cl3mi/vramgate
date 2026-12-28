@@ -16,7 +16,7 @@ This directory deploys vramgate as one Compose stack on the GPU host. Clients re
 | `pull` | `vramgate:local` | One-shot model download (profile `tools`). The only service with internet access; it mounts only the model store. |
 | `ca` | `vramgate:local` | One-shot `vramgate ca` (profile `tools`, no network), as the `vramgate-ca` account: creates the CA, shows its status, renews the intermediate. The only service that mounts the root key directory (`VRAMGATE_CA_ROOT`) or gets the root passphrase. |
 
-Every service runs as a non-root user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and pids and memory limits. `compose_test.go` checks this, the networks, and the mTLS wiring (each security flag exactly once, the sidecar routes, who gets which secret and mounts which directory), with a table of weakened variants that must each fail:
+Every service runs as a non-root user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and pids and memory limits. Caddy, LiteLLM and the socket proxy run as accounts of their own (uid and gid 64180, 64181 and 64182 by default), not as uid 1000 or `nobody`, so that no host process of the same uid can read their environment or files through `/proc` (see [Residual risks](#residual-risks)). `compose_test.go` checks this, the networks, and the mTLS wiring (each security flag exactly once, the sidecar routes, who gets which secret and mounts which directory), with a table of weakened variants that must each fail:
 
 | Network | Name | Internal | Members |
 |---|---|:-:|---|
@@ -34,6 +34,7 @@ Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus and Grafana have no pa
 - `openssl`, and Go 1.27 for `make image` and the host CLI (`make build`).
 - A dedicated system account (`vramgate` below) that owns the data directory. Its uid and gid run the `vramgate`, `pull`, sidecar and `prometheus` containers. Do not use a personal login: the orchestrator shares the host's PID namespace, so it can read the files and environment of every process of its uid (see [Residual risks](#residual-risks)).
 - A second system account (`vramgate-ca`) for the `ca` tool, which owns the root key directory and `pki/`. Its own uid keeps the root key and the `ca` container's secrets out of the orchestrator's reach, `/proc` included.
+- Three uids and gids that no other account or daemon of the host uses, for Caddy, LiteLLM and the socket proxy (`VRAMGATE_CADDY_UID`, `VRAMGATE_LITELLM_UID`, `VRAMGATE_DOCKER_PROXY_UID` and their `_GID`s; 64180, 64181 and 64182 by default). They own no files; reserve them with system accounts (Setup step 1), or keep the defaults if `getent passwd 64180 64181 64182` and `getent group 64180 64181 64182` print nothing.
 
 ## Setup
 
@@ -44,6 +45,11 @@ All commands run in `deploy/compose/` unless noted.
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca
+# Reserve the uids of Caddy, LiteLLM and the socket proxy (compose.yaml's defaults):
+for a in caddy:64180 litellm:64181 docker-proxy:64182; do
+  sudo groupadd --system --gid "${a#*:}" "vramgate-${a%%:*}"
+  sudo useradd --system --uid "${a#*:}" --gid "${a#*:}" --no-create-home --shell /usr/sbin/nologin "vramgate-${a%%:*}"
+done
 sudo usermod -aG vramgate "$USER"       # for the host CLI; log in again
 sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/models
 sudo install -d -o vramgate-ca -g vramgate -m 0750 /srv/vramgate/pki
@@ -69,7 +75,7 @@ make image        # vramgate:local
 ./init-secrets.sh
 ```
 
-Compose mounts file secrets with the host file's owner and mode, so the files are `0644` (the container users 65534, 70, 472 and `vramgate` must read them) inside a `0700` directory (other host users cannot). Keep a copy of `secrets/ca_passphrase` somewhere safe: without it, the intermediate key cannot be decrypted, and a lost passphrase means a new CA (`ca init` in an empty `pki/`) or a renewed intermediate.
+Compose mounts file secrets with the host file's owner and mode, so the files are `0644` (the container users of LiteLLM, Postgres (70), Grafana (472) and `vramgate` must read them) inside a `0700` directory (other host users cannot). Keep a copy of `secrets/ca_passphrase` somewhere safe: without it, the intermediate key cannot be decrypted, and a lost passphrase means a new CA (`ca init` in an empty `pki/`) or a renewed intermediate.
 
 **4. TLS certificate.** Caddy reads `tls/cert.pem` (the full chain) and `tls/key.pem`. For the company certificate:
 
@@ -90,6 +96,8 @@ cp .env.example .env
 # VRAMGATE_PROMETHEUS_DATA=/srv/vramgate-prometheus  (outside VRAMGATE_DATA)
 # VRAMGATE_UID / VRAMGATE_GID:   id -u vramgate; id -g vramgate
 # VRAMGATE_CA_UID / VRAMGATE_CA_GID: id -u vramgate-ca; id -g vramgate-ca
+# VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID:
+#                                only if the defaults 64180-64182 are taken on this host
 # DOCKER_GID:                    stat -c %g /var/run/docker.sock
 # VRAMGATE_CATALOG / LITELLM_CONFIG: the prod pair by default; on the dev GPU
 #   ../../catalog/dev.yaml and ./litellm/dev.yaml
@@ -99,7 +107,7 @@ If `10.231.88.0/24` is in use on this host (another Docker network or a route), 
 
 The catalog and its LiteLLM config must belong together: `litellm/dev.yaml` and `litellm/prod.yaml` are rendered from `catalog/dev.yaml` and `catalog/prod.yaml`, and CI fails if they drift.
 
-**6. CA.** Create the certificate authority once. It writes the intermediate (1 year) into `$VRAMGATE_DATA/pki`, its key encrypted with `secrets/ca_passphrase`, and the root (10 years) into `$VRAMGATE_CA_ROOT`, its key encrypted with `secrets/ca_root_passphrase` (`root.pem` is copied into `pki/`). It refuses to overwrite an existing CA, one passphrase for both keys, and a root key directory inside `pki/` or the data directory (`--data-dir`; both directories are mounted at their host paths). `check-ca-settings.sh` checks the same on the host, where symbolic links resolve as Docker resolves them, and that the `ca` tool's uid and gid are not the orchestrator's (`init-secrets.sh` runs it too, once `.env` sets `VRAMGATE_CA_ROOT`):
+**6. CA.** Create the certificate authority once. It writes the intermediate (1 year) into `$VRAMGATE_DATA/pki`, its key encrypted with `secrets/ca_passphrase`, and the root (10 years) into `$VRAMGATE_CA_ROOT`, its key encrypted with `secrets/ca_root_passphrase` (`root.pem` is copied into `pki/`). It refuses to overwrite an existing CA, one passphrase for both keys, and a root key directory inside `pki/` or the data directory (`--data-dir`; both directories are mounted at their host paths). `check-ca-settings.sh` checks the same on the host, where symbolic links resolve as Docker resolves them, that the `ca` tool's uid and gid are not the orchestrator's, and that Caddy's, LiteLLM's and the socket proxy's accounts are their own: uids distinct from each other, the orchestrator's, the `ca` tool's, root, 70, 472 and 65534 and not a login account of the host; gids distinct from each other, the orchestrator's, the `ca` tool's, root and `DOCKER_GID` (`init-secrets.sh` runs it too, once `.env` sets `VRAMGATE_CA_ROOT`):
 
 ```bash
 ./check-ca-settings.sh
@@ -373,6 +381,7 @@ docker compose up -d --wait
 
 - **Docker access.** The socket proxy allows only the calls vramgate makes, but it does not inspect container-create bodies beyond bind-mount sources (`HostConfig.Binds` and `Mounts` outside the model store, including `..` and prefix siblings, are refused; `make compose-test` checks this): `Privileged`, host namespaces, added capabilities, devices and named volumes are not filtered, and `images/create` may pull any image. vramgate builds every create body with fixed hardening, so the risk is a compromised orchestrator: whoever controls it controls the host.
 - **Host PID namespace.** The `vramgate` container sees the host's processes (needed by `nvidia-smi`). It has no capabilities, so it cannot signal or inspect processes of other users. For processes of its own uid it can do both: signal them, and read their files and environment through `/proc/<pid>/root` and `/proc/<pid>/environ`, which reaches everything that uid can read unless AppArmor or SELinux confines the container. Hence the dedicated `vramgate` account that owns nothing but the data and run directories: with a personal login as `VRAMGATE_UID`, a compromised orchestrator could read that user's SSH keys, cloud credentials and this directory's `secrets/`.
+- **Container uids on the host.** A host process with a container's uid can read that container's environment and files through `/proc/<pid>/environ` and `/proc/<pid>/root`, as the orchestrator can for its own uid. Caddy, LiteLLM (whose environment holds the master key and the database password) and the socket proxy (which holds the Docker socket's group) therefore run as accounts of their own; the defaults are safe only while no host account or daemon uses 64180-64182, which `check-ca-settings.sh` checks for logins but nothing checks later. Postgres (70) and Grafana (472) keep their images' uids, which own their named volumes. Runtimes run as 65534 (`nobody`), the uid of some host daemons: those can read a runtime's files and environment (the model and runtime settings, nothing secret), and with ptrace unrestricted (Yama `ptrace_scope` 0) its memory, which holds the prompts in flight.
 - **Orchestrator health listener.** Only on the container's loopback (`127.0.0.1:8091`); it shows certificate expiry, nothing secret.
 - **Admin listener.** Plain HTTP on the host's loopback. Anyone with a shell on the GPU host can reach it; the master key is what protects it.
 - **Grafana listener.** The same: plain HTTP on the host's loopback, protected by Grafana's login.
@@ -382,11 +391,12 @@ docker compose up -d --wait
 
 ## Upgrading from M5
 
-Prometheus and Grafana are new services. Before `docker compose up -d --wait`:
+Prometheus and Grafana are new services, and Caddy, LiteLLM and the socket proxy run as accounts of their own (they own no files, so nothing changes hands). Before `docker compose up -d --wait`:
 
 1. The directories `certs/prometheus` (in the data directory) and `VRAMGATE_PROMETHEUS_DATA` (outside it), owned by `vramgate`, `0700` (Setup step 1).
 2. `VRAMGATE_PROMETHEUS_DATA` in `.env` (and `VRAMGATE_GRAFANA_PORT` if 13000 is taken on the host's loopback).
-3. `./init-secrets.sh` again: it keeps the existing secrets and adds `grafana_admin_password`.
+3. `./init-secrets.sh` again: it keeps the existing secrets, adds `grafana_admin_password` and checks the accounts (`check-ca-settings.sh`).
+4. The uids 64180-64182 free on the host, or reserved with system accounts (Setup step 1), or other values in `.env`.
 
 The orchestrator issues Prometheus' leaf when it restarts with the new `--mtls-issue`.
 

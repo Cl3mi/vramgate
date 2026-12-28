@@ -204,6 +204,12 @@ func TestMTLSWiringRejects(t *testing.T) {
 		{"grafana with an extra setting", setEnv("grafana", "GF_AUTH_ANONYMOUS_ORG_ROLE", "Admin"), "grafana: environment GF_AUTH_ANONYMOUS_ORG_ROLE"},
 		{"grafana setting as a boolean", setEnv("grafana", "GF_AUTH_ANONYMOUS_ENABLED", false), "grafana: environment GF_AUTH_ANONYMOUS_ENABLED"},
 		{"grafana as the orchestrator's uid", set("grafana", "user", vramgateUser), "grafana: user"},
+		{"caddy as uid 1000", set("caddy", "user", "1000:1000"), "caddy: user"},
+		{"caddy as the orchestrator's uid", set("caddy", "user", vramgateUser), "caddy: user"},
+		{"litellm as nobody", set("litellm", "user", "65534:65534"), "litellm: user"},
+		{"litellm as caddy's account", set("litellm", "user", serviceUsers["caddy"]), "litellm: user"},
+		{"docker-proxy as nobody", set("docker-proxy", "user", "65534:65534"), "docker-proxy: user"},
+		{"docker-proxy as the ca tool's account", set("docker-proxy", "user", caUser), "docker-proxy: user"},
 		{"grafana publishes", set("grafana", "ports", []any{"3000:3000"}), "grafana: ports"},
 		{"grafana listener on every interface", set("caddy-sidecar", "ports", []any{
 			"${VRAMGATE_HTTPS_PORT:-443}:8443", "127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}:4001", "13000:13000"}), "caddy-sidecar: ports"},

@@ -4,8 +4,9 @@
 # localhost and 127.0.0.1 for 365 days. Existing files are never replaced
 # (DIR may hold the company certificate).
 #
-# Caddy (uid 1000) reads the files through single-file bind mounts, so they
-# are 0644 inside a 0700 directory, like the secrets.
+# Caddy (its own uid, VRAMGATE_CADDY_UID) reads the files through
+# single-file bind mounts, so they are 0644 inside a 0700 directory, like the
+# secrets.
 #
 #	usage: gen-dev-cert.sh [DIR]
 set -euo pipefail

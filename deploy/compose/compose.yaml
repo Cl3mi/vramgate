@@ -34,7 +34,9 @@ services:
     restart: unless-stopped
     # The sidecar's namespace: its edge address and published ports.
     network_mode: service:caddy-sidecar
-    user: "1000:1000"
+    # An account of its own (README.md, Setup step 1): a host process of the
+    # same uid could read Caddy's files and environment through /proc.
+    user: "${VRAMGATE_CADDY_UID:-64180}:${VRAMGATE_CADDY_GID:-64180}"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -118,7 +120,10 @@ services:
     restart: unless-stopped
     # The sidecar's namespace, on the control network as "litellm".
     network_mode: service:litellm-sidecar
-    user: "65534:65534"
+    # An account of its own, not nobody: LiteLLM's environment holds the
+    # master key and the database password, which a host process of the
+    # same uid could read through /proc/<pid>/environ.
+    user: "${VRAMGATE_LITELLM_UID:-64181}:${VRAMGATE_LITELLM_GID:-64181}"
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -399,7 +404,8 @@ services:
   docker-proxy:
     image: wollomatic/socket-proxy:1.14.0@sha256:fead157c4de4092461267092be49c993c2e6dd296a54c89ed04b8c870016b045
     restart: unless-stopped
-    user: "65534:65534"
+    # An account of its own, not nobody: it holds the Docker socket's group.
+    user: "${VRAMGATE_DOCKER_PROXY_UID:-64182}:${VRAMGATE_DOCKER_PROXY_GID:-64182}"
     # The group of the host's 0660 Docker socket.
     group_add: ["${DOCKER_GID:?set DOCKER_GID in .env}"]
     read_only: true

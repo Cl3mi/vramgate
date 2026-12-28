@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -482,6 +483,17 @@ var wantCommands = map[string][]string{
 	},
 }
 
+// serviceUsers are the accounts of their own of Caddy, LiteLLM and the
+// socket proxy: not uid 1000 (often the first login), not 65534 (nobody,
+// which host daemons use; also the runtimes' uid), not the orchestrator's,
+// so that no host process of the same uid reads their environment (the
+// master key, the database password) or their files through /proc.
+var serviceUsers = map[string]string{
+	"caddy":        "${VRAMGATE_CADDY_UID:-64180}:${VRAMGATE_CADDY_GID:-64180}",
+	"litellm":      "${VRAMGATE_LITELLM_UID:-64181}:${VRAMGATE_LITELLM_GID:-64181}",
+	"docker-proxy": "${VRAMGATE_DOCKER_PROXY_UID:-64182}:${VRAMGATE_DOCKER_PROXY_GID:-64182}",
+}
+
 // grafanaUser is the Grafana image's own uid, with a group of the same
 // number instead of the image's root group: not the orchestrator's uid,
 // whose processes the orchestrator can reach through /proc (host PID
@@ -682,6 +694,11 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 	if u := f.Services["grafana"].User; u != grafanaUser {
 		bad("grafana: user %q, want %q", u, grafanaUser)
 	}
+	for name, want := range serviceUsers {
+		if u := f.Services[name].User; u != want {
+			bad("%s: user %q, want %q", name, u, want)
+		}
+	}
 	env := map[string]string{}
 	for k, val := range doc.Services["grafana"].Environment {
 		s, ok := val.(string)
@@ -721,5 +738,50 @@ func TestMTLSWiring(t *testing.T) {
 	}
 	for _, v := range wiringViolations(t, data) {
 		t.Error(v)
+	}
+}
+
+// defaultID is the number a user part (uid or gid) resolves to without
+// settings: a literal number, or the default of ${VAR:-N}. ok is false for a
+// required variable (${VAR:?…}).
+var defaultPart = regexp.MustCompile(`^\$\{[A-Z_]+:-([0-9]+)\}$`)
+
+func defaultID(part string) (int, bool) {
+	if m := defaultPart.FindStringSubmatch(part); m != nil {
+		part = m[1]
+	}
+	n, err := strconv.Atoi(part)
+	return n, err == nil
+}
+
+// TestServiceUsersAreTheirOwn: the defaults of Caddy's, LiteLLM's and the
+// socket proxy's accounts differ from each other, from root, uid 1000, the
+// images' own users (Postgres 70, Grafana 472) and nobody (65534, also the
+// runtimes'), uids and gids alike; their variables are their own, never the
+// orchestrator's or the ca tool's.
+func TestServiceUsersAreTheirOwn(t *testing.T) {
+	taken := map[int]string{0: "root", 1000: "the first login on many hosts", 70: "postgres", 472: "grafana", 65534: "nobody and the runtimes"}
+	for _, name := range slices.Sorted(maps.Keys(serviceUsers)) {
+		user := serviceUsers[name]
+		if strings.Contains(user, "VRAMGATE_UID") || strings.Contains(user, "VRAMGATE_GID") || strings.Contains(user, "VRAMGATE_CA_") {
+			t.Errorf("%s: user %q uses another account's variables", name, user)
+		}
+		// "${UID_VAR:-N}:${GID_VAR:-N}": the colon between the two parts.
+		i := strings.Index(user, "}:")
+		if i < 0 {
+			t.Errorf("%s: user %q is not ${…}:${…}", name, user)
+			continue
+		}
+		uid, gid := user[:i+1], user[i+2:]
+		u, uok := defaultID(uid)
+		g, gok := defaultID(gid)
+		if !uok || !gok || u != g {
+			t.Errorf("%s: user %q: want a default uid and the same gid", name, user)
+			continue
+		}
+		if other, ok := taken[u]; ok {
+			t.Errorf("%s: default uid %d is %s's", name, u, other)
+		}
+		taken[u] = name
 	}
 }
