@@ -376,7 +376,7 @@ See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog,
 
 ## Operating the gateway
 
-The running gateway is managed through its admin socket. Add `--admin-socket .data/admin.sock` to these commands when you run unprivileged, as in the quickstart:
+The running gateway is managed through its admin socket. Add `--admin-socket .data/admin.sock` right after the subcommand (`vramgate models swap --admin-socket .data/admin.sock chat a b`) when you run unprivileged, as in the quickstart:
 
 | Command | Effect |
 |---|---|

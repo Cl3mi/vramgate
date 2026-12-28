@@ -10,8 +10,10 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -185,6 +187,33 @@ func TestClientReportsMissingServer(t *testing.T) {
 	cl := NewClient(filepath.Join(t.TempDir(), "none.sock"))
 	if _, err := cl.Status(context.Background()); err == nil || !strings.Contains(err.Error(), "vramgate serve") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// TestClientNamesTheSocketGroup: a caller outside the socket's group is told
+// which group to join. The socket takes the server's group (vramgate in the
+// Compose stack); there is no group of its own.
+func TestClientNamesTheSocketGroup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root is never denied")
+	}
+	path := filepath.Join(t.TempDir(), "admin.sock")
+	ln, err := Listen(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	group, err := user.LookupGroupId(strconv.Itoa(os.Getegid()))
+	if err != nil {
+		t.Skipf("no name for gid %d: %v", os.Getegid(), err)
+	}
+	_, err = NewClient(path).Status(context.Background())
+	want := fmt.Sprintf("permission denied on admin socket %s: add your user to its group %s", path, group.Name)
+	if err == nil || err.Error() != want {
+		t.Fatalf("err = %v, want %q", err, want)
 	}
 }
 

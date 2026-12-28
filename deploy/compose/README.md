@@ -207,8 +207,10 @@ The host CLI reaches the orchestrator through the admin socket in the run direct
 
 ```bash
 ./bin/vramgate models status --admin-socket /run/vramgate/admin.sock
-./bin/vramgate models swap chat qwen2.5-1.5b-instruct qwen2.5-0.5b-instruct --admin-socket /run/vramgate/admin.sock
+./bin/vramgate models swap --admin-socket /run/vramgate/admin.sock chat qwen2.5-1.5b-instruct qwen2.5-0.5b-instruct
 ```
+
+Flags come before the positional arguments (`models swap --admin-socket … chat a b`); a flag after them is refused. `/run/vramgate/admin.sock` is the default, so `--admin-socket` can also be left out.
 
 A swap changes no LiteLLM configuration: LiteLLM sends the alias, and the orchestrator resolves it.
 

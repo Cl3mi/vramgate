@@ -11,6 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strconv"
 	"syscall"
 
 	"github.com/Cl3mi/vramgate/internal/health"
@@ -87,11 +91,33 @@ func (c *Client) dialError(err error) error {
 	}
 	switch {
 	case errors.Is(err, fs.ErrPermission):
-		return fmt.Errorf("permission denied on admin socket %s: add your user to group vramgate-admin", c.path)
+		return fmt.Errorf("permission denied on admin socket %s: add your user to %s", c.path, socketGroup(c.path))
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ECONNREFUSED):
 		return fmt.Errorf("admin socket: %w (is `vramgate serve` running?)", err)
 	}
 	return fmt.Errorf("admin socket: %w", err)
+}
+
+// socketGroup names the group that may use the socket at path: the group of
+// the socket, or of its directory when the socket cannot be seen. The socket
+// takes the group of the server process (vramgate in the Compose stack).
+func socketGroup(path string) string {
+	for _, p := range []string{path, filepath.Dir(path)} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok {
+			break
+		}
+		gid := strconv.FormatUint(uint64(st.Gid), 10)
+		if g, err := user.LookupGroupId(gid); err == nil {
+			return "its group " + g.Name
+		}
+		return "its group (gid " + gid + ")"
+	}
+	return "the group of the socket"
 }
 
 // Status returns the scheduler snapshot.

@@ -100,14 +100,19 @@ The serving orchestrator is not on `egress`: model downloads run in a separate o
 
 ### 3.3 Single binary
 
-`cmd/vramgate` builds one static Go binary with these subcommands:
+`cmd/vramgate` builds one static Go binary with these subcommands (as built; `vramgate help` lists them):
 
 - `serve`: the orchestrator.
 - `sidecar`: the mTLS sidecar.
-- `models`: `pull | list | activate | deactivate | standby | swap | gc`.
-- `ca`: `init | status`.
-- `doctor`: environment checks.
+- `models`: `pull | list | gc` work on the catalog and the model store; `status | activate | deactivate | swap | standby` talk to the running gateway through the admin socket.
+- `ca`: `init | status | renew-intermediate`.
+- `health`: the running gateway's aggregate health (§8), exit 0 `ok`, 1 `degraded`, 2 `failing`.
+- `doctor`: environment checks (§9).
 - `litellm-config`: renders the LiteLLM model list from the catalog.
+- `healthcheck`: exits 0 if `--url` (default: the health listener's `/healthz`) answers `200`; the containers' healthcheck, since the distroless image has no curl.
+- `version`.
+
+Flags come before positional arguments; a flag after them is refused.
 
 ## 4. Model lifecycle and scheduling
 
@@ -159,7 +164,7 @@ The serving orchestrator is not on `egress`: model downloads run in a separate o
 
 1. **Pre-check:** `<to-id>` is in the store with a valid manifest. If not, fail immediately and do not download implicitly.
 2. **If `<to-id>` fits in the free budget:** load it alongside `<from-id>`, wait for readiness, flip the alias atomically, then drain and unload `<from-id>`. **Zero downtime.**
-3. **If it does not fit:** mark `<from-id>` draining (no new requests; new requests for the alias wait in that alias's queue), wait for in-flight requests (bounded by `drain_timeout`), unload, load `<to-id>`, flip the alias, release the queue. Downtime equals the drain time plus the load time. The CLI reports this up front.
+3. **If it does not fit:** mark `<from-id>` draining (no new requests; new requests for the alias wait in that alias's queue), wait for in-flight requests (bounded by `drain_timeout`), unload, load `<to-id>`, flip the alias, release the queue. Downtime equals the drain time plus the load time. The CLI does not announce which strategy it takes: it waits for the swap and prints the result (`<alias>: <from-id> -> <to-id> (<duration>)`, or the error); meanwhile `models status` shows `swap in progress`. The swap runbook shows how to tell the strategy in advance from `models status`.
 4. If loading `<to-id>` fails, **roll back**: reload `<from-id>` and keep the alias unchanged.
 5. Every step is recorded as an audit event.
 
@@ -254,7 +259,8 @@ The serving orchestrator is not on `egress`: model downloads run in a separate o
 
 ### 6.3 Admin plane
 
-- The admin API is served **only on a Unix socket** (`/run/vramgate/admin.sock`), mode `0660`, group `vramgate-admin`. No network listener exists for admin operations.
+- The admin API is served **only on a Unix socket** (`/run/vramgate/admin.sock`), mode `0660`. No network listener exists for admin operations.
+- The socket's group is the server's (or its directory's, if that is setgid); it is not a setting. In the Compose stack the orchestrator runs as the `vramgate` account, so the socket and its run directory (`0750`) belong to group `vramgate`, and operators join that group. A caller without access is told the socket's group.
 - The CLI talks to that socket.
 - Every admin action emits a structured audit event (JSON, with actor uid from `SO_PEERCRED`, action, target and result).
 

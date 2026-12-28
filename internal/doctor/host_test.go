@@ -184,7 +184,7 @@ func TestCheckGateway(t *testing.T) {
 		{"failing", report(health.Report{Status: health.Failing, Reasons: []string{"certificate caddy expired"}}, nil), Fail, "caddy expired"},
 		{"not running", report(health.Report{}, fmt.Errorf("admin socket: %w (is `vramgate serve` running?)", fs.ErrNotExist)), Skip, "no gateway"},
 		{"refused", report(health.Report{}, fmt.Errorf("admin socket: dial: %w", syscall.ECONNREFUSED)), Skip, "no gateway"},
-		{"no permission", report(health.Report{}, errors.New("permission denied on admin socket /run/vramgate/admin.sock: add your user to group vramgate-admin")), Warn, "vramgate-admin"},
+		{"no permission", report(health.Report{}, errors.New("permission denied on admin socket /run/vramgate/admin.sock: add your user to its group vramgate")), Warn, "its group vramgate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expect(t, run(t, checkGateway, &Env{AdminSocket: "/run/vramgate/admin.sock", Health: tc.health}), tc.status, tc.msg)

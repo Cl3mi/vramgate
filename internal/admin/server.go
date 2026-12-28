@@ -40,8 +40,10 @@ type HealthSource interface {
 	Health() health.Report
 }
 
-// Listen creates the admin socket at path with mode 0660. A stale socket
-// from a previous run is replaced; any other file at path is an error.
+// Listen creates the admin socket at path with mode 0660. The socket takes
+// the server's group (or its directory's, if that is setgid): vramgate in
+// the Compose stack, whose members may administer. A stale socket from a
+// previous run is replaced; any other file at path is an error.
 func Listen(ctx context.Context, path string) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return nil, fmt.Errorf("admin socket dir: %w", err)
@@ -67,7 +69,7 @@ func Listen(ctx context.Context, path string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("admin socket: %w", err)
 	}
-	if err := os.Chmod(path, 0o660); err != nil { //nolint:gosec // G302: group members (vramgate-admin) may administer
+	if err := os.Chmod(path, 0o660); err != nil { //nolint:gosec // G302: members of the socket's group may administer
 		_ = ln.Close()
 		return nil, fmt.Errorf("admin socket: %w", err)
 	}
