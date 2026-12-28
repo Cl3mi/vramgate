@@ -1,0 +1,114 @@
+# Upgrade
+
+**Trigger.** A new vramgate version (a commit or a release), or a stack deployed at M4 or M5 that should run the current one.
+
+An upgrade recreates the services whose image or settings changed. The edge is unavailable while vramgate, the sidecars, LiteLLM and Caddy restart (LiteLLM can take up to two minutes). Runtimes keep running and are adopted, unless the new version builds a different container spec for them.
+
+## Diagnose: what changes
+
+```bash
+# repository root
+git fetch
+git log --oneline HEAD..<new>                                   # <new>: a tag or a commit
+git diff HEAD <new> -- deploy/compose/README.md deploy/compose/.env.example deploy/compose/compose.yaml
+```
+
+New settings in `.env.example`, new directories or secrets in the deploy README's Setup, and a section "Upgrading from …" are the steps this upgrade needs beyond the ones below.
+
+## Fix
+
+**1. Back up** what the upgrade could change: LiteLLM's database (a new LiteLLM image migrates it at start), the state file and the commit you run.
+
+```bash
+# deploy/compose/
+install -d -m 0700 ~/vramgate-backup
+docker compose exec -T postgres pg_dump -U litellm -d litellm > ~/vramgate-backup/litellm.sql
+sudo cp -a /srv/vramgate/state.json ~/vramgate-backup/
+git rev-parse HEAD > ~/vramgate-backup/commit
+docker ps --filter label=vramgate.instance=compose --format '{{.ID}} {{.Names}}' > ~/vramgate-backup/runtimes
+```
+
+**2. Build or fetch the new version.** From source:
+
+```bash
+# repository root
+git checkout <new>
+make build image
+```
+
+From a release, verify the image and the archive first ([`SECURITY.md`](../../SECURITY.md#verifying-a-release)), set `VRAMGATE_IMAGE=ghcr.io/cl3mi/vramgate@sha256:<digest>` in `.env`, and check out the same tag for `deploy/compose/` and the catalogs.
+
+**3. Re-render a custom LiteLLM config.** The shipped `litellm/dev.yaml` and `litellm/prod.yaml` are rendered for each version (`TestLiteLLMConfigShippedFilesAreCurrent`). A config of your own is not:
+
+```bash
+# repository root
+./bin/vramgate litellm-config --catalog <your catalog> > <your LITELLM_CONFIG>
+```
+
+**4. New secrets and directories.** `init-secrets.sh` adds secrets a version needs and keeps every existing file:
+
+```bash
+# deploy/compose/
+./init-secrets.sh
+```
+
+**5. Start the new version.**
+
+```bash
+# deploy/compose/
+docker compose up -d --wait
+```
+
+### From M4
+
+M5 added mTLS and the CA. Follow the deploy README's [Upgrading from M4](../../deploy/compose/README.md#upgrading-from-m4) in order. In short: `./bin/vramgate models deactivate --all` and `docker compose down` first (the orchestrator must not run while the root key is created, and `down` lets the next `up` create the edge network with its fixed subnet); then the `vramgate-ca` account and the directories `pki/`, `certs/`, `certs/caddy`, `certs/litellm` and the root key directory; `VRAMGATE_CA_ROOT`, `VRAMGATE_CA_UID` and `VRAMGATE_CA_GID` in `.env`; `./init-secrets.sh`; the CA, with the root key and its passphrase moved off the machine; a re-rendered custom `LITELLM_CONFIG` (its `api_base` must be `http://127.0.0.1:18090/v1`, the sidecar); `docker compose up -d --wait`.
+
+### From M5 *(M6, in progress)*
+
+M6 adds Prometheus and Grafana. Before `docker compose up -d --wait`:
+
+```bash
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs/prometheus
+# deploy/compose/
+./init-secrets.sh            # adds grafana_admin_password
+```
+
+Compose refuses to start a service whose bind-mount source is missing, so the directory comes first. Grafana's listener is `127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}`.
+
+## Verify
+
+```bash
+# deploy/compose/
+docker compose ps                                       # every service healthy
+docker ps --filter label=vramgate.instance=compose --format '{{.ID}} {{.Names}}'   # compare with ~/vramgate-backup/runtimes
+docker compose logs --no-log-prefix vramgate | jq -cR 'fromjson? | select(.msg == "adopting runtime" or .msg == "removing leftover runtime")'
+docker compose exec vramgate /vramgate version          # the orchestrator's version
+# repository root
+./bin/vramgate version                                  # the host CLI's
+./bin/vramgate health                                   # status: ok
+./bin/vramgate models status                            # modes and aliases as before
+```
+
+A runtime the new version could not adopt is logged as `removing leftover runtime` with its reason (`spec changed`, for example). Pinned models load again at once, on-demand ones at their next request. Send one request through the edge with a key ([API keys](api-keys.md)).
+
+## Roll back
+
+```bash
+# repository root
+git checkout "$(cat ~/vramgate-backup/commit)"
+make build image                  # or set VRAMGATE_IMAGE back to the previous digest
+# deploy/compose/
+docker compose up -d --wait
+```
+
+If the older orchestrator refuses the state file (`unsupported version`), stop it, put `~/vramgate-backup/state.json` back with its owner (`sudo cp -a`), and start it again.
+
+If the new version changed LiteLLM's image, its migrations may have changed the database. Restore the dump into an empty database before you start the old LiteLLM (standard PostgreSQL commands, not exercised by the tests):
+
+```bash
+# deploy/compose/
+docker compose stop caddy litellm
+docker compose exec -T postgres psql -U litellm -d postgres -c 'DROP DATABASE litellm' -c 'CREATE DATABASE litellm OWNER litellm'
+docker compose exec -T postgres psql -U litellm -d litellm < ~/vramgate-backup/litellm.sql
+docker compose up -d --wait
+```

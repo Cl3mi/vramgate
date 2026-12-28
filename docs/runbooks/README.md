@@ -1,0 +1,65 @@
+# Runbooks
+
+Procedures for operating the Docker Compose deployment ([`deploy/compose`](../../deploy/compose/README.md)). Each one starts with what triggers it (an alert, a health reason, a request), then how to diagnose, fix, verify and roll back. The deploy README explains the stack; the [threat model](../THREAT_MODEL.md) explains why the controls these procedures touch exist.
+
+| Runbook | Trigger |
+|---|---|
+| [Deploy from scratch](deploy-from-scratch.md) | a new GPU host |
+| [Upgrade](upgrade.md) | a new vramgate version, or a stack from M4 or M5 |
+| [Add a model](add-a-model.md) | a model the catalog does not have yet |
+| [Swap a model](swap-a-model.md) | an alias should serve another model |
+| [Model failed, breaker open](model-failed.md) | model-failed alert; `503 model_unavailable`; `failed` in `models status` |
+| [Certificate expiry, mTLS broken](mtls-broken.md) | certificate-expiry alert; orchestrator not ready; health reasons about certificates or permissive mode; edge `502` |
+| [Renew the intermediate CA](renew-intermediate-ca.md) | `intermediate CA expires in N days`; `ca status` exits 1 |
+| [Rotate secrets](rotate-secrets.md) | a leaked or due secret: master key, Postgres password, Grafana admin, CA passphrases, TLS certificate |
+| [VRAM pressure](vram-pressure.md) | VRAM-pressure alert; `503` "does not fit in the VRAM budget" |
+| [Runtime restart loop](runtime-restart-loop.md) | restart-loop alert; `runtime exited` in `models status` |
+| [Restore after a host reboot](host-reboot.md) | the host restarted |
+| [Create and revoke API keys](api-keys.md) | a new team or app; a leaked or unused key |
+
+## Conventions
+
+- Paths are the deploy README's: the data directory `/srv/vramgate`, the root key directory `/srv/vramgate-ca-root`, the run directory `/run/vramgate`. Use the values of your `.env`.
+- Each code block says where it runs. `docker compose` runs in `deploy/compose/`. The host CLI runs from the repository root as `./bin/vramgate` (`make build`), as an operator in the `vramgate` group.
+- The host CLI's `--admin-socket` defaults to `/run/vramgate/admin.sock`, the stack's socket. Flags go before positional arguments: `./bin/vramgate models swap --timeout 30m chat a b`, never `models swap chat a b --timeout 30m` (refused: "looks like a flag").
+- The orchestrator logs JSON lines. To see one model's events:
+
+  ```bash
+  # deploy/compose/
+  docker compose logs --no-log-prefix --since 1h vramgate | jq -cR 'fromjson? | select(.model == "<id>")'
+  ```
+
+- `vramgate doctor` checks the host. Run as root, it can read everything it checks; as an operator, the `certificates` check reports `warn` because `certs/` belongs to the `vramgate` account:
+
+  ```bash
+  # repository root
+  sudo ./bin/vramgate doctor --catalog catalog/prod.yaml --store /srv/vramgate/models \
+    --pki-dir /srv/vramgate/pki --mtls-certs-dir /srv/vramgate/certs
+  ```
+
+## Alerts and health reasons
+
+The alert rules (`deploy/compose/prometheus/rules.yml`) are *(M6, in progress)*. They fire in Prometheus and show in Grafana; there is no Alertmanager, so nothing sends them. Until something does, run `vramgate health` from cron as the deploy README's [mTLS section](../../deploy/compose/README.md#mtls) shows.
+
+| Alert (M6 plan) | Runbook |
+|---|---|
+| A certificate has less than 48 h left (`vramgate_cert_expiry_seconds`) | [mtls-broken](mtls-broken.md) |
+| A model is `failed` (`vramgate_model_state{state="failed"}`) | [model-failed](model-failed.md) |
+| VRAM reserved above 95 % of the budget for 10 min (`vramgate_vram_bytes`) | [vram-pressure](vram-pressure.md) |
+| More than 3 runtime restarts in 15 min (`vramgate_runtime_restarts_total`) | [runtime-restart-loop](runtime-restart-loop.md) |
+| Orchestrator not ready, or the scrape down, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
+
+`vramgate health` (and `/readyz`, and `vramgate_health_status`) reports these reasons. `degraded` exits 1, `failing` exits 2 and makes `/readyz` answer `503`.
+
+| Reason | Status | Runbook |
+|---|---|---|
+| `certificate <service> expires in …` | degraded | [mtls-broken](mtls-broken.md) |
+| `certificate <service>: renewal failed (valid until …, retrying): …` | degraded | [mtls-broken](mtls-broken.md) |
+| `certificate <service> expired at …` | failing | [mtls-broken](mtls-broken.md) |
+| `certificate <service>: issue failed: …` or `not issued yet` | failing | [mtls-broken](mtls-broken.md) |
+| `mTLS is permissive: …` | degraded | [mtls-broken](mtls-broken.md#permissive-mode-the-escape-hatch) |
+| `intermediate CA expires in N days (run vramgate ca renew-intermediate)` | degraded | [renew-intermediate-ca](renew-intermediate-ca.md) |
+| `intermediate CA expired at …` | failing | [renew-intermediate-ca](renew-intermediate-ca.md) |
+| `a root CA key … is where the orchestrator can read it …` | degraded | [renew-intermediate-ca](renew-intermediate-ca.md#a-root-key-in-the-data-directory) |
+
+Health covers the certificates and the mTLS mode only. A failed model does not change it; `models status` and the model-failed alert show that.

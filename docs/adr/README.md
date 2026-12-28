@@ -2,6 +2,8 @@
 
 Each record states one decision that is expensive to reverse: the context, the decision, its consequences and the alternatives that were rejected. The design spec ([`docs/design/2026-12-17-vramgate-design.md`](../design/2026-12-17-vramgate-design.md)) describes the whole system; these records explain why it looks the way it does.
 
+The risks these decisions leave are collected in the [threat model](../THREAT_MODEL.md#6-residual-risks); the procedures that operate the result are the [runbooks](../runbooks/README.md).
+
 A record is not edited once accepted. A decision that changes gets a new record that supersedes the old one, and the old one's status says so.
 
 | ADR | Decision | Status |
