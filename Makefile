@@ -10,7 +10,7 @@ comma    := ,
 # The archive SBOMs need syft on PATH; without it the snapshot skips them.
 SNAPSHOT_SKIP := publish,sign$(if $(shell command -v syft 2>/dev/null),,$(comma)sbom)
 
-.PHONY: build image test lint lint-docker prometheus-check compose-test e2e-gpu e2e-compose-gpu release-snapshot clean
+.PHONY: build image test lint lint-docker prometheus-check compose-test e2e-gpu e2e-compose-gpu demo release-snapshot clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BIN) ./cmd/vramgate
@@ -41,6 +41,22 @@ e2e-gpu:
 
 e2e-compose-gpu:
 	test/e2e/compose-gpu.sh
+
+# The README's demo GIF, recorded from a real session on the dev GPU
+# (docs/assets/demo/record.py runs docs/assets/demo/demo.sh against a
+# gateway of its own; the dev catalog's chat models must be pulled into
+# DEMO_STORE), then rendered by agg from its pinned image, without network,
+# seeing only the cast and an empty output directory.
+DEMO_STORE ?= .data/models
+AGG_IMAGE  ?= ghcr.io/asciinema/agg:1.9.0@sha256:f68b3018fc52df7b9d643c1bb02607f42e26d243a7c24d2186964b9bf313a94e
+demo: build
+	python3 -I docs/assets/demo/record.py --store $(DEMO_STORE) --out docs/assets/demo/demo.cast
+	out=$$(mktemp -d) && \
+	docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+	  --user "$$(id -u):$$(id -g)" -v "$(CURDIR)/docs/assets/demo/demo.cast:/in/demo.cast:ro" -v "$$out:/out" \
+	  $(AGG_IMAGE) --quiet --theme github-dark --font-size 14 --idle-time-limit 2.5 --last-frame-duration 6 \
+	  /in/demo.cast /out/demo.gif && \
+	mv "$$out/demo.gif" docs/assets/demo.gif && rmdir "$$out"
 
 # The release build without pushing or signing: archives, checksums, SBOMs
 # and the images (one per platform, loaded into the local Docker) in dist/.

@@ -19,6 +19,12 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 
 ---
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="A terminal session: vramgate models status, a streamed chat request to the alias chat, a zero-downtime models swap to another model, models status with the learned VRAM, and vramgate doctor" width="944">
+  <br>
+  <sub>A real session on the GTX 1660 SUPER in host mode, recorded with <code>make demo</code> (<a href="docs/assets/demo/demo.sh">the script</a>, <a href="docs/assets/demo/demo.cast">the cast</a>). Waits for model loads are shortened to 2.5 s.</sub>
+</p>
+
 > **Status: v1 feature-complete, not yet released.** All six milestones are done: verified model pulls, hardened runtimes, the VRAM scheduler, every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches, a Docker Compose deployment with API keys, rate limits, a TLS edge and self-rotating mTLS between its components, metrics, dashboards and alerts, `vramgate doctor`, a signed release pipeline, a threat model and runbooks. No release has been tagged yet, and the prod profile has not run on prod hardware (see [Limitations](#limitations)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).
 
 ## Why vramgate
@@ -280,7 +286,7 @@ Every number below was measured on the development machine: a **GTX 1660 SUPER (
 
 Notes:
 - **Overhead.** The gateway-overhead benchmark runs in-process against a fake runtime that answers instantly, so it isolates what vramgate adds: alias resolution, admission through the event loop, and one extra HTTP hop. Against a real model's response time of tens to thousands of milliseconds, 0.14 ms is noise.
-- **Cold loads.** The 50–56 s cold loads on this card are dominated by runtime start-up, not by reading the weights. A likely cause is CUDA's kernel cache not surviving between containers (not confirmed). That cost is exactly what adoption avoids on every gateway restart.
+- **Cold loads.** The 50–56 s cold loads on this card are dominated by runtime start-up, not by reading the weights. A fresh llama.cpp runtime's first request waits as well: measured against the runtime directly, without vramgate, Qwen2.5-0.5B sent its first token 58 s after `/health` turned ready (51 s after the start) and then paused 16 s mid-stream, while the second request answered in 27 ms. A likely cause is CUDA's kernel cache not surviving between containers (not confirmed). That cost is exactly what adoption avoids on every gateway restart.
 - **Reservations stay conservative.** The scheduler reserves `max(estimate, learned)`, so a model that uses less than its estimate still reserves the estimate. Tighten `vram_estimate_mib` in the catalog to pack more models.
 
 ## Quickstart
