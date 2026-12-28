@@ -222,6 +222,13 @@ sudo -u vramgate ./bin/vramgate models pull --catalog catalog/prod.yaml --store 
 (cd deploy/compose && docker compose restart vramgate litellm)
 ```
 
+**Removing old weights.** A changed revision or a dropped catalog entry leaves its weights in the store. Once the orchestrator runs the new catalog (restarted as above), `models gc` removes every store entry that catalog does not reference, with its hub view and the leftovers of interrupted pulls; `--dry-run` lists them first:
+
+```bash
+sudo -u vramgate ./bin/vramgate models gc --dry-run --catalog catalog/prod.yaml --store /srv/vramgate/models
+sudo -u vramgate ./bin/vramgate models gc --catalog catalog/prod.yaml --store /srv/vramgate/models
+```
+
 **Logs.** Caddy writes a JSON access log to stdout. Bodies are never logged; the headers that carry keys (`Authorization`, `Api-Key`, `X-Api-Key`, `X-Goog-Api-Key`, `X-Litellm-Api-Key`, `Ocp-Apim-Subscription-Key`, cookies) and query strings are removed from it. Caddy sets `X-Litellm-Call-Id` to its request UUID, so an access-log line and LiteLLM's spend-log row (`litellm_call_id`) belong together. LiteLLM stores no prompts or responses (`store_prompts_in_spend_logs: false`, message logging off).
 
 **Full stop.** `models deactivate --all` stops every runtime, then `docker compose down`. Runtime containers are not part of the Compose project. To keep them running (they are adopted on the next start), use `docker compose stop` instead: `down` would fail to remove the `vramgate-runtime` network while runtimes are attached to it ("has active endpoints") and exit non-zero.

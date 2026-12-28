@@ -218,3 +218,18 @@ func TestParseRejectsBadAliases(t *testing.T) {
 		}
 	}
 }
+
+// TestValidIDAndRevision: the checks the store uses to recognize its own
+// directory names are the catalog's.
+func TestValidIDAndRevision(t *testing.T) {
+	for id, want := range map[string]bool{"qwen2.5-0.5b": true, "a": true, "Upper": false, "-x": false, "a@b": false, "": false} {
+		if got := ValidID(id); got != want {
+			t.Errorf("ValidID(%q) = %v, want %v", id, got, want)
+		}
+	}
+	for rev, want := range map[string]bool{strings.Repeat("a", 40): true, strings.Repeat("a", 39): false, strings.Repeat("A", 40): false, "main": false} {
+		if got := ValidRevision(rev); got != want {
+			t.Errorf("ValidRevision(%q) = %v, want %v", rev, got, want)
+		}
+	}
+}

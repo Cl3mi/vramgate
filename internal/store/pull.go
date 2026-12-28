@@ -252,14 +252,29 @@ func (s *Store) lockPull(m catalog.Model) (func(), error) {
 			return nil, fmt.Errorf("set store modes: %w", err)
 		}
 	}
-	f, err := os.OpenFile(s.partial(m)+".lock", os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // G302: see Pull
+	unlock, err := flockNB(s.partial(m)+".lock", true)
+	if errors.Is(err, ErrPullInProgress) {
+		return nil, fmt.Errorf("%s: %w", m.ID, err)
+	}
+	return unlock, err
+}
+
+// flockNB takes the exclusive lock on the file at path without blocking,
+// creating the file if create is set. It never follows a link at path.
+// ErrPullInProgress means another process holds the lock.
+func flockNB(path string, create bool) (func(), error) {
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW
+	if create {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0o644) //nolint:gosec // G302: see Pull; G304: a path in the store
 	if err != nil {
 		return nil, fmt.Errorf("open pull lock: %w", err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { //nolint:gosec // G115: fds fit in int
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, fmt.Errorf("%s: %w", m.ID, ErrPullInProgress)
+			return nil, ErrPullInProgress
 		}
 		return nil, fmt.Errorf("lock pull: %w", err)
 	}

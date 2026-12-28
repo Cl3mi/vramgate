@@ -104,6 +104,12 @@ var (
 	digestPattern   = regexp.MustCompile(`^[^@\s]+@sha256:[0-9a-f]{64}$`)
 )
 
+// ValidID reports whether id is a valid model id or alias name.
+func ValidID(id string) bool { return idPattern.MatchString(id) }
+
+// ValidRevision reports whether rev is a pinned revision: a full commit SHA.
+func ValidRevision(rev string) bool { return revisionPattern.MatchString(rev) }
+
 // Load reads and validates the catalog file at path.
 func Load(path string) (*Catalog, error) {
 	data, err := os.ReadFile(path)

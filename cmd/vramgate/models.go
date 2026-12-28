@@ -123,6 +123,77 @@ func cmdModelsList(args []string, out io.Writer) error {
 	return tw.Flush()
 }
 
+// cmdModelsGC removes the store entries that no model of the catalog
+// references (store.GC). It needs --catalog: with the default, it would
+// remove the models of the catalog the gateway actually serves.
+func cmdModelsGC(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("models gc", flag.ContinueOnError)
+	var sf storeFlags
+	sf.register(fs)
+	dryRun := fs.Bool("dry-run", false, "only list what would be removed")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if err := noArgs(fs); err != nil {
+		return err
+	}
+	named := false
+	fs.Visit(func(f *flag.Flag) { named = named || f.Name == "catalog" })
+	if !named {
+		return fmt.Errorf("%w: models gc needs --catalog, the catalog the gateway serves: it removes every model that catalog does not reference", errUsage)
+	}
+	cat, err := catalog.Load(sf.catalog)
+	if err != nil {
+		return err
+	}
+	if len(cat.Models) == 0 {
+		return fmt.Errorf("catalog %s has no models: gc would empty the store", sf.catalog)
+	}
+	storeDir, err := sf.storeDir()
+	if err != nil {
+		return err
+	}
+	found, err := store.New(storeDir).GC(cat.Models, *dryRun)
+	if err != nil {
+		return err
+	}
+	if len(found) == 0 {
+		fmt.Fprintln(out, "nothing to remove")
+		return nil
+	}
+	done := "removed"
+	if *dryRun {
+		done = "would remove"
+	}
+	var freed int64
+	kept := 0
+	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	for _, g := range found {
+		if g.Err != nil {
+			kept++
+			fmt.Fprintf(tw, "kept\t%s\t%s\t%s\t%v\n", g.Path, g.Kind, humanBytes(g.Bytes), g.Err)
+			continue
+		}
+		freed += g.Bytes
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", done, g.Path, g.Kind, humanBytes(g.Bytes))
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if *dryRun {
+		fmt.Fprintf(out, "would free %s; run without --dry-run to remove\n", humanBytes(freed))
+	} else {
+		fmt.Fprintf(out, "freed %s\n", humanBytes(freed))
+	}
+	switch kept {
+	case 0:
+		return nil
+	case 1:
+		return errors.New("1 entry not removed")
+	}
+	return fmt.Errorf("%d entries not removed", kept)
+}
+
 func humanBytes(n int64) string {
 	const unit = 1024
 	if n < unit {

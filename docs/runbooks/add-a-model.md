@@ -71,4 +71,12 @@ git checkout -- catalog/prod.yaml
 (cd deploy/compose && docker compose restart vramgate litellm)
 ```
 
-At its start the orchestrator removes a runtime whose model is no longer in the catalog (`removing leftover runtime`, reason `model not in catalog`). The state file keeps the model's mode, so it comes back if the entry does. The weights stay in the store: there is no `models gc` command yet (design §7.1 plans one), so remove `/srv/vramgate/models/<id>@<revision>/` by hand as the `vramgate` account if the space is needed.
+At its start the orchestrator removes a runtime whose model is no longer in the catalog (`removing leftover runtime`, reason `model not in catalog`). The state file keeps the model's mode, so it comes back if the entry does. The weights stay in the store until `models gc` removes them, once the orchestrator runs the reverted catalog:
+
+```bash
+# repository root
+sudo -u vramgate ./bin/vramgate models gc --dry-run --catalog catalog/prod.yaml --store /srv/vramgate/models   # what would go
+sudo -u vramgate ./bin/vramgate models gc --catalog catalog/prod.yaml --store /srv/vramgate/models
+```
+
+`gc` removes every store entry the catalog does not reference, so name the catalog the orchestrator serves (`VRAMGATE_CATALOG`); a model pulled for another catalog into the same store goes too.

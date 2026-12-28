@@ -312,3 +312,22 @@ func TestPullModesIndependentOfUmask(t *testing.T) {
 		}
 	}
 }
+
+// TestPullDoesNotFollowALockLink: a link at the lock's path is refused, not
+// followed to create or lock a file outside the store.
+func TestPullDoesNotFollowALockLink(t *testing.T) {
+	s, m, outside := New(t.TempDir()), testModel(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(outside, "lock")
+	if err := os.Symlink(target, s.partial(m)+".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pull(context.Background(), newHub(), m, discard); err == nil {
+		t.Fatal("Pull followed the lock's link")
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a file was created through the link (err %v)", err)
+	}
+}

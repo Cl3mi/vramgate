@@ -302,7 +302,7 @@ Flags come before positional arguments; a flag after them is refused.
 - Downloads to `<root>/.partial/<id>@<rev>/`, verifies, writes `manifest.json`, then **renames atomically**.
 - **Format allowlist.** The extension decides the expected format and the content must match it: `.gguf` GGUF magic, `.safetensors` a valid header, `.bin` a CTranslate2 model only, `.model` SentencePiece, `.json`/`.txt`/`.md`/`.jinja` UTF-8 text. Any other extension, or content that does not match, is refused unless `allow_pickle: true`. `.pt`/`.pth`/`.pkl`/`.pickle`/`.ckpt` are refused before the download starts.
 - Supports HF tokens for gated models (Docker secret).
-- `models gc` removes store entries that no catalog entry references.
+- `models gc --catalog <file>` removes the store entries that no model of that catalog references, by id and pinned revision: `<id>@<rev>/` with its `.hub` view, entries without a valid manifest, and `.partial/` leftovers, a partial pull only while gc holds its pull lock (a running pull keeps its files; the lock files stay). `--dry-run` only lists them, with their sizes. Only real directories named as the store names them are candidates: links are removed, never followed, and other names are left alone. `--catalog` is required, and a catalog without models is refused: the default catalog would remove the served catalog's models. gc does not ask the gateway: it is safe while the gateway runs that catalog, which never uses what gc removes. After a catalog change, restart the gateway before gc, since one still running the old catalog may serve a model gc removes.
 
 ### 7.2 Our release chain
 
