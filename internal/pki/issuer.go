@@ -193,7 +193,7 @@ func (i *Issuer) Check(r *health.Report) {
 		warn = i.cfg.TTL / 4
 	}
 	for _, c := range i.certs {
-		hc := health.Cert{Name: c.name}
+		hc := health.Cert{Name: c.name, Warning: warn}
 		if c.cert != nil {
 			hc.NotAfter = c.cert.NotAfter
 		}
@@ -216,7 +216,7 @@ func (i *Issuer) Check(r *health.Report) {
 		r.Certificates = append(r.Certificates, hc)
 	}
 	inter := i.cfg.CA.Intermediate
-	r.Certificates = append(r.Certificates, health.Cert{Name: "intermediate-ca", NotAfter: inter.NotAfter})
+	r.Certificates = append(r.Certificates, health.Cert{Name: "intermediate-ca", NotAfter: inter.NotAfter, Warning: intermediateWarning})
 	switch left := inter.NotAfter.Sub(now); {
 	case left <= 0:
 		r.Fail("intermediate CA expired at %s", inter.NotAfter.Format(time.RFC3339))

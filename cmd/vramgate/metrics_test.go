@@ -26,10 +26,10 @@ func TestServeMetrics(t *testing.T) {
 	cat := &catalog.Catalog{Models: []catalog.Model{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
 	m := newServeMetrics(cat)
 	rep := health.Report{Status: health.Degraded, Certificates: []health.Cert{
-		{Name: "vramgate", NotAfter: now.Add(48 * time.Hour)},
-		{Name: "litellm", NotAfter: now.Add(-time.Minute)},
-		{Name: "caddy", Error: "never issued"},
-		{Name: "intermediate-ca", NotAfter: now.Add(24 * time.Hour)},
+		{Name: "vramgate", NotAfter: now.Add(48 * time.Hour), Warning: 48 * time.Hour},
+		{Name: "litellm", NotAfter: now.Add(-time.Minute), Warning: 48 * time.Hour},
+		{Name: "caddy", Error: "never issued", Warning: 48 * time.Hour},
+		{Name: "intermediate-ca", NotAfter: now.Add(24 * time.Hour), Warning: 30 * 24 * time.Hour},
 	}}
 	stats := gpu.Stats{
 		UtilizationPercent: gpu.Reading{Value: 42, OK: true}, PowerW: gpu.Reading{Value: 41.5, OK: true},
@@ -67,6 +67,9 @@ func TestServeMetrics(t *testing.T) {
 		`vramgate_cert_expiry_seconds{service="vramgate"} 172800`,
 		`vramgate_cert_expiry_seconds{service="litellm"} -60`,
 		`vramgate_cert_expiry_seconds{service="intermediate-ca"} 86400`,
+		`vramgate_cert_warning_seconds{service="vramgate"} 172800`,
+		`vramgate_cert_warning_seconds{service="litellm"} 172800`,
+		`vramgate_cert_warning_seconds{service="intermediate-ca"} 2592000`,
 		`vramgate_health_status{status="degraded"} 1`,
 		`vramgate_health_status{status="ok"} 0`,
 		`vramgate_gpu_utilization_ratio 0.42`,

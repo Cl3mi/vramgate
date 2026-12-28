@@ -1,20 +1,41 @@
 # Alert rules of the compose stack (design §9). No Alertmanager in v1: the
 # alerts show on Prometheus' alerts page (/alerts) and in Grafana. Checked
 # with promtool (check rules, and test rules with rules_test.yml) by
-# test/compose/promtool.sh, which make compose-test and CI run.
+# test/compose/promtool.sh, which make compose-test and CI run. Each alert
+# links its runbook (docs/runbooks/).
 groups:
   - name: vramgate
     rules:
-      # A leaf is renewed at two thirds of its life (7-day leaves: with
-      # 56 h left), so under 48 h means renewals are failing. vramgate health
-      # turns degraded at the same point.
+      # The thresholds are vramgate health's own (vramgate_cert_warning_seconds):
+      # a leaf degrades health with less than 48 h left, renewals happen at
+      # two thirds of its life (7-day leaves: with 56 h left), so this means
+      # renewals are failing. A leaf lifetime of 6 days or less
+      # (VRAMGATE_LEAF_TTL) renews with less than 48 h left anyway; there
+      # health, and this alert, use a quarter of the lifetime instead.
       - alert: VramgateCertificateExpiring
-        expr: vramgate_cert_expiry_seconds < 48 * 3600
+        expr: |
+          vramgate_cert_expiry_seconds{service!="intermediate-ca"}
+            < vramgate_cert_warning_seconds{service!="intermediate-ca"}
         labels:
           severity: warning
         annotations:
           summary: "Certificate {{ $labels.service }} expires in {{ $value | humanizeDuration }}"
-          description: "Renewals are failing or the intermediate CA is about to expire. Check vramgate health and the orchestrator's log; runbook: cert expiry."
+          description: "Its renewal is overdue: the orchestrator cannot issue it. vramgate health and the orchestrator's log (mtls_issue_failed) say why."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md"
+
+      # Health degrades 30 days before the intermediate expires (ca status
+      # exits 1 from then on): time to fetch the root key from offline
+      # storage.
+      - alert: VramgateIntermediateCAExpiring
+        expr: |
+          vramgate_cert_expiry_seconds{service="intermediate-ca"}
+            < vramgate_cert_warning_seconds{service="intermediate-ca"}
+        labels:
+          severity: warning
+        annotations:
+          summary: "The intermediate CA expires in {{ $value | humanizeDuration }}"
+          description: "Renew it with the root key (vramgate ca renew-intermediate) before it expires: then no leaf can be issued and every mTLS hop fails as the leaves run out."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/renew-intermediate-ca.md"
 
       - alert: VramgateModelFailed
         expr: vramgate_model_state{state="failed"} == 1
@@ -23,26 +44,35 @@ groups:
         annotations:
           summary: "Model {{ $labels.model }} failed"
           description: "Its load failed or its runtime kept crashing (the circuit breaker is open): requests for it get 503. vramgate models status shows the reason."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/model-failed.md"
 
-      # Totals have model="". ignoring(kind): one pair per orchestrator.
+      # A full budget is normal with on-demand models (idle ones are evicted
+      # when another needs room); it is pressure while requests wait.
+      # Totals have model=""; ignoring(kind): one pair per orchestrator.
       - alert: VramgateVRAMPressure
         expr: |
           vramgate_vram_bytes{kind="reserved",model=""}
             / ignoring(kind) vramgate_vram_bytes{kind="budget",model=""} > 0.95
+          and on(job, instance) sum by (job, instance) (vramgate_queue_depth) > 0
         for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "VRAM reservations at {{ $value | humanizePercentage }} of the budget"
-          description: "Loads of on-demand models wait for evictions or fail with 503. Deactivate unused models or raise the budget."
+          summary: "VRAM reservations at {{ $value | humanizePercentage }} of the budget, with requests waiting"
+          description: "Requests wait for loads that wait for evictions, or fail with 503. Deactivate unused models, lower estimates, or raise the budget."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/vram-pressure.md"
 
+      # The circuit breaker opens at the third failure within 5 minutes
+      # (VramgateModelFailed); this catches a runtime that is lost again and
+      # again more slowly than that.
       - alert: VramgateRuntimeRestartLoop
-        expr: increase(vramgate_runtime_restarts_total[15m]) > 3
+        expr: increase(vramgate_runtime_restarts_total[1h]) >= 2
         labels:
           severity: critical
         annotations:
-          summary: "The runtime of {{ $labels.model }} was lost {{ $value | humanize }} times in 15 minutes"
-          description: "It crashes, is OOM-killed or fails to wake. Check its container log (docker logs vramgate-<instance>-<model>)."
+          summary: "The runtime of {{ $labels.model }} was lost twice or more in the last hour"
+          description: "It crashes, is OOM-killed or fails to wake. Check the orchestrator's log (runtime crashed, crashed runtime output) and the kernel log."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/runtime-restart-loop.md"
 
       - alert: VramgateDown
         expr: up{job="vramgate"} == 0
@@ -52,6 +82,7 @@ groups:
         annotations:
           summary: "Prometheus cannot scrape the orchestrator ({{ $labels.instance }})"
           description: "The orchestrator is down, or the mTLS scrape fails (Prometheus' certificate, the orchestrator's /metrics). Prometheus' targets page shows the error."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready"
 
       - alert: VramgateNotReady
         expr: vramgate_health_status{status="failing"} == 1
@@ -61,3 +92,4 @@ groups:
         annotations:
           summary: "The orchestrator's health is failing"
           description: "A certificate has expired or was never issued, or the intermediate CA expired. vramgate health shows the reasons."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready"

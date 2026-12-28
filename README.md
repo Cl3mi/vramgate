@@ -445,7 +445,7 @@ alias chat -> qwen2.5-1.5b-instruct
 | `vramgate_model_load_seconds` | `model` |
 | `vramgate_swap_seconds` | `alias` |
 | `vramgate_runtime_restarts_total` | `model` |
-| `vramgate_cert_expiry_seconds` (seconds left) | `service` |
+| `vramgate_cert_expiry_seconds` (seconds left), `vramgate_cert_warning_seconds` (seconds left at which health turns `degraded`) | `service` |
 | `vramgate_health_status` (1 for the current status) | `status` |
 | `vramgate_gpu_utilization_ratio`, `vramgate_gpu_temperature_celsius`, `vramgate_gpu_power_watts` | |
 | `vramgate_gpu_memory_bytes` | `kind` (`used`, `total`) |
@@ -462,10 +462,11 @@ ssh -N -L 13000:127.0.0.1:13000 gpu-host      # then http://localhost:13000, use
 
 | Alert | Fires when |
 |---|---|
-| `VramgateCertificateExpiring` | a certificate (a leaf, the orchestrator's own, the intermediate) has less than 48 h left |
+| `VramgateCertificateExpiring` | a leaf has less left than where health turns `degraded`: 48 h, or a quarter of a lifetime of 6 days or less |
+| `VramgateIntermediateCAExpiring` | the intermediate CA has less than 30 days left |
 | `VramgateModelFailed` | a model is `failed`: its load failed or the circuit breaker opened |
-| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget for 10 minutes |
-| `VramgateRuntimeRestartLoop` | a model's runtime was lost more than 3 times in 15 minutes |
+| `VramgateVRAMPressure` | reserved VRAM above 95 % of the budget while requests wait, for 10 minutes |
+| `VramgateRuntimeRestartLoop` | a model's runtime was lost twice or more within an hour |
 | `VramgateDown` | Prometheus cannot scrape the orchestrator for 2 minutes |
 | `VramgateNotReady` | the orchestrator's health is `failing` for 2 minutes |
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -188,8 +189,9 @@ func TestObservabilityMetricNames(t *testing.T) {
 	var rules struct {
 		Groups []struct {
 			Rules []struct {
-				Alert string `yaml:"alert"`
-				Expr  string `yaml:"expr"`
+				Alert       string            `yaml:"alert"`
+				Expr        string            `yaml:"expr"`
+				Annotations map[string]string `yaml:"annotations"`
 			} `yaml:"rules"`
 		} `yaml:"groups"`
 	}
@@ -201,26 +203,38 @@ func TestObservabilityMetricNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	exprs := map[string]string{}
+	const runbooks = "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/"
 	for _, g := range rules.Groups {
 		for _, r := range g.Rules {
 			exprs[r.Alert] = r.Expr
+			// Every alert links its runbook, a file of docs/runbooks.
+			file, _, _ := strings.Cut(strings.TrimPrefix(r.Annotations["runbook_url"], runbooks), "#")
+			if !strings.HasPrefix(r.Annotations["runbook_url"], runbooks) || !strings.HasSuffix(file, ".md") {
+				t.Errorf("alert %s: runbook_url %q is not a runbook of %s", r.Alert, r.Annotations["runbook_url"], runbooks)
+			} else if _, err := os.Stat(filepath.Join("../../docs/runbooks", file)); err != nil {
+				t.Errorf("alert %s: runbook_url %q: %v", r.Alert, r.Annotations["runbook_url"], err)
+			}
 		}
 	}
 	// Design §9 / M6 decision 5: one alert per condition, on these series.
-	for alert, uses := range map[string]string{
-		"VramgateCertificateExpiring": "vramgate_cert_expiry_seconds",
-		"VramgateModelFailed":         `vramgate_model_state{state="failed"}`,
-		"VramgateVRAMPressure":        `vramgate_vram_bytes{kind="reserved",model=""}`,
-		"VramgateRuntimeRestartLoop":  "increase(vramgate_runtime_restarts_total[15m])",
-		"VramgateDown":                `up{job="vramgate"}`,
-		"VramgateNotReady":            `vramgate_health_status{status="failing"}`,
+	// The certificate alerts compare with the thresholds of health.
+	for alert, uses := range map[string][]string{
+		"VramgateCertificateExpiring":    {`vramgate_cert_expiry_seconds{service!="intermediate-ca"}`, `< vramgate_cert_warning_seconds{service!="intermediate-ca"}`},
+		"VramgateIntermediateCAExpiring": {`vramgate_cert_expiry_seconds{service="intermediate-ca"}`, `< vramgate_cert_warning_seconds{service="intermediate-ca"}`},
+		"VramgateModelFailed":            {`vramgate_model_state{state="failed"}`},
+		"VramgateVRAMPressure":           {`vramgate_vram_bytes{kind="reserved",model=""}`, `vramgate_queue_depth`},
+		"VramgateRuntimeRestartLoop":     {"increase(vramgate_runtime_restarts_total[1h]) >= 2"},
+		"VramgateDown":                   {`up{job="vramgate"}`},
+		"VramgateNotReady":               {`vramgate_health_status{status="failing"}`},
 	} {
-		if !strings.Contains(exprs[alert], uses) {
-			t.Errorf("alert %s: expr %q does not use %s", alert, exprs[alert], uses)
+		for _, u := range uses {
+			if !strings.Contains(exprs[alert], u) {
+				t.Errorf("alert %s: expr %q does not use %s", alert, exprs[alert], u)
+			}
 		}
 	}
-	if len(exprs) != 6 {
-		t.Errorf("rules.yml has the alerts %v, want the 6 above", slices.Sorted(maps.Keys(exprs)))
+	if len(exprs) != 7 {
+		t.Errorf("rules.yml has the alerts %v, want the 7 above", slices.Sorted(maps.Keys(exprs)))
 	}
 }
 

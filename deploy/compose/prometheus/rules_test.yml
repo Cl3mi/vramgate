@@ -8,17 +8,21 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
-  - name: certificate expiry under 48 h
+  - name: a leaf past its warning (48 h for 7-day leaves)
     interval: 1m
     input_series:
       # 50 h left, one hour less per minute: 47 h at 3m.
       - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="litellm"}'
         values: '180000-3600x5'
-      # The intermediate, a year away.
+      - series: 'vramgate_cert_warning_seconds{job="vramgate",instance="vramgate:8090",service="litellm"}'
+        values: '172800x5'
+      # The intermediate, a year away, is not a leaf.
       - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="intermediate-ca"}'
         values: '31536000x5'
+      - series: 'vramgate_cert_warning_seconds{job="vramgate",instance="vramgate:8090",service="intermediate-ca"}'
+        values: '2592000x5'
     alert_rule_test:
-      # 48 h exactly is not under 48 h.
+      # 48 h exactly is not under 48 h (health degrades below it, too).
       - eval_time: 2m
         alertname: VramgateCertificateExpiring
         exp_alerts: []
@@ -32,7 +36,70 @@ tests:
               service: litellm
             exp_annotations:
               summary: "Certificate litellm expires in 1d 23h 0m 0s"
-              description: "Renewals are failing or the intermediate CA is about to expire. Check vramgate health and the orchestrator's log; runbook: cert expiry."
+              description: "Its renewal is overdue: the orchestrator cannot issue it. vramgate health and the orchestrator's log (mtls_issue_failed) say why."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md"
+      - eval_time: 3m
+        alertname: VramgateIntermediateCAExpiring
+        exp_alerts: []
+
+  # One-minute leaves (the compose test's) renew with 20 s left; health and
+  # the alert warn at a quarter of the lifetime, 15 s, so a leaf that renews
+  # on time never fires (48 h would fire all the time).
+  - name: a short-lived leaf uses its own warning
+    interval: 15s
+    input_series:
+      # Rules run once a minute. At 1m a leaf has 20 s left, the point where
+      # it renews: no alert. At 2m one has 12 s left: overdue.
+      - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="caddy"}'
+        values: '60 45 30 60 20 60 45 30 12'
+      - series: 'vramgate_cert_warning_seconds{job="vramgate",instance="vramgate:8090",service="caddy"}'
+        values: '15x8'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: VramgateCertificateExpiring
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: VramgateCertificateExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: vramgate
+              instance: vramgate:8090
+              service: caddy
+            exp_annotations:
+              summary: "Certificate caddy expires in 12s"
+              description: "Its renewal is overdue: the orchestrator cannot issue it. vramgate health and the orchestrator's log (mtls_issue_failed) say why."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md"
+
+  - name: the intermediate under 30 days
+    interval: 1d
+    input_series:
+      # 31 days left, one day less per day.
+      - series: 'vramgate_cert_expiry_seconds{job="vramgate",instance="vramgate:8090",service="intermediate-ca"}'
+        values: '2678400-86400x3'
+      - series: 'vramgate_cert_warning_seconds{job="vramgate",instance="vramgate:8090",service="intermediate-ca"}'
+        values: '2592000x3'
+    alert_rule_test:
+      # 30 days exactly is not under 30 days.
+      - eval_time: 1d
+        alertname: VramgateIntermediateCAExpiring
+        exp_alerts: []
+      - eval_time: 2d
+        alertname: VramgateIntermediateCAExpiring
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: vramgate
+              instance: vramgate:8090
+              service: intermediate-ca
+            exp_annotations:
+              summary: "The intermediate CA expires in 29d 0h 0m 0s"
+              description: "Renew it with the root key (vramgate ca renew-intermediate) before it expires: then no leaf can be issued and every mTLS hop fails as the leaves run out."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/renew-intermediate-ca.md"
+      # The intermediate is not a leaf: the leaf alert stays quiet.
+      - eval_time: 2d
+        alertname: VramgateCertificateExpiring
+        exp_alerts: []
 
   - name: a failed model
     interval: 1m
@@ -59,8 +126,9 @@ tests:
             exp_annotations:
               summary: "Model qwen failed"
               description: "Its load failed or its runtime kept crashing (the circuit breaker is open): requests for it get 503. vramgate models status shows the reason."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/model-failed.md"
 
-  - name: VRAM reservations over 95 % of the budget for 10 minutes
+  - name: VRAM reservations over 95 % of the budget with requests waiting, for 10 minutes
     interval: 1m
     input_series:
       # A budget of 8 GiB; 7.8 GiB (97.5 %) reserved from 0m.
@@ -73,6 +141,11 @@ tests:
         values: '8589934592x15'
       - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="used",model=""}'
         values: '8589934592x15'
+      # A request waits for bge from 0m; none waits for qwen.
+      - series: 'vramgate_queue_depth{job="vramgate",instance="vramgate:8090",model="bge"}'
+        values: '1x15'
+      - series: 'vramgate_queue_depth{job="vramgate",instance="vramgate:8090",model="qwen"}'
+        values: '0x15'
     alert_rule_test:
       - eval_time: 9m
         alertname: VramgateVRAMPressure
@@ -85,8 +158,24 @@ tests:
               job: vramgate
               instance: vramgate:8090
             exp_annotations:
-              summary: "VRAM reservations at 97.5% of the budget"
-              description: "Loads of on-demand models wait for evictions or fail with 503. Deactivate unused models or raise the budget."
+              summary: "VRAM reservations at 97.5% of the budget, with requests waiting"
+              description: "Requests wait for loads that wait for evictions, or fail with 503. Deactivate unused models, lower estimates, or raise the budget."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/vram-pressure.md"
+
+  # A full budget is normal with on-demand models: no request waits.
+  - name: a full budget without waiting requests does not alert
+    interval: 1m
+    input_series:
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="budget",model=""}'
+        values: '1000x15'
+      - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="reserved",model=""}'
+        values: '1000x15'
+      - series: 'vramgate_queue_depth{job="vramgate",instance="vramgate:8090",model="qwen"}'
+        values: '0x15'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: VramgateVRAMPressure
+        exp_alerts: []
 
   - name: VRAM at 95 % exactly does not alert
     interval: 1m
@@ -95,25 +184,28 @@ tests:
         values: '1000x15'
       - series: 'vramgate_vram_bytes{job="vramgate",instance="vramgate:8090",kind="reserved",model=""}'
         values: '950x15'
+      - series: 'vramgate_queue_depth{job="vramgate",instance="vramgate:8090",model="qwen"}'
+        values: '3x15'
     alert_rule_test:
       - eval_time: 15m
         alertname: VramgateVRAMPressure
         exp_alerts: []
 
-  - name: a runtime restart loop
+  # The breaker opens at the third failure within 5 minutes; a runtime lost
+  # every half hour never gets there, but alerts.
+  - name: a runtime lost twice in an hour
     interval: 1m
     input_series:
-      # One loss a minute up to 4, then none.
+      # Lost at 11m and at 42m; bge once.
       - series: 'vramgate_runtime_restarts_total{job="vramgate",instance="vramgate:8090",model="qwen"}'
-        values: '0 1 2 3 4x20'
+        values: '0x10 1x30 2x40'
       - series: 'vramgate_runtime_restarts_total{job="vramgate",instance="vramgate:8090",model="bge"}'
-        values: '0x24'
+        values: '0x10 1x70'
     alert_rule_test:
-      # Three in 15 minutes are not more than three.
-      - eval_time: 3m
+      - eval_time: 41m
         alertname: VramgateRuntimeRestartLoop
         exp_alerts: []
-      - eval_time: 4m
+      - eval_time: 42m
         alertname: VramgateRuntimeRestartLoop
         exp_alerts:
           - exp_labels:
@@ -122,10 +214,11 @@ tests:
               instance: vramgate:8090
               model: qwen
             exp_annotations:
-              summary: "The runtime of qwen was lost 4 times in 15 minutes"
-              description: "It crashes, is OOM-killed or fails to wake. Check its container log (docker logs vramgate-<instance>-<model>)."
-      # Fifteen quiet minutes later it resolves.
-      - eval_time: 20m
+              summary: "The runtime of qwen was lost twice or more in the last hour"
+              description: "It crashes, is OOM-killed or fails to wake. Check the orchestrator's log (runtime crashed, crashed runtime output) and the kernel log."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/runtime-restart-loop.md"
+      # An hour after the first loss, one is left in the window.
+      - eval_time: 75m
         alertname: VramgateRuntimeRestartLoop
         exp_alerts: []
 
@@ -148,6 +241,7 @@ tests:
             exp_annotations:
               summary: "Prometheus cannot scrape the orchestrator (vramgate:8090)"
               description: "The orchestrator is down, or the mTLS scrape fails (Prometheus' certificate, the orchestrator's /metrics). Prometheus' targets page shows the error."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready"
 
   - name: health failing for 2 minutes
     interval: 1m
@@ -171,6 +265,7 @@ tests:
             exp_annotations:
               summary: "The orchestrator's health is failing"
               description: "A certificate has expired or was never issued, or the intermediate CA expired. vramgate health shows the reasons."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready"
       # Degraded alone does not alert.
       - eval_time: 0m
         alertname: VramgateNotReady

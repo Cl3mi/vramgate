@@ -146,6 +146,39 @@ func TestIssuerHealth(t *testing.T) {
 	}
 }
 
+// TestIssuerHealthReportsWarnings: each certificate carries the time left
+// at which it degrades health, so that the alert rules use the same
+// thresholds: 48 h for leaves, a quarter of a short lifetime, 30 days for
+// the intermediate.
+func TestIssuerHealthReportsWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		ttl, leaf time.Duration
+	}{
+		{168 * time.Hour, 48 * time.Hour},
+		{time.Hour, 15 * time.Minute},
+		{time.Minute, 15 * time.Second},
+	} {
+		iss, _ := newTestIssuer(t, tc.ttl, &fakeClock{t: t0})
+		if err := iss.Start(); err != nil {
+			t.Fatal(err)
+		}
+		var r health.Report
+		iss.Check(&r)
+		if len(r.Certificates) < 2 {
+			t.Fatalf("certificates %+v", r.Certificates)
+		}
+		for _, c := range r.Certificates {
+			want := tc.leaf
+			if c.Name == "intermediate-ca" {
+				want = 30 * 24 * time.Hour
+			}
+			if c.Warning != want {
+				t.Errorf("ttl %s: %s warning %s, want %s", tc.ttl, c.Name, c.Warning, want)
+			}
+		}
+	}
+}
+
 func TestIssuerRun(t *testing.T) {
 	ca, _ := newTestCA(t)
 	iss, err := NewIssuer(IssuerConfig{CA: ca, Own: "vramgate", TTL: 600 * time.Millisecond, Log: discard})

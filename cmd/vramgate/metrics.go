@@ -143,6 +143,15 @@ func (m *serveMetrics) watch(status func() scheduler.Snapshot, h admin.HealthSou
 				}
 			}
 		})
+	m.reg.GaugeFunc("vramgate_cert_warning_seconds",
+		"Seconds left at which a certificate turns health degraded, by service: 48 h for the leaves (a quarter of their lifetime when that is shorter than the renewal margin), 30 days for the intermediate CA. The alert rules compare vramgate_cert_expiry_seconds with it.",
+		[]string{"service"}, func(set func(float64, ...string)) {
+			for _, c := range rep.get().Certificates {
+				if !c.NotAfter.IsZero() && c.Warning > 0 {
+					set(c.Warning.Seconds(), c.Name)
+				}
+			}
+		})
 	m.reg.GaugeFunc("vramgate_health_status", "1 for the orchestrator's aggregate health (ok, degraded or failing), 0 for the others.", []string{"status"},
 		func(set func(float64, ...string)) {
 			r := rep.get()

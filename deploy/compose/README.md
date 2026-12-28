@@ -284,16 +284,17 @@ printf '%s\n' "$NEW" | docker compose exec -T grafana grafana cli admin reset-ad
 
 **Alerts** (`prometheus/rules.yml`). There is no Alertmanager in v1: Prometheus evaluates the rules and nobody is notified. Firing alerts show in Grafana (Alerting → Alert rules, the data-source-managed rules, and the dashboard's *Firing alerts* tile). Keep the daily `vramgate health` from cron (see [mTLS](#mtls)) until an Alertmanager or a Grafana contact point sends them somewhere.
 
-| Alert | Fires when | Severity |
-|---|---|---|
-| `VramgateCertificateExpiring` | A certificate (leaf, the orchestrator's own, the intermediate) has less than 48 hours left: renewals are failing. | warning |
-| `VramgateModelFailed` | A model is `failed` (its load failed, or the circuit breaker opened). | critical |
-| `VramgateVRAMPressure` | Reserved VRAM is above 95 % of the budget for 10 minutes. | warning |
-| `VramgateRuntimeRestartLoop` | A model's runtime was lost more than 3 times in 15 minutes. | critical |
-| `VramgateDown` | Prometheus cannot scrape the orchestrator for 2 minutes. | critical |
-| `VramgateNotReady` | The orchestrator's health is `failing` for 2 minutes. | critical |
+| Alert | Fires when | Severity | Runbook |
+|---|---|---|---|
+| `VramgateCertificateExpiring` | A leaf (a sidecar's, Prometheus', the orchestrator's own) has less time left than where health turns `degraded` (`vramgate_cert_warning_seconds`): 48 hours, while 7-day leaves renew with 56 hours left, so renewals are failing. With a leaf lifetime of 6 days or less (`VRAMGATE_LEAF_TTL`) a leaf renews with under 48 hours left anyway, so health and the alert use a quarter of the lifetime instead. | warning | [mtls-broken](../../docs/runbooks/mtls-broken.md) |
+| `VramgateIntermediateCAExpiring` | The intermediate CA has less than 30 days left, where health turns `degraded` and `ca status` exits 1. | warning | [renew-intermediate-ca](../../docs/runbooks/renew-intermediate-ca.md) |
+| `VramgateModelFailed` | A model is `failed` (its load failed, or the circuit breaker opened). | critical | [model-failed](../../docs/runbooks/model-failed.md) |
+| `VramgateVRAMPressure` | Reserved VRAM is above 95 % of the budget while requests wait (`vramgate_queue_depth`), for 10 minutes. A full budget alone is normal with on-demand models. | warning | [vram-pressure](../../docs/runbooks/vram-pressure.md) |
+| `VramgateRuntimeRestartLoop` | A model's runtime was lost twice or more within an hour. Three failures within 5 minutes open the circuit breaker (`VramgateModelFailed`); this catches the slower loop. | critical | [runtime-restart-loop](../../docs/runbooks/runtime-restart-loop.md) |
+| `VramgateDown` | Prometheus cannot scrape the orchestrator for 2 minutes. | critical | [mtls-broken](../../docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready) |
+| `VramgateNotReady` | The orchestrator's health is `failing` for 2 minutes. | critical | [mtls-broken](../../docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready) |
 
-`make prometheus-check` runs `promtool check config`, `check rules` and `test rules` (the alert unit tests in `prometheus/rules_test.yml`) from the pinned image, without network; CI and `make compose-test` run it too. With the test's one-minute leaves, `VramgateCertificateExpiring` fires all the time, which the compose test uses to check that the rules are loaded.
+Each alert's `runbook_url` annotation links its runbook. `make prometheus-check` runs `promtool check config`, `check rules` and `test rules` (the alert unit tests in `prometheus/rules_test.yml`, one or more per rule, with the cases that must not fire) from the pinned image, without network; CI and `make compose-test` run it too. The compose test also checks, through Prometheus' rules API, that every rule is loaded and evaluated without error and that none is active.
 
 ## mTLS
 

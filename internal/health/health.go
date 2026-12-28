@@ -33,7 +33,10 @@ func (s Status) ExitCode() int {
 type Cert struct {
 	Name     string    `json:"name"`
 	NotAfter time.Time `json:"not_after,omitzero"`
-	Error    string    `json:"error,omitempty"`
+	// Warning is the time left at which the certificate degrades health
+	// (in JSON, nanoseconds); the alert rules use the same threshold.
+	Warning time.Duration `json:"warning,omitempty"`
+	Error   string        `json:"error,omitempty"`
 }
 
 // Report is the aggregate status. The zero value is ok.

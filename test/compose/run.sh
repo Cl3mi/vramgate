@@ -513,6 +513,11 @@ promq() {
     --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" \
     -c "wget -q -T 10 -O - 'http://prometheus:9090/api/v1/query?query=$(jq -rn --arg q "$1" '$q | @uri')'" | jq -c '.data.result'
 }
+# prom_rules: the rules API (alert rules, their health and state).
+prom_rules() {
+  docker run --rm --network "vramgate-test-$RUN_ID-control" --user 65534:65534 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c 'wget -q -T 10 -O - http://prometheus:9090/api/v1/rules?type=alert'
+}
 # prom_dials: TCP connections Prometheus has dialed to vramgate (its own
 # metric, from the same probe).
 prom_dials() {
@@ -558,16 +563,23 @@ got=$(TLSPROBE_CERTS=litellm tlsprobe get vramgate 8090 /metrics /certs/litellm 
 refused "vramgate:8090/metrics without a client certificate" CERTIFICATE_REQUIRED "$(tlsprobe get vramgate 8090 /metrics)"
 
 check "metrics: the alert rules are loaded and evaluated; no lifecycle or admin API"
-# One-minute leaves always have under 48 h left: the certificate alert fires.
-for _ in $(seq 1 45); do
-  [ "$(promq 'ALERTS{alertname="VramgateCertificateExpiring",alertstate="firing",service="litellm"}' | jq length)" = 1 ] && break
+# Every rule of rules.yml, evaluated without error; none active, the
+# certificate alerts included: one-minute leaves warn at a quarter of their
+# lifetime (vramgate_cert_warning_seconds, 15 s), and they renew with 20 s
+# left.
+want_rules=$(sed -n 's/^ *- alert: //p' deploy/compose/prometheus/rules.yml | sort | tr '\n' ' ')
+for _ in $(seq 1 60); do
+  prom_rules >"$TMP/rules"
+  [ "$(jq -r '[.data.groups[].rules[] | select(.health == "ok" and (.lastEvaluation | startswith("0001") | not)) | .name] | sort | join(" ")' "$TMP/rules") " = "$want_rules" ] && break
   sleep 1
 done
-[ "$(promq 'ALERTS{alertname="VramgateCertificateExpiring",alertstate="firing",service="litellm"}' | jq length)" = 1 ] ||
-  fail "VramgateCertificateExpiring does not fire for the one-minute litellm leaf: $(promq ALERTS)"
-for alert in VramgateModelFailed VramgateVRAMPressure VramgateRuntimeRestartLoop VramgateDown VramgateNotReady; do
-  [ "$(promq "ALERTS{alertname=\"$alert\"}" | jq length)" = 0 ] || fail "$alert is active: $(promq "ALERTS{alertname=\"$alert\"}")"
-done
+[ "$(jq -r '[.data.groups[].rules[] | select(.health == "ok" and (.lastEvaluation | startswith("0001") | not)) | .name] | sort | join(" ")' "$TMP/rules") " = "$want_rules" ] ||
+  fail "not every alert rule is loaded and evaluated ($want_rules): $(jq -c '[.data.groups[].rules[] | {name, health, lastEvaluation, lastError}]' "$TMP/rules" | head -c 600)"
+[ "$(jq '[.data.groups[].rules[] | select(.state != "inactive")] | length' "$TMP/rules")" = 0 ] ||
+  fail "alerts are active: $(jq -c '[.data.groups[].rules[] | select(.state != "inactive") | {name, state, alerts}]' "$TMP/rules" | head -c 600)"
+# The certificate rules compare two series that both arrive.
+[ "$(promq 'vramgate_cert_expiry_seconds{service="litellm"} - vramgate_cert_warning_seconds{service="litellm"}' | jq length)" = 1 ] ||
+  fail "no vramgate_cert_warning_seconds for litellm: $(promq 'vramgate_cert_warning_seconds')"
 probe "$PROM_CID" 'wget -q -T 5 -O - http://127.0.0.1:9090/api/v1/status/flags' >"$TMP/flags"
 jq -e '.data["web.enable-lifecycle"] == "false" and .data["web.enable-admin-api"] == "false"' "$TMP/flags" >/dev/null ||
   fail "Prometheus' lifecycle or admin API is on: $(jq -c '.data' "$TMP/flags" | head -c 300)"
