@@ -295,7 +295,7 @@ func TestPullModesIndependentOfUmask(t *testing.T) {
 	}
 	want := map[string]os.FileMode{
 		root:                                  0o755,
-		filepath.Join(root, partialDir):       0o755,
+		filepath.Join(root, partialDir):       0o700,
 		s.Dir(m):                              0o755,
 		filepath.Join(s.Dir(m), "sub"):        0o755,
 		filepath.Join(s.Dir(m), "sub", "dir"): 0o755,
@@ -329,5 +329,79 @@ func TestPullDoesNotFollowALockLink(t *testing.T) {
 	}
 	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a file was created through the link (err %v)", err)
+	}
+}
+
+// TestPullSecuresThePartialDir: .partial holds the pull locks, which any user
+// who can open one could hold forever, so it is 0700 and its lock files 0600;
+// a pull makes an existing .partial it owns 0700.
+func TestPullSecuresThePartialDir(t *testing.T) {
+	s, m := New(t.TempDir()), testModel()
+	dir := filepath.Join(s.root, partialDir)
+	if err := os.Mkdir(dir, 0o755); err != nil { //nolint:gosec // G301: the mode of an older store
+		t.Fatal(err)
+	}
+	if _, err := s.Pull(context.Background(), newHub(), m, discard); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	for p, want := range map[string]os.FileMode{dir: 0o700, s.partial(m) + ".lock": 0o600} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != want {
+			t.Errorf("%s: mode %v (err %v), want %o", p, fi.Mode().Perm(), err, want)
+		}
+	}
+}
+
+// TestPullBuildsAMissingHubViewUnderTheLock: a pull of a model in the store
+// whose hub view is missing builds it only while holding the lock, so it
+// never builds into an entry models gc is removing.
+func TestPullBuildsAMissingHubViewUnderTheLock(t *testing.T) {
+	s, m, hub := New(t.TempDir()), testModel(), newHub()
+	if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if err := os.RemoveAll(s.HubDir(m)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(s.partial(m)+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil { //nolint:gosec // G115: fds fit in int
+		t.Fatal(err)
+	}
+	if _, err := s.Pull(context.Background(), hub, m, discard); !errors.Is(err, ErrPullInProgress) {
+		t.Fatalf("Pull under a held lock: err %v, want ErrPullInProgress", err)
+	}
+	if _, err := os.Lstat(s.HubDir(m)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the hub view was built without the lock (err %v)", err)
+	}
+	_ = f.Close() // releases the lock
+	if _, err := s.Pull(context.Background(), hub, m, discard); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if _, err := os.Stat(s.HubDir(m)); err != nil {
+		t.Fatalf("the hub view was not rebuilt: %v", err)
+	}
+	if hub.lists != 1 {
+		t.Fatalf("hub listed %d times, want 1 (the model was in the store)", hub.lists)
+	}
+}
+
+// TestPullCreatesTheRootsParentsTraversable: only .partial is 0700; the
+// directories a pull creates on the way to the root stay traversable by the
+// runtime user. Not parallel: syscall.Umask is process-wide.
+func TestPullCreatesTheRootsParentsTraversable(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	parent := filepath.Join(t.TempDir(), "data")
+	s, m := New(filepath.Join(parent, "models")), testModel()
+	if _, err := s.Pull(context.Background(), newHub(), m, discard); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	if fi, err := os.Stat(parent); err != nil || fi.Mode().Perm() != 0o755 {
+		t.Fatalf("%s: mode %v (err %v), want 755", parent, fi.Mode().Perm(), err)
 	}
 }

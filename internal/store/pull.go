@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path"
@@ -20,8 +21,9 @@ import (
 // code when loaded, unless the catalog entry sets allow_pickle.
 var ErrPickleRefused = errors.New("refusing pickle-format weights (set allow_pickle: true to override)")
 
-// ErrPullInProgress is returned when another pull of the same model holds the lock.
-var ErrPullInProgress = errors.New("a pull of this model is already in progress")
+// ErrPullInProgress is returned when another pull of the same model, or a
+// models gc removing it, holds the lock.
+var ErrPullInProgress = errors.New("a pull or gc of this model is already in progress")
 
 // pickleExts are refused before the download. Every other file must match an
 // allowed format after it (sniffFormat).
@@ -36,17 +38,21 @@ var pickleExts = map[string]bool{".pt": true, ".pth": true, ".pkl": true, ".pick
 // partial directory that this pull did not select are removed before finalize.
 //
 // Every pulled model also gets a Hugging Face cache view (HubDir). Pulling a
-// model that is already in the store only adds a missing view.
+// model that is already in the store only adds a missing view, under the
+// lock. Every write to the store happens under the lock, which models gc
+// takes too before it removes an entry of the model.
 func (s *Store) Pull(ctx context.Context, hub Hub, m catalog.Model, log *slog.Logger) (Manifest, error) {
-	if man, err := s.Manifest(m); err == nil {
-		return man, s.ensureHubView(m, man)
+	// A model in the store with its view needs no write, so no lock: gc
+	// removing it after this check is gc running after the pull returned.
+	if man, err := s.Manifest(m); err == nil && s.hasHubView(m) {
+		return man, nil
 	}
 	unlock, err := s.lockPull(m)
 	if err != nil {
 		return Manifest{}, err
 	}
 	defer unlock()
-	if man, err := s.Manifest(m); err == nil { // another pull finished while we waited
+	if man, err := s.Manifest(m); err == nil { // in the store, or another pull finished meanwhile
 		return man, s.ensureHubView(m, man)
 	}
 	all, err := hub.ListFiles(ctx, m.Source.Repo, m.Source.Revision)
@@ -238,37 +244,81 @@ func chmodTree(dir string) error {
 // lockPull takes the exclusive per-model pull lock without blocking.
 func (s *Store) lockPull(m catalog.Model) (func(), error) {
 	_, statErr := os.Stat(s.root)
-	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o755); err != nil { //nolint:gosec // G301: see Pull
-		return nil, fmt.Errorf("create partial dir: %w", err)
+	if err := s.securePartial(); err != nil {
+		return nil, err
 	}
-	// Directories we create must be traversable by the runtime user whatever
-	// the umask; a pre-existing root is the operator's to configure.
-	paths := []string{filepath.Join(s.root, partialDir)}
+	// The root must be traversable by the runtime user whatever the umask; a
+	// pre-existing root is the operator's to configure.
 	if errors.Is(statErr, os.ErrNotExist) {
-		paths = append(paths, s.root)
-	}
-	for _, p := range paths {
-		if err := os.Chmod(p, 0o755); err != nil { //nolint:gosec // G302: see chmodTree
+		if err := os.Chmod(s.root, 0o755); err != nil { //nolint:gosec // G302: see chmodTree
 			return nil, fmt.Errorf("set store modes: %w", err)
 		}
 	}
-	unlock, err := flockNB(s.partial(m)+".lock", true)
+	unlock, err := s.lockRef(dirName(m), true)
 	if errors.Is(err, ErrPullInProgress) {
 		return nil, fmt.Errorf("%s: %w", m.ID, err)
 	}
 	return unlock, err
 }
 
+// securePartial creates <root>/.partial, and the root, unless they exist,
+// and makes a .partial this process owns 0700 whatever its mode was. It
+// holds the pull locks: flock needs only a descriptor, so any user who can
+// open a lock file could hold that model's lock forever and block its pulls
+// and gc. Runtimes never read it: a pull renames its finished entry and hub
+// view out of it, and chmodTree makes those 0755.
+func (s *Store) securePartial() error {
+	if err := os.MkdirAll(s.root, 0o755); err != nil { //nolint:gosec // G301: see Pull
+		return fmt.Errorf("create store: %w", err)
+	}
+	dir := filepath.Join(s.root, partialDir)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("create partial dir: %w", err)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("create partial dir: %w", err)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !fi.IsDir() || !ok || int(st.Uid) != os.Geteuid() || fi.Mode().Perm() == 0o700 {
+		return nil // another owner's (or not a directory, which locking refuses)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a directory, owner-only
+		return fmt.Errorf("set store modes: %w", err)
+	}
+	return nil
+}
+
+// lockRef takes the pull lock of the store name ref ("<id>@<rev>"),
+// <root>/.partial/<ref>.lock, without blocking (flockNB).
+func (s *Store) lockRef(ref string, create bool) (func(), error) {
+	return flockNB(filepath.Join(s.root, partialDir, ref+".lock"), create)
+}
+
+// errLockNotFile refuses a lock path that is not a regular file.
+var errLockNotFile = errors.New("not a regular file")
+
 // flockNB takes the exclusive lock on the file at path without blocking,
-// creating the file if create is set. It never follows a link at path.
-// ErrPullInProgress means another process holds the lock.
+// creating the file (0600) if create is set. It never follows a link at
+// path, and refuses what is not a regular file, alike with and without
+// create. ErrPullInProgress means another process holds the lock.
 func flockNB(path string, create bool) (func(), error) {
-	flags := os.O_RDONLY | syscall.O_NOFOLLOW
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK // O_NONBLOCK: opening a FIFO must not block
 	if create {
 		flags |= os.O_CREATE
 	}
-	f, err := os.OpenFile(path, flags, 0o644) //nolint:gosec // G302: see Pull; G304: a path in the store
+	f, err := os.OpenFile(path, flags, 0o600) //nolint:gosec // G304: a path in the store
+	if errors.Is(err, syscall.EISDIR) {       // O_CREATE on a directory
+		err = &fs.PathError{Op: "open", Path: path, Err: errLockNotFile}
+	}
 	if err != nil {
+		return nil, fmt.Errorf("open pull lock: %w", err)
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if err == nil {
+			err = &fs.PathError{Op: "open", Path: path, Err: errLockNotFile}
+		}
 		return nil, fmt.Errorf("open pull lock: %w", err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil { //nolint:gosec // G115: fds fit in int

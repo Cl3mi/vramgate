@@ -50,7 +50,7 @@ The model assumes:
 | Compromised LiteLLM | everything the master key and the database allow; call the orchestrator as `litellm`; read every metric from Prometheus' API on `control` (the data `/metrics` holds) | read `/metrics` from the orchestrator, use the admin socket, reach Grafana, the internet or Docker |
 | Compromised Caddy | read client traffic in plaintext; use the edge TLS key; call LiteLLM through its sidecar as `caddy`; reach Grafana's login and Prometheus' API; send one-way packets with a private source address out of the edge network (section 6) | skip LiteLLM's key check; reach the orchestrator directly; open a connection to the internet or resolve a public name |
 | Compromised orchestrator | everything the socket proxy allows, which amounts to root on the host (section 6) | read the root CA key (other uid, off the machine) |
-| Local unprivileged user on the host | reach the loopback listeners; read the data directory (`0755`) and the model store | use the admin socket or read `certs/`, `pki/` or `secrets/` without the right group or ownership |
+| Local unprivileged user on the host | reach the loopback listeners; read the data directory (`0755`) and the model store | use the admin socket or read `certs/`, `pki/` or `secrets/` without the right group or ownership; hold a model's pull lock to block its pulls and `models gc` (the locks are in the store's `.partial/`, `0700`) |
 | Operator mistakes | leave permissive mode on, a root key in the data directory, a personal login as `VRAMGATE_UID`, a weakened `compose.yaml` | most of these turn health `degraded` or fail `compose_test.go` (section 5) |
 
 ## 4. Trust boundaries

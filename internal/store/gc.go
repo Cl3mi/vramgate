@@ -22,7 +22,8 @@ const (
 	KindPartialHubView = "partial hub view" // .partial/<id>@<rev>.hub-*/: a hub view left half-built
 )
 
-// Garbage is a store entry that no catalog model references.
+// Garbage is a store entry that no catalog model references, or a hub
+// view's build directory, which only a crash leaves and nothing uses.
 type Garbage struct {
 	// Path is relative to the store root, with slashes: "<id>@<rev>",
 	// "<id>@<rev>.hub", ".partial/<id>@<rev>" or ".partial/<id>@<rev>.hub-…".
@@ -35,19 +36,25 @@ type Garbage struct {
 	// Err says why the entry was not removed: a pull of it holds the lock
 	// (ErrPullInProgress), or the removal failed.
 	Err error
+
+	ref string // the "<id>@<rev>" whose pull lock covers the entry
 }
 
 // GC removes the store entries that no model of keep references (by id and
-// pinned revision) and returns them, sorted by path; with dryRun it only
-// returns them, with Err set for those it would not remove.
+// pinned revision), and the hub views' build directories that crashes left,
+// and returns them, sorted by path; with dryRun it only returns them, with
+// Err set for those it would not remove.
 //
 // Only real directories named as the store names its own are candidates:
 // <id>@<rev> and <id>@<rev>.hub in the root, <id>@<rev> and
 // <id>@<rev>.hub-* in .partial. Files, symbolic links and every other name
 // are left alone, and links inside a removed entry are removed, never
-// followed. A partial pull is removed only while GC holds its pull lock, so
-// a running pull keeps its files; the lock files themselves stay (removing
-// one while a pull opens it would let two pulls hold the lock).
+// followed. Every entry is removed only while GC holds the pull lock of its
+// <id>@<rev>, which a pull holds from its start through the rename into the
+// store and the hub view's build, so a running pull keeps its files. The
+// lock files themselves stay (removing one while a pull opens it would let
+// two pulls hold the lock). A real run also makes .partial 0700, as a pull
+// does (securePartial).
 //
 // GC does not know which models a running gateway serves: it is safe while
 // the gateway runs with the same catalog, which never uses what GC removes.
@@ -59,6 +66,11 @@ func (s *Store) GC(keep []catalog.Model, dryRun bool) ([]Garbage, error) {
 	found, err := s.findGarbage(refs)
 	if err != nil {
 		return nil, err
+	}
+	if !dryRun && (len(found) > 0 || s.hasPartial()) {
+		if err := s.securePartial(); err != nil {
+			return nil, err
+		}
 	}
 	seen := map[[2]uint64]bool{}
 	for i := range found {
@@ -91,9 +103,9 @@ func (s *Store) findGarbage(refs map[string]bool) ([]Garbage, error) {
 			if man, err := readManifest(filepath.Join(s.root, name)); err != nil || dirName(catalog.Model{ID: man.ModelID, Source: catalog.Source{Revision: man.Revision}}) != name {
 				kind = KindInvalid
 			}
-			out = append(out, Garbage{Path: name, Kind: kind})
+			out = append(out, Garbage{Path: name, Kind: kind, ref: ref})
 		case ".hub":
-			out = append(out, Garbage{Path: name, Kind: KindHubView})
+			out = append(out, Garbage{Path: name, Kind: KindHubView, ref: ref})
 		}
 	}
 	if fi, err := os.Lstat(filepath.Join(s.root, partialDir)); err == nil && fi.IsDir() {
@@ -103,14 +115,14 @@ func (s *Store) findGarbage(refs map[string]bool) ([]Garbage, error) {
 		}
 		for _, name := range partials {
 			ref, suffix, ok := splitRef(name)
-			if !ok || refs[ref] {
+			if !ok {
 				continue
 			}
 			switch {
-			case suffix == "":
-				out = append(out, Garbage{Path: partialDir + "/" + name, Kind: KindPartialPull})
-			case strings.HasPrefix(suffix, ".hub-"):
-				out = append(out, Garbage{Path: partialDir + "/" + name, Kind: KindPartialHubView})
+			case suffix == "" && !refs[ref]: // a referenced one is resumed by the next pull
+				out = append(out, Garbage{Path: partialDir + "/" + name, Kind: KindPartialPull, ref: ref})
+			case strings.HasPrefix(suffix, ".hub-"): // no pull resumes one, referenced or not
+				out = append(out, Garbage{Path: partialDir + "/" + name, Kind: KindPartialHubView, ref: ref})
 			}
 		}
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -154,28 +166,31 @@ func splitRef(name string) (ref, suffix string, ok bool) {
 	return name[:at+1+revLen], rest[revLen:], true
 }
 
-// remove removes g, a partial pull only under its pull lock. With dryRun it
-// removes nothing and reports whether it would.
+// hasPartial reports whether <root>/.partial exists.
+func (s *Store) hasPartial() bool {
+	_, err := os.Lstat(filepath.Join(s.root, partialDir))
+	return err == nil
+}
+
+// remove removes g while holding its pull lock. With dryRun it removes
+// nothing and reports whether it would, by the same decision: it only does
+// not create a missing lock file.
 func (s *Store) remove(g Garbage, dryRun bool) error {
-	path := filepath.Join(s.root, filepath.FromSlash(g.Path))
-	if g.Kind == KindPartialPull {
-		// Without the lock file, no pull is running; a dry run creates none.
-		unlock, err := flockNB(path+".lock", !dryRun)
-		switch {
-		case dryRun && errors.Is(err, fs.ErrNotExist):
-			return nil
-		case errors.Is(err, ErrPullInProgress):
-			return ErrPullInProgress
-		case err != nil:
-			return err
-		}
+	unlock, err := s.lockRef(g.ref, !dryRun)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// No lock file: no pull of it ever ran, since a pull creates it
+		// first and it is never removed (a dry run creates none).
+	case err != nil:
+		return err // ErrPullInProgress, or a lock path that is not a file
+	default:
 		defer unlock()
 	}
 	if dryRun {
 		return nil
 	}
 	// RemoveAll removes links, it does not follow them.
-	if err := os.RemoveAll(path); err != nil {
+	if err := os.RemoveAll(filepath.Join(s.root, filepath.FromSlash(g.Path))); err != nil {
 		return fmt.Errorf("remove: %w", err)
 	}
 	return nil

@@ -37,21 +37,26 @@ func (s *Store) HubDir(m catalog.Model) string {
 	return HubViewDir(s.Dir(m))
 }
 
-// ensureHubView builds the view of m unless it exists.
+func (s *Store) hasHubView(m catalog.Model) bool {
+	_, err := os.Stat(s.HubDir(m))
+	return err == nil
+}
+
+// ensureHubView builds the view of m unless it exists. The caller holds
+// m's pull lock.
 func (s *Store) ensureHubView(m catalog.Model, man Manifest) error {
-	if _, err := os.Stat(s.HubDir(m)); err == nil {
+	if s.hasHubView(m) {
 		return nil
 	}
 	return s.buildHubView(m, man)
 }
 
 // buildHubView (re)builds the view of m from the files in its manifest. It
-// is built in a temporary directory and renamed into place, so a concurrent
-// build or a crash never leaves a half-built view at HubDir.
+// is built in a temporary directory in .partial and renamed into place, so
+// a crash never leaves a half-built view at HubDir. The caller holds m's
+// pull lock (lockPull, which creates .partial): models gc removes a
+// temporary directory left by a crash only under that lock.
 func (s *Store) buildHubView(m catalog.Model, man Manifest) error {
-	if err := os.MkdirAll(filepath.Join(s.root, partialDir), 0o755); err != nil { //nolint:gosec // G301: see Pull
-		return fmt.Errorf("hub view: %w", err)
-	}
 	tmp, err := os.MkdirTemp(filepath.Join(s.root, partialDir), dirName(m)+".hub-")
 	if err != nil {
 		return fmt.Errorf("hub view: %w", err)
@@ -78,7 +83,7 @@ func (s *Store) buildHubView(m catalog.Model, man Manifest) error {
 		return fmt.Errorf("hub view: %w", err)
 	}
 	if err := os.Rename(tmp, s.HubDir(m)); err != nil {
-		if errors.Is(err, fs.ErrExist) { // built concurrently by another pull
+		if errors.Is(err, fs.ErrExist) { // made meanwhile without the lock (an older vramgate)
 			return nil
 		}
 		return fmt.Errorf("hub view: %w", err)
