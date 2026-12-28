@@ -140,7 +140,7 @@ var exceptions = map[string]map[string]any{
 	// No DNS server for public names in Caddy's namespace (the embedded DNS
 	// forwards them to its loopback, where nothing listens).
 	"caddy-sidecar": {"dns": []any{"127.0.0.1"}},
-	"litellm": {"network_mode": "service:litellm-sidecar"},
+	"litellm":       {"network_mode": "service:litellm-sidecar"},
 	// The orchestrator's group, which the pki files get.
 	"ca": {"network_mode": "none", "group_add": []any{vramgateGID}},
 }
@@ -444,7 +444,7 @@ func TestCaddyUpstreams(t *testing.T) {
 	}
 	// The check sees a changed upstream.
 	for from, to := range map[string]string{
-		"reverse_proxy grafana:3000 {": "reverse_proxy prometheus:9090 {",
+		"reverse_proxy grafana:3000 {":       "reverse_proxy prometheus:9090 {",
 		"\treverse_proxy 127.0.0.1:14000\n}": "\treverse_proxy grafana:3000\n}",
 	} {
 		mutated := strings.Replace(string(data), from, to, 1)
