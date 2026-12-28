@@ -5,6 +5,10 @@
 #   - VRAMGATE_CA_ROOT is not VRAMGATE_DATA, inside it or holding it: the
 #     orchestrator mounts the whole data directory (the ca tool's --data-dir
 #     sees only the paths, not the host's links);
+#   - VRAMGATE_PROMETHEUS_DATA is not VRAMGATE_DATA, inside it or holding
+#     it: Prometheus runs as the orchestrator's account, and inside the data
+#     directory the orchestrator would mount its TSDB and walk it in the
+#     root-key scan;
 #   - VRAMGATE_CA_UID and VRAMGATE_CA_GID differ from VRAMGATE_UID and
 #     VRAMGATE_GID: the root key directory is the ca tool's alone;
 #   - the accounts of Caddy, LiteLLM and the socket proxy
@@ -44,14 +48,24 @@ uid=$(setting VRAMGATE_UID)
 gid=$(setting VRAMGATE_GID)
 ca_uid=$(setting VRAMGATE_CA_UID)
 ca_gid=$(setting VRAMGATE_CA_GID)
+prom=$(setting VRAMGATE_PROMETHEUS_DATA)
 data=$(realpath -m "$data")
 root=$(realpath -m "$root")
+prom=$(realpath -m "$prom")
 if inside "$root" "$data"; then
   echo "check-ca-settings: VRAMGATE_CA_ROOT ($root) is in VRAMGATE_DATA ($data), which the orchestrator mounts; put it outside" >&2
   exit 1
 fi
 if inside "$data" "$root"; then
   echo "check-ca-settings: VRAMGATE_DATA ($data) is in VRAMGATE_CA_ROOT ($root); keep them apart" >&2
+  exit 1
+fi
+if inside "$prom" "$data" || inside "$data" "$prom"; then
+  echo "check-ca-settings: VRAMGATE_PROMETHEUS_DATA ($prom) and VRAMGATE_DATA ($data) overlap: put Prometheus' storage outside the data directory (README.md, Setup step 1)" >&2
+  exit 1
+fi
+if inside "$prom" "$root" || inside "$root" "$prom"; then
+  echo "check-ca-settings: VRAMGATE_PROMETHEUS_DATA ($prom) and VRAMGATE_CA_ROOT ($root) overlap; keep them apart" >&2
   exit 1
 fi
 if [ "$ca_uid" = "$uid" ] || [ "$ca_gid" = "$gid" ]; then

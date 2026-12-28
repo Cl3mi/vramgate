@@ -187,10 +187,13 @@ func policyViolations(t *testing.T, data []byte) []string {
 		if s.MemLimit == "" {
 			bad("%s: mem_limit is not set", name)
 		}
-		// The primary group too: root's group reads what the image leaves to
-		// it (the Grafana image's own user is 472 in group 0).
-		if uid, gid, _ := strings.Cut(s.User, ":"); uid == "" || uid == "0" || uid == "root" || gid == "0" || gid == "root" {
-			bad("%s: user %q is not a non-root user and group", name, s.User)
+		// Numeric, both parts: a name is resolved in the image's passwd, and
+		// a missing group takes the passwd entry's, root's unless the image
+		// says otherwise. The primary group too must not be root's: it reads
+		// what the image leaves to it (the Grafana image's own user is 472
+		// in group 0).
+		if !nonRootUser(s.User) {
+			bad("%s: user %q is not a numeric non-root uid:gid", name, s.User)
 		}
 		volumes, _ := raw.Services[name]["volumes"].([]any)
 		for _, vol := range volumes {
@@ -201,6 +204,59 @@ func policyViolations(t *testing.T, data []byte) []string {
 	}
 	slices.Sort(v)
 	return v
+}
+
+// userPart is one part of a service's user: a number, a required variable
+// (${VAR:?message}) or a variable with a numeric default (${VAR:-N}).
+var userPart = regexp.MustCompile(`^(?:([0-9]+)|\$\{[A-Z][A-Z0-9_]*(?::\?[^}]*|:-([0-9]+))\})$`)
+
+// splitUser splits uid:gid at the colon outside ${…}.
+func splitUser(user string) (uid, gid string, ok bool) {
+	depth := 0
+	for i, r := range user {
+		switch r {
+		case '{':
+			depth++
+		case '}':
+			depth--
+		case ':':
+			if depth == 0 {
+				return user[:i], user[i+1:], true
+			}
+		}
+	}
+	return "", "", false
+}
+
+// userID is the number a part resolves to without settings (a literal or a
+// default); known is false for a required variable, ok false if the part
+// is neither.
+func userID(part string) (n int, known, ok bool) {
+	m := userPart.FindStringSubmatch(part)
+	if m == nil {
+		return 0, false, false
+	}
+	digits := m[1] + m[2] // at most one of them
+	if digits == "" {
+		return 0, false, true
+	}
+	n, err := strconv.Atoi(digits)
+	return n, true, err == nil
+}
+
+// nonRootUser reports whether user is uid:gid with numeric parts, neither
+// of them root's (0) as far as compose.yaml decides.
+func nonRootUser(user string) bool {
+	uid, gid, ok := splitUser(user)
+	if !ok {
+		return false
+	}
+	for _, part := range []string{uid, gid} {
+		if n, known, ok := userID(part); !ok || known && n == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // mount returns the source of a volume entry in short or long syntax and
@@ -741,19 +797,6 @@ func TestMTLSWiring(t *testing.T) {
 	}
 }
 
-// defaultID is the number a user part (uid or gid) resolves to without
-// settings: a literal number, or the default of ${VAR:-N}. ok is false for a
-// required variable (${VAR:?…}).
-var defaultPart = regexp.MustCompile(`^\$\{[A-Z_]+:-([0-9]+)\}$`)
-
-func defaultID(part string) (int, bool) {
-	if m := defaultPart.FindStringSubmatch(part); m != nil {
-		part = m[1]
-	}
-	n, err := strconv.Atoi(part)
-	return n, err == nil
-}
-
 // TestServiceUsersAreTheirOwn: the defaults of Caddy's, LiteLLM's and the
 // socket proxy's accounts differ from each other, from root, uid 1000, the
 // images' own users (Postgres 70, Grafana 472) and nobody (65534, also the
@@ -766,16 +809,10 @@ func TestServiceUsersAreTheirOwn(t *testing.T) {
 		if strings.Contains(user, "VRAMGATE_UID") || strings.Contains(user, "VRAMGATE_GID") || strings.Contains(user, "VRAMGATE_CA_") {
 			t.Errorf("%s: user %q uses another account's variables", name, user)
 		}
-		// "${UID_VAR:-N}:${GID_VAR:-N}": the colon between the two parts.
-		i := strings.Index(user, "}:")
-		if i < 0 {
-			t.Errorf("%s: user %q is not ${…}:${…}", name, user)
-			continue
-		}
-		uid, gid := user[:i+1], user[i+2:]
-		u, uok := defaultID(uid)
-		g, gok := defaultID(gid)
-		if !uok || !gok || u != g {
+		uid, gid, _ := splitUser(user)
+		u, uknown, _ := userID(uid)
+		g, gknown, _ := userID(gid)
+		if !uknown || !gknown || u != g {
 			t.Errorf("%s: user %q: want a default uid and the same gid", name, user)
 			continue
 		}

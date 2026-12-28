@@ -145,6 +145,14 @@ ln -s "$VRAMGATE_DATA/ca-root" "$TMP/ca-root-link"
 if VRAMGATE_CA_ROOT=$TMP/ca-root-link deploy/compose/check-ca-settings.sh 2>/dev/null; then
   fail "check-ca-settings.sh accepted a VRAMGATE_CA_ROOT that resolves into VRAMGATE_DATA"
 fi
+# ... and Prometheus' storage in the data directory, or a service account
+# that is another's.
+if VRAMGATE_PROMETHEUS_DATA=$VRAMGATE_DATA/prometheus deploy/compose/check-ca-settings.sh 2>/dev/null; then
+  fail "check-ca-settings.sh accepted a VRAMGATE_PROMETHEUS_DATA inside VRAMGATE_DATA"
+fi
+if VRAMGATE_LITELLM_UID=$VRAMGATE_UID deploy/compose/check-ca-settings.sh 2>/dev/null; then
+  fail "check-ca-settings.sh accepted LiteLLM as the orchestrator's uid"
+fi
 # The bind-mount sources of the ca service and the sidecars (README.md, Setup).
 ca_dirs_create
 install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm" "$VRAMGATE_DATA/certs/prometheus" \
