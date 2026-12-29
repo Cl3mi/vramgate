@@ -17,11 +17,15 @@
 #     their uids differ from each other, from the orchestrator's, the ca
 #     tool's, root, Postgres' 70, Grafana's 472 and nobody (65534, also the
 #     runtimes'); their gids from each other, the orchestrator's, the ca
-#     tool's, root and DOCKER_GID; and no such uid is a login account of this
-#     host. A host process of a container's uid can read its environment
-#     (LiteLLM's holds the master key) and files through /proc.
+#     tool's, root, 70, 472, 65534 and DOCKER_GID; and no account or group
+#     of this host has one of them unless its name starts with vramgate
+#     (vramgate-caddy, …: Setup step 1 reserves them so). A host process of
+#     a container's uid can read its environment (LiteLLM's holds the master
+#     key) and files through /proc, and a daemon without a login runs
+#     processes as well.
 # Each setting comes from the environment, else from .env next to this
-# script (as Compose reads them). Exits 1 with the reason.
+# script (as Compose reads them); uids and gids must be decimal numbers and
+# are compared as numbers (010 is 10). Exits 1 with the reason.
 #
 #	usage: check-ca-settings.sh
 set -euo pipefail
@@ -39,15 +43,24 @@ setting() {
   printf '%s' "$value"
 }
 
+# number NAME [DEFAULT]: the setting NAME as a decimal number without leading
+# zeros.
+number() {
+  local value
+  value=$(setting "$@")
+  [[ $value =~ ^[0-9]+$ ]] || { echo "check-ca-settings: $1 ($value) is not a number" >&2; exit 1; }
+  printf '%s' "$((10#$value))"
+}
+
 # inside A B: A is B or lies inside it (both resolved).
 inside() { [ "$1" = "$2" ] || [[ $1 == "$2"/* ]]; }
 
 data=$(setting VRAMGATE_DATA)
 root=$(setting VRAMGATE_CA_ROOT)
-uid=$(setting VRAMGATE_UID)
-gid=$(setting VRAMGATE_GID)
-ca_uid=$(setting VRAMGATE_CA_UID)
-ca_gid=$(setting VRAMGATE_CA_GID)
+uid=$(number VRAMGATE_UID)
+gid=$(number VRAMGATE_GID)
+ca_uid=$(number VRAMGATE_CA_UID)
+ca_gid=$(number VRAMGATE_CA_GID)
 prom=$(setting VRAMGATE_PROMETHEUS_DATA)
 data=$(realpath -m "$data")
 root=$(realpath -m "$root")
@@ -75,17 +88,16 @@ fi
 
 # The service accounts (compose.yaml's defaults when unset).
 declare -A uids=([VRAMGATE_UID]=$uid [VRAMGATE_CA_UID]=$ca_uid [root]=0 [postgres]=70 [grafana]=472 [nobody]=65534)
-declare -A gids=([VRAMGATE_GID]=$gid [VRAMGATE_CA_GID]=$ca_gid [root]=0)
+declare -A gids=([VRAMGATE_GID]=$gid [VRAMGATE_CA_GID]=$ca_gid [root]=0 [postgres]=70 [grafana]=472 [nobody]=65534)
 docker_gid=$(setting DOCKER_GID -)
-[ "$docker_gid" = - ] || gids[DOCKER_GID]=$docker_gid
+[ "$docker_gid" = - ] || gids[DOCKER_GID]=$(number DOCKER_GID)
 for svc in CADDY:64180 LITELLM:64181 DOCKER_PROXY:64182; do
   name=${svc%%:*} default=${svc#*:}
   for kind in UID GID; do
     var=VRAMGATE_${name}_$kind
-    value=$(setting "$var" "$default")
-    [[ $value =~ ^[0-9]+$ ]] || { echo "check-ca-settings: $var ($value) is not a number" >&2; exit 1; }
-    value=$((10#$value))
+    value=$(number "$var" "$default")
     if [ "$kind" = UID ]; then
+      db=passwd what=account
       for other in "${!uids[@]}"; do
         if [ "${uids[$other]}" = "$value" ]; then
           echo "check-ca-settings: $var ($value) is also $other's uid: give each service an account of its own (README.md, Setup step 1)" >&2
@@ -93,18 +105,8 @@ for svc in CADDY:64180 LITELLM:64181 DOCKER_PROXY:64182; do
         fi
       done
       uids[$var]=$value
-      # A login with that uid could read the container's environment.
-      if entry=$(getent passwd "$value" 2>/dev/null); then
-        shell=${entry##*:}
-        case $shell in
-          */nologin | */false | "") ;;
-          *)
-            echo "check-ca-settings: $var ($value) is the login account ${entry%%:*} ($shell) of this host: use an unused uid or a system account without a login" >&2
-            exit 1
-            ;;
-        esac
-      fi
     else
+      db=group what=group
       for other in "${!gids[@]}"; do
         if [ "${gids[$other]}" = "$value" ]; then
           echo "check-ca-settings: $var ($value) is also $other's gid: give each service a group of its own (README.md, Setup step 1)" >&2
@@ -112,6 +114,16 @@ for svc in CADDY:64180 LITELLM:64181 DOCKER_PROXY:64182; do
         fi
       done
       gids[$var]=$value
+    fi
+    # Any account of the host with that uid, a daemon's without a login
+    # too, could read the container's environment; only vramgate's own
+    # reservations (Setup step 1) may have it, and its group alike.
+    if entry=$(getent "$db" "$value" 2>/dev/null); then
+      owner=${entry%%:*}
+      if [[ $owner != vramgate* ]]; then
+        echo "check-ca-settings: $var ($value) is the $what $owner of this host: use a $what of its own, named vramgate-… (README.md, Setup step 1), or an unused id" >&2
+        exit 1
+      fi
     fi
   done
 done
