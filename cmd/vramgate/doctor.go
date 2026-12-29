@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -44,12 +45,11 @@ func cmdDoctor(ctx context.Context, args []string, out io.Writer) error {
 	if err := noArgs(fs); err != nil {
 		return err
 	}
-	storeDir, err := sf.storeDir()
-	if err != nil {
-		return err
-	}
+	// The store as given, like the other paths: doctor mounts nothing, so it
+	// needs no absolute path (storeDir), and its findings name the store as
+	// the operator did.
 	env := &doctor.Env{
-		CatalogPath: sf.catalog, StoreDir: storeDir, PKIDir: *pkiDir, CertsDir: *certsDir, AdminSocket: af.socket,
+		CatalogPath: sf.catalog, StoreDir: filepath.Clean(sf.store), PKIDir: *pkiDir, CertsDir: *certsDir, AdminSocket: af.socket,
 		DockerHost: *dockerHost, Online: *online, TimeURL: *timeURL,
 		Now:             time.Now,
 		Command:         runCommand,

@@ -22,7 +22,7 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 <p align="center">
   <img src="docs/assets/demo.gif" alt="A terminal session: vramgate models status, a streamed chat request to the alias chat, a zero-downtime models swap to another model, models status with the learned VRAM, and vramgate doctor" width="944">
   <br>
-  <sub>A real session on the GTX 1660 SUPER in host mode, recorded with <code>make demo</code> (<a href="docs/assets/demo/demo.sh">the script</a>, <a href="docs/assets/demo/demo.cast">the cast</a>). Waits for model loads are shortened to 2.5 s.</sub>
+  <sub>A real session on the GTX 1660 SUPER in host mode, recorded with <code>make demo</code> (<a href="docs/assets/demo/demo.sh">the script</a>, <a href="docs/assets/demo/demo.cast">the cast</a>). Waits for model loads are shortened to 2.5 s; a <code>sed</code> in the command masks the GPU's UUID in <code>doctor</code>'s output.</sub>
 </p>
 
 > **Status: v1 feature-complete, not yet released.** All six milestones are done: verified model pulls, hardened runtimes, the VRAM scheduler, every modality (chat, OCR, embeddings, rerank, speech-to-text) on llama.cpp, vLLM, TEI and speaches, a Docker Compose deployment with API keys, rate limits, a TLS edge and self-rotating mTLS between its components, metrics, dashboards and alerts, `vramgate doctor`, a signed release pipeline, a threat model and runbooks. No release has been tagged yet, and the prod profile has not run on prod hardware (see [Limitations](#limitations)). The full design is in [`docs/design/2026-12-17-vramgate-design.md`](docs/design/2026-12-17-vramgate-design.md).

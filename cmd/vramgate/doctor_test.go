@@ -57,6 +57,14 @@ func TestDoctorCommand(t *testing.T) {
 	if err := run(context.Background(), func() {}, []string{"doctor", "extra"}, &bytes.Buffer{}, discard); !errors.Is(err, errUsage) {
 		t.Fatalf("stray argument: %v", err)
 	}
+	// doctor names the store as the operator did, like every other path: it
+	// mounts nothing, so it needs no absolute path.
+	if err := run(context.Background(), func() {}, []string{"doctor", "--store", "./.data//models"}, &bytes.Buffer{}, discard); err != nil {
+		t.Fatal(err)
+	}
+	if got.StoreDir != ".data/models" {
+		t.Errorf("StoreDir %q, want .data/models", got.StoreDir)
+	}
 }
 
 // TestHTTPDate: a response from a cache (huggingface.co is behind a CDN)
