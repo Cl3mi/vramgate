@@ -170,7 +170,7 @@ func TestLiteLLMConfigFixedSettings(t *testing.T) {
 		{cfg.LiteLLMSettings, "request_timeout", 3600},
 		{cfg.LiteLLMSettings, "turn_off_message_logging", true},
 		{cfg.LiteLLMSettings, "callbacks", []any{}},
-		{cfg.LiteLLMSettings, "drop_params", false},
+		{cfg.LiteLLMSettings, "drop_params", true},
 		{cfg.RouterSettings, "num_retries", 0},
 		{cfg.RouterSettings, "disable_cooldowns", true},
 		{cfg.GeneralSettings, "master_key", "os.environ/LITELLM_MASTER_KEY"},
@@ -321,6 +321,8 @@ func TestLiteLLMConfigPrices(t *testing.T) {
 		"whisper":  {"mode": "audio_transcription", "input_cost_per_second": 0.0001},
 	}
 	for _, e := range cfg.ModelList {
+		delete(e.ModelInfo, "provider") // TestLiteLLMConfigContext
+		delete(e.ModelInfo, "region")
 		if w := want[e.ModelName]; !maps.Equal(e.ModelInfo, w) {
 			t.Errorf("%s: model_info %v, want %v", e.ModelName, e.ModelInfo, w)
 		}
@@ -337,6 +339,81 @@ func TestLiteLLMConfigPrices(t *testing.T) {
 	}
 	if strings.Contains(out, "e-0") {
 		t.Errorf("output has a float in exponent form:\n%s", out)
+	}
+}
+
+// contextCatalog gives two chat models different context sizes, one an
+// output size only, and an embedding model its input size.
+const contextCatalog = `
+version: 1
+aliases:
+  chat: chat-b
+  embed: embed-a
+models:
+  - id: chat-b
+    modality: chat
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-b, revision: 0000000000000000000000000000000000000000, include: [b.gguf]}
+    vram_estimate_mib: 1024
+    args: [--ctx-size, "8192"]
+    max_input_tokens: 6144
+    max_output_tokens: 2048
+  - id: chat-c
+    modality: chat
+    runtime: vllm
+    image: example.org/vllm@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-c, revision: 0000000000000000000000000000000000000000}
+    vram_estimate_mib: 1024
+    args: [--max-model-len, "32768"]
+    max_input_tokens: 24576
+    max_output_tokens: 1024
+  - id: chat-d
+    modality: chat
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-d, revision: 0000000000000000000000000000000000000000, include: [d.gguf]}
+    vram_estimate_mib: 1024
+  - id: embed-a
+    modality: embed
+    runtime: tei
+    image: example.org/tei@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/embed-a, revision: 0000000000000000000000000000000000000000}
+    vram_estimate_mib: 512
+    max_input_tokens: 8192
+`
+
+func TestLiteLLMConfigContext(t *testing.T) {
+	out, err := renderLiteLLM(t, contextCatalog)
+	if err != nil {
+		t.Fatalf("litellm-config: %v", err)
+	}
+	var cfg struct {
+		ModelList []struct {
+			ModelName string         `yaml:"model_name"`
+			ModelInfo map[string]any `yaml:"model_info"`
+		} `yaml:"model_list"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]any{
+		// An alias may be swapped to any model of its modality: it gets the
+		// smallest sizes that any of them sets.
+		"chat":    {"mode": "chat", "provider": "llamacpp", "region": "on-premise", "max_input_tokens": 6144, "max_output_tokens": 1024},
+		"embed":   {"mode": "embedding", "provider": "tei", "region": "on-premise", "max_input_tokens": 8192},
+		"chat-b":  {"mode": "chat", "provider": "llamacpp", "region": "on-premise", "max_input_tokens": 6144, "max_output_tokens": 2048},
+		"chat-c":  {"mode": "chat", "provider": "vllm", "region": "on-premise", "max_input_tokens": 24576, "max_output_tokens": 1024},
+		"chat-d":  {"mode": "chat", "provider": "llamacpp", "region": "on-premise"},
+		"embed-a": {"mode": "embedding", "provider": "tei", "region": "on-premise", "max_input_tokens": 8192},
+	}
+	for _, e := range cfg.ModelList {
+		if w := want[e.ModelName]; !maps.Equal(e.ModelInfo, w) {
+			t.Errorf("%s: model_info %v, want %v", e.ModelName, e.ModelInfo, w)
+		}
+	}
+	if len(cfg.ModelList) != len(want) {
+		t.Errorf("%d models rendered, want %d", len(cfg.ModelList), len(want))
 	}
 }
 

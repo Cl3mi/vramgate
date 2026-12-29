@@ -10,6 +10,8 @@ model_list:
       stream_timeout: 965
     model_info:
       mode: audio_transcription
+      provider: speaches
+      region: on-premise
   - model_name: chat
     litellm_params:
       model: openai/chat
@@ -19,6 +21,10 @@ model_list:
       stream_timeout: 1565
     model_info:
       mode: chat
+      provider: vllm
+      region: on-premise
+      max_input_tokens: 24576
+      max_output_tokens: 8192
   - model_name: embed
     litellm_params:
       model: openai/embed
@@ -28,6 +34,9 @@ model_list:
       stream_timeout: 965
     model_info:
       mode: embedding
+      provider: tei
+      region: on-premise
+      max_input_tokens: 8192
   - model_name: ocr
     litellm_params:
       model: openai/ocr
@@ -37,6 +46,10 @@ model_list:
       stream_timeout: 1265
     model_info:
       mode: chat
+      provider: vllm
+      region: on-premise
+      max_input_tokens: 12288
+      max_output_tokens: 4096
   - model_name: rerank
     litellm_params:
       model: hosted_vllm/rerank
@@ -46,6 +59,9 @@ model_list:
       stream_timeout: 965
     model_info:
       mode: rerank
+      provider: tei
+      region: on-premise
+      max_input_tokens: 8192
   - model_name: qwen3-30b-a3b-instruct
     litellm_params:
       model: openai/qwen3-30b-a3b-instruct
@@ -55,6 +71,10 @@ model_list:
       stream_timeout: 1565
     model_info:
       mode: chat
+      provider: vllm
+      region: on-premise
+      max_input_tokens: 24576
+      max_output_tokens: 8192
   - model_name: olmocr-2-7b
     litellm_params:
       model: openai/olmocr-2-7b
@@ -64,15 +84,22 @@ model_list:
       stream_timeout: 1265
     model_info:
       mode: chat
-  - model_name: multilingual-e5-large-instruct
+      provider: vllm
+      region: on-premise
+      max_input_tokens: 12288
+      max_output_tokens: 4096
+  - model_name: bge-m3
     litellm_params:
-      model: openai/multilingual-e5-large-instruct
+      model: openai/bge-m3
       api_base: http://127.0.0.1:18090/v1
       api_key: none
       timeout: 965
       stream_timeout: 965
     model_info:
       mode: embedding
+      provider: tei
+      region: on-premise
+      max_input_tokens: 8192
   - model_name: bge-reranker-v2-m3
     litellm_params:
       model: hosted_vllm/bge-reranker-v2-m3
@@ -82,6 +109,9 @@ model_list:
       stream_timeout: 965
     model_info:
       mode: rerank
+      provider: tei
+      region: on-premise
+      max_input_tokens: 8192
   - model_name: whisper-large-v3
     litellm_params:
       model: openai/whisper-large-v3
@@ -91,12 +121,14 @@ model_list:
       stream_timeout: 965
     model_info:
       mode: audio_transcription
+      provider: speaches
+      region: on-premise
 litellm_settings:
   num_retries: 0
   request_timeout: 3600
   turn_off_message_logging: true
   callbacks: []
-  drop_params: false
+  drop_params: true
 router_settings:
   num_retries: 0
   disable_cooldowns: true

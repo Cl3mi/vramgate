@@ -12,9 +12,13 @@ version: 1
 aliases:
   chat: qwen3-30b-a3b-instruct
   ocr: olmocr-2-7b
-  embed: multilingual-e5-large-instruct
+  embed: bge-m3
   rerank: bge-reranker-v2-m3
   asr: whisper-large-v3
+# An embedding model behind a search index cannot change silently: another
+# one means re-indexing every document, so embed changes only with the
+# catalog, never by a swap.
+locked_aliases: [embed]
 models:
   - id: qwen3-30b-a3b-instruct
     modality: chat
@@ -30,7 +34,10 @@ models:
     # Sleep mode copies the ~29 GiB of FP8 weights into container RAM, and the
     # default limit is 16 GiB: weights plus ~10 GiB for vLLM's own process.
     memory_mib: 40960
-    args: [--max-model-len, "32768"]
+    # Tool calls (agents) with Qwen3's Hermes-style format.
+    args: [--max-model-len, "32768", --enable-auto-tool-choice, --tool-call-parser, hermes]
+    max_input_tokens: 24576
+    max_output_tokens: 8192
     load_timeout: 15m
 
   - id: olmocr-2-7b
@@ -49,19 +56,31 @@ models:
     # plus ~10 GiB for vLLM's own process, rounded up.
     memory_mib: 20480
     args: [--max-model-len, "16384"]
+    max_input_tokens: 12288
+    max_output_tokens: 4096
     load_timeout: 10m
 
-  - id: multilingual-e5-large-instruct
+  # 8192-token input, multilingual. Its
+  # weights exist only as pytorch_model.bin (a pickle, which can run code when
+  # loaded): allow_pickle accepts it, the hash check against the pinned commit
+  # still applies (README.md, "The catalog"). TEI 1.10.1 loads it from the
+  # read-only store (checked on a GTX 1660 with the Turing build: 1024
+  # dimensions). TEI warms up with 8192-token sequences, which needs flash
+  # attention or more than 6 GB; on such a GPU add --max-batch-tokens 2048
+  # and set max_input_tokens to 2048.
+  - id: bge-m3
     modality: embed
     runtime: tei
     image: ghcr.io/huggingface/text-embeddings-inference:120-1.10.1@sha256:c5336282ecbe204387cdc9f869caf9484f7949efb10ba17671ee80abc7022f0c
     source:
-      repo: intfloat/multilingual-e5-large-instruct
-      revision: 274baa43b0e13e37fafa6428dbc7938e62e5c439
+      repo: BAAI/bge-m3
+      revision: 5617a9f61b028005a4858fdac845db406aefb181
       include: [config.json, tokenizer.json, tokenizer_config.json, special_tokens_map.json, sentencepiece.bpe.model,
-                model.safetensors, modules.json, 1_Pooling/config.json, config_sentence_transformers.json,
-                sentence_xlm-roberta_config.json]
+                pytorch_model.bin, modules.json, 1_Pooling/config.json, config_sentence_transformers.json,
+                sentence_bert_config.json]
+    allow_pickle: true
     vram_estimate_mib: 3072
+    max_input_tokens: 8192
 
   - id: bge-reranker-v2-m3
     modality: rerank
@@ -73,6 +92,7 @@ models:
       include: [config.json, tokenizer.json, tokenizer_config.json, special_tokens_map.json, sentencepiece.bpe.model,
                 model.safetensors]
     vram_estimate_mib: 4096
+    max_input_tokens: 8192
 
   - id: whisper-large-v3
     modality: asr

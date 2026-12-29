@@ -51,10 +51,16 @@ type litellmModel struct {
 	ModelInfo     modelInfo     `yaml:"model_info"`
 }
 
-// modelInfo carries the mode and the prices LiteLLM charges keys with; an
-// unpriced model costs 0 and renders no price fields.
+// modelInfo carries the mode, the context sizes and where the model runs
+// (clients read them from /model/info, for a model picker or to size their
+// prompts) and the prices LiteLLM charges keys with; an unpriced model costs
+// 0 and renders no price fields.
 type modelInfo struct {
 	Mode               string  `yaml:"mode"`
+	Provider           string  `yaml:"provider"`
+	Region             string  `yaml:"region"`
+	MaxInputTokens     int     `yaml:"max_input_tokens,omitempty"`
+	MaxOutputTokens    int     `yaml:"max_output_tokens,omitempty"`
 	InputCostPerToken  decimal `yaml:"input_cost_per_token,omitempty"`
 	OutputCostPerToken decimal `yaml:"output_cost_per_token,omitempty"`
 	InputCostPerQuery  decimal `yaml:"input_cost_per_query,omitempty"`
@@ -83,6 +89,17 @@ func litellmPrices(mode string, p catalog.Price) modelInfo {
 	}
 }
 
+// contextSize is a model's context sizes; 0 is unset.
+type contextSize struct{ input, output int }
+
+// minSet is the smaller of two sizes, ignoring unset ones.
+func minSet(a, b int) int {
+	if a == 0 || (b != 0 && b < a) {
+		return b
+	}
+	return a
+}
+
 // maxPrice is the highest of two prices, per field.
 func maxPrice(a, b catalog.Price) catalog.Price {
 	return catalog.Price{
@@ -100,8 +117,9 @@ type litellmParams struct {
 }
 
 // litellmSettings: no retries (the orchestrator queues and fails fast; a
-// retry would repeat a load), no prompt or response logging, no callbacks,
-// and unknown request parameters are an error instead of dropped silently.
+// retry would repeat a load), no prompt or response logging, no callbacks.
+// Parameters a model's provider does not support are dropped, not an
+// error, as clients written for hosted APIs expect.
 type litellmSettings struct {
 	NumRetries            int      `yaml:"num_retries"`
 	RequestTimeout        int      `yaml:"request_timeout"`
@@ -162,7 +180,7 @@ func cmdLiteLLMConfig(args []string, out io.Writer) error {
 // orchestrator, which resolves aliases itself, so a swap needs no new config.
 func renderLiteLLMConfig(cat *catalog.Catalog, apiBase string) ([]byte, error) {
 	cfg := litellmConfig{
-		LiteLLMSettings: litellmSettings{RequestTimeout: 3600, TurnOffMessageLogging: true, Callbacks: []string{}},
+		LiteLLMSettings: litellmSettings{RequestTimeout: 3600, TurnOffMessageLogging: true, Callbacks: []string{}, DropParams: true},
 		RouterSettings:  routerSettings{DisableCooldowns: true},
 		GeneralSettings: generalSettings{
 			MasterKey: "os.environ/LITELLM_MASTER_KEY", DatabaseURL: "os.environ/DATABASE_URL", DisableModelInfoRefresh: true,
@@ -172,14 +190,18 @@ func renderLiteLLMConfig(cat *catalog.Catalog, apiBase string) ([]byte, error) {
 	// behind a load, then run. A swap points an alias at another model of
 	// its modality without a new config, so an alias gets the longest of
 	// any model it could point at.
-	// For the same reason an alias costs the most of any such model.
+	// For the same reason an alias costs the most of any such model, and
+	// gets the smallest context any of them sets.
 	longest := map[catalog.Modality]time.Duration{}
 	dearest := map[catalog.Modality]catalog.Price{}
+	smallest := map[catalog.Modality]contextSize{}
 	for _, m := range cat.Models {
 		longest[m.Modality] = max(longest[m.Modality], m.QueueTimeout+m.RequestTimeout)
 		dearest[m.Modality] = maxPrice(dearest[m.Modality], m.Price)
+		c := smallest[m.Modality]
+		smallest[m.Modality] = contextSize{minSet(c.input, m.MaxInputTokens), minSet(c.output, m.MaxOutputTokens)}
 	}
-	add := func(name string, m catalog.Model, wait time.Duration, price catalog.Price) error {
+	add := func(name string, m catalog.Model, wait time.Duration, price catalog.Price, ctx contextSize) error {
 		route, ok := litellmRoutes[m.Modality]
 		if !ok {
 			return fmt.Errorf("model %s: no LiteLLM route for modality %q", m.ID, m.Modality)
@@ -191,17 +213,19 @@ func renderLiteLLMConfig(cat *catalog.Catalog, apiBase string) ([]byte, error) {
 			Model: route.provider + "/" + name, APIBase: apiBase, APIKey: "none", Timeout: timeout, StreamTimeout: timeout,
 		}}
 		e.ModelInfo = litellmPrices(route.mode, price)
+		e.ModelInfo.Provider, e.ModelInfo.Region = m.Runtime, "on-premise"
+		e.ModelInfo.MaxInputTokens, e.ModelInfo.MaxOutputTokens = ctx.input, ctx.output
 		cfg.ModelList = append(cfg.ModelList, e)
 		return nil
 	}
 	for _, alias := range slices.Sorted(maps.Keys(cat.Aliases)) {
 		m, _ := cat.Get(cat.Aliases[alias]) // the catalog checked the target
-		if err := add(alias, m, longest[m.Modality], dearest[m.Modality]); err != nil {
+		if err := add(alias, m, longest[m.Modality], dearest[m.Modality], smallest[m.Modality]); err != nil {
 			return nil, err
 		}
 	}
 	for _, m := range cat.Models {
-		if err := add(m.ID, m, m.QueueTimeout+m.RequestTimeout, m.Price); err != nil {
+		if err := add(m.ID, m, m.QueueTimeout+m.RequestTimeout, m.Price, contextSize{m.MaxInputTokens, m.MaxOutputTokens}); err != nil {
 			return nil, err
 		}
 	}

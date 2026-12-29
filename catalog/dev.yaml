@@ -6,6 +6,10 @@ aliases:
   rerank: ms-marco-minilm-l6-v2
   asr: whisper-small
   ocr: qwen2.5-vl-3b-instruct
+# An embedding model behind a search index cannot change silently: another
+# one means re-indexing every document, so embed changes only with the
+# catalog, never by a swap.
+locked_aliases: [embed]
 models:
   - id: qwen2.5-0.5b-instruct
     modality: chat
@@ -16,7 +20,10 @@ models:
       revision: 9217f5db79a29953eb74d5343926648285ec7e67
       include: [qwen2.5-0.5b-instruct-q4_k_m.gguf]
     vram_estimate_mib: 1024
-    args: [--ctx-size, "4096"]
+    # --jinja: the model's chat template, which tool calls need.
+    args: [--ctx-size, "4096", --jinja]
+    max_input_tokens: 3072
+    max_output_tokens: 1024
     load_timeout: 3m
 
   - id: qwen2.5-1.5b-instruct
@@ -28,7 +35,9 @@ models:
       revision: 91cad51170dc346986eccefdc2dd33a9da36ead9
       include: [qwen2.5-1.5b-instruct-q4_k_m.gguf]
     vram_estimate_mib: 2048
-    args: [--ctx-size, "4096"]
+    args: [--ctx-size, "4096", --jinja]
+    max_input_tokens: 3072
+    max_output_tokens: 1024
     load_timeout: 3m
 
   - id: bge-small-en-v1.5
@@ -42,6 +51,7 @@ models:
                 config_sentence_transformers.json, sentence_bert_config.json, special_tokens_map.json,
                 tokenizer_config.json, vocab.txt]
     vram_estimate_mib: 1024
+    max_input_tokens: 512
     load_timeout: 3m
 
   - id: ms-marco-minilm-l6-v2
@@ -53,6 +63,7 @@ models:
       revision: 233902d25c440f23af6f7d6e94d2946bac0bee0a
       include: [config.json, tokenizer.json, model.safetensors, special_tokens_map.json, tokenizer_config.json, vocab.txt]
     vram_estimate_mib: 1024
+    max_input_tokens: 512
     load_timeout: 3m
 
   - id: whisper-small
@@ -81,4 +92,6 @@ models:
       include: [Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf, mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf]
     vram_estimate_mib: 4096
     args: [--ctx-size, "4096"]
+    max_input_tokens: 3072
+    max_output_tokens: 1024
     load_timeout: 3m

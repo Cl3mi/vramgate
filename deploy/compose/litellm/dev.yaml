@@ -10,6 +10,8 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: audio_transcription
+      provider: speaches
+      region: on-premise
   - model_name: chat
     litellm_params:
       model: openai/chat
@@ -19,6 +21,10 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: chat
+      provider: llamacpp
+      region: on-premise
+      max_input_tokens: 3072
+      max_output_tokens: 1024
   - model_name: embed
     litellm_params:
       model: openai/embed
@@ -28,6 +34,9 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: embedding
+      provider: tei
+      region: on-premise
+      max_input_tokens: 512
   - model_name: ocr
     litellm_params:
       model: openai/ocr
@@ -37,6 +46,10 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: chat
+      provider: llamacpp
+      region: on-premise
+      max_input_tokens: 3072
+      max_output_tokens: 1024
   - model_name: rerank
     litellm_params:
       model: hosted_vllm/rerank
@@ -46,6 +59,9 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: rerank
+      provider: tei
+      region: on-premise
+      max_input_tokens: 512
   - model_name: qwen2.5-0.5b-instruct
     litellm_params:
       model: openai/qwen2.5-0.5b-instruct
@@ -55,6 +71,10 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: chat
+      provider: llamacpp
+      region: on-premise
+      max_input_tokens: 3072
+      max_output_tokens: 1024
   - model_name: qwen2.5-1.5b-instruct
     litellm_params:
       model: openai/qwen2.5-1.5b-instruct
@@ -64,6 +84,10 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: chat
+      provider: llamacpp
+      region: on-premise
+      max_input_tokens: 3072
+      max_output_tokens: 1024
   - model_name: bge-small-en-v1.5
     litellm_params:
       model: openai/bge-small-en-v1.5
@@ -73,6 +97,9 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: embedding
+      provider: tei
+      region: on-premise
+      max_input_tokens: 512
   - model_name: ms-marco-minilm-l6-v2
     litellm_params:
       model: hosted_vllm/ms-marco-minilm-l6-v2
@@ -82,6 +109,9 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: rerank
+      provider: tei
+      region: on-premise
+      max_input_tokens: 512
   - model_name: whisper-small
     litellm_params:
       model: openai/whisper-small
@@ -91,6 +121,8 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: audio_transcription
+      provider: speaches
+      region: on-premise
   - model_name: qwen2.5-vl-3b-instruct
     litellm_params:
       model: openai/qwen2.5-vl-3b-instruct
@@ -100,12 +132,16 @@ model_list:
       stream_timeout: 845
     model_info:
       mode: chat
+      provider: llamacpp
+      region: on-premise
+      max_input_tokens: 3072
+      max_output_tokens: 1024
 litellm_settings:
   num_retries: 0
   request_timeout: 3600
   turn_off_message_logging: true
   callbacks: []
-  drop_params: false
+  drop_params: true
 router_settings:
   num_retries: 0
   disable_cooldowns: true

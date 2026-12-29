@@ -601,6 +601,39 @@ func TestStateAliasWithDifferentModalityIsIgnored(t *testing.T) {
 	}
 }
 
+func TestSwapRefusesLockedAlias(t *testing.T) {
+	h := newHarness(t, 4096)
+	h.cfg.Catalog.LockedAliases = []string{"chat"}
+	ensure(t, h.mgr, "chat").Release()
+	err := h.mgr.Swap(context.Background(), "chat", "a", "b")
+	if err == nil || !strings.Contains(err.Error(), "alias chat is locked") {
+		t.Fatalf("swap of a locked alias: %v", err)
+	}
+	if got := h.mgr.Status().Aliases["chat"]; got != "a" {
+		t.Fatalf("chat -> %s after a refused swap, want a", got)
+	}
+}
+
+func TestStateAliasOfLockedAliasIsIgnored(t *testing.T) {
+	h := newHarness(t, 4096)
+	if err := state.Save(h.state, state.File{Aliases: map[string]string{"chat": "b"}}); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Catalog.LockedAliases = []string{"chat"}
+	var logs strings.Builder
+	h.cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	mgr, err := New(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := mgr.Status().Aliases["chat"]; got != "a" {
+		t.Fatalf("chat -> %s, want the catalog default a", got)
+	}
+	if !strings.Contains(logs.String(), "the alias is locked") {
+		t.Fatalf("no warning logged: %s", logs.String())
+	}
+}
+
 func TestWithdrawAfterAdmissionReleases(t *testing.T) {
 	h := newHarness(t, 4096)
 	req := h.mgr.reqID()

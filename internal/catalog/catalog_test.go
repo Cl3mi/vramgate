@@ -143,6 +143,38 @@ func TestValidate(t *testing.T) {
 		{"negative memory_mib", func(c *Catalog) { c.Models[0].MemoryMiB = -1 }, "memory_mib must be positive"},
 		{"memory_mib too large", func(c *Catalog) { c.Models[0].MemoryMiB = maxMemoryMiB + 1 }, "memory_mib (1048577) must be at most 1048576"},
 		{"standby not below estimate", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", 1024 }, "standby_mib (1024) must be less than vram_estimate_mib (1024)"},
+		{"context sizes", func(c *Catalog) {
+			c.Models[0].Args = []string{"--ctx-size", "4096"}
+			c.Models[0].MaxInputTokens, c.Models[0].MaxOutputTokens = 3072, 1024
+		}, ""},
+		{"context sizes with -c", func(c *Catalog) {
+			c.Models[0].Args = []string{"-c", "4096"}
+			c.Models[0].MaxInputTokens, c.Models[0].MaxOutputTokens = 3072, 1025
+		}, "max_input_tokens + max_output_tokens (4097) exceed the runtime's context of 4096 tokens (-c)"},
+		{"context sizes with --ctx-size=", func(c *Catalog) {
+			c.Models[0].Args = []string{"--ctx-size=2048"}
+			c.Models[0].MaxInputTokens = 4096
+		}, "max_input_tokens + max_output_tokens (4096) exceed the runtime's context of 2048 tokens (--ctx-size)"},
+		{"vllm context", func(c *Catalog) {
+			c.Models[0].Runtime = "vllm"
+			c.Models[0].Args = []string{"--max-model-len", "32768"}
+			c.Models[0].MaxInputTokens, c.Models[0].MaxOutputTokens = 24576, 8193
+		}, "exceed the runtime's context of 32768 tokens (--max-model-len)"},
+		{"context without a context flag", func(c *Catalog) { c.Models[0].MaxInputTokens = 1 << 20 }, ""},
+		{"negative context", func(c *Catalog) { c.Models[0].MaxOutputTokens = -1 }, "max_input_tokens and max_output_tokens must not be negative"},
+		{"embed input context", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityEmbed
+			c.Models[0].MaxInputTokens = 8192
+		}, ""},
+		{"embed output tokens", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityEmbed
+			c.Models[0].MaxOutputTokens = 10
+		}, `max_output_tokens applies to chat and ocr models, not "embed"`},
+		{"asr input tokens", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "speaches", ModalityASR
+			c.Models[0].Source.Include = []string{"README.md"}
+			c.Models[0].MaxInputTokens = 10
+		}, `max_input_tokens does not apply to "asr" models`},
 		{"chat price", func(c *Catalog) { c.Models[0].Price = Price{InputPerMTok: 0.1, OutputPerMTok: 0.4} }, ""},
 		{"negative price", func(c *Catalog) { c.Models[0].Price.OutputPerMTok = -1 }, "price.output_per_mtok must be a finite number of at least 0"},
 		{"infinite price", func(c *Catalog) { c.Models[0].Price.InputPerMTok = math.Inf(1) }, "price.input_per_mtok must be a finite number of at least 0"},
@@ -240,6 +272,13 @@ func TestParseAliases(t *testing.T) {
 	if c.Aliases["chat"] != "qwen-chat" {
 		t.Errorf("Aliases = %v", c.Aliases)
 	}
+	if c.Locked("chat") {
+		t.Error("chat is locked without locked_aliases")
+	}
+	c, err = Parse([]byte(validYAML + "aliases:\n  chat: qwen-chat\nlocked_aliases: [chat]\n"))
+	if err != nil || !c.Locked("chat") {
+		t.Fatalf("locked_aliases [chat]: locked %v, err %v", err == nil && c.Locked("chat"), err)
+	}
 	m, _ := c.Get("qwen-chat")
 	if m.QueueTimeout != 90*time.Second+queueSlack {
 		t.Errorf("QueueTimeout = %v, want load_timeout + %v", m.QueueTimeout, queueSlack)
@@ -259,9 +298,11 @@ func TestParseKeepsExplicitQueueTimeout(t *testing.T) {
 
 func TestParseRejectsBadAliases(t *testing.T) {
 	for name, tt := range map[string]struct{ yaml, want string }{
-		"unknown target": {"aliases:\n  chat: missing\n", "unknown model"},
-		"shadows id":     {"aliases:\n  qwen-chat: qwen-chat\n", "shadows a model id"},
-		"invalid name":   {"aliases:\n  Chat!: qwen-chat\n", "invalid name"},
+		"locked unknown alias": {"aliases:\n  chat: qwen-chat\nlocked_aliases: [embed]\n", `locked_aliases: "embed" is not an alias`},
+		"locked model id":      {"aliases:\n  chat: qwen-chat\nlocked_aliases: [qwen-chat]\n", `locked_aliases: "qwen-chat" is not an alias`},
+		"unknown target":       {"aliases:\n  chat: missing\n", "unknown model"},
+		"shadows id":           {"aliases:\n  qwen-chat: qwen-chat\n", "shadows a model id"},
+		"invalid name":         {"aliases:\n  Chat!: qwen-chat\n", "invalid name"},
 	} {
 		if _, err := Parse([]byte(validYAML + tt.yaml)); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tt.want)

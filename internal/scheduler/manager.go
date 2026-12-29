@@ -237,6 +237,11 @@ func New(cfg Config) (*Manager, error) {
 			cfg.Log.Warn("ignoring alias from state file", "alias", a, "model", id)
 			continue
 		}
+		if id != def && cfg.Catalog.Locked(a) {
+			cfg.Log.Warn("ignoring alias from state file: the alias is locked (locked_aliases), so it follows the catalog",
+				"alias", a, "model", id, "default", def)
+			continue
+		}
 		if modalityDiffers(cfg.Catalog, def, id) {
 			cfg.Log.Warn("ignoring alias from state file: modality differs from the catalog default",
 				"alias", a, "model", id, "default", def)
@@ -483,6 +488,9 @@ func (m *Manager) Standby(ctx context.Context, id string) error {
 // Swap points alias at to instead of from (§4.4 of the design). It returns
 // once the swap has finished or rolled back, or when ctx expires.
 func (m *Manager) Swap(ctx context.Context, alias, from, to string) error {
+	if m.cfg.Catalog.Locked(alias) {
+		return fmt.Errorf("alias %s is locked (locked_aliases in the catalog): change its target in the catalog instead", alias)
+	}
 	model, ok := m.cfg.Catalog.Get(to)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrUnknown, to)

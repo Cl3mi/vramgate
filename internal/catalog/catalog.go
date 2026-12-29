@@ -13,6 +13,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,8 +60,16 @@ type Catalog struct {
 	// Aliases maps stable role names (e.g. "chat") to model ids. They are the
 	// defaults; aliases changed by a swap are kept in the state file.
 	Aliases map[string]string `yaml:"aliases"`
-	Models  []Model           `yaml:"models"`
+	// LockedAliases may not be swapped, and a swap kept in the state file
+	// is ignored for them: their target changes only with the catalog. For
+	// aliases whose model a client cannot change silently, such as an
+	// embedding model behind a search index.
+	LockedAliases []string `yaml:"locked_aliases"`
+	Models        []Model  `yaml:"models"`
 }
+
+// Locked reports whether alias is in locked_aliases.
+func (c *Catalog) Locked(alias string) bool { return slices.Contains(c.LockedAliases, alias) }
 
 // Model is one catalog entry.
 type Model struct {
@@ -86,6 +95,12 @@ type Model struct {
 	// default (16 GiB). A vLLM model with standby_mib needs room for its
 	// weights, which sleep mode copies to CPU memory.
 	MemoryMiB int `yaml:"memory_mib"`
+	// MaxInputTokens and MaxOutputTokens are what clients may send and ask
+	// for (LiteLLM's model_info, which clients read from /model/info to
+	// size their prompts). Together they must fit the runtime's context when the args
+	// set it (--ctx-size, --max-model-len). 0 leaves a size unset.
+	MaxInputTokens  int `yaml:"max_input_tokens"`
+	MaxOutputTokens int `yaml:"max_output_tokens"`
 	// Price is what LiteLLM charges a virtual key per request, in the
 	// currency of the keys' max_budget. Unset fields cost nothing.
 	Price Price `yaml:"price"`
@@ -253,6 +268,17 @@ func (c *Catalog) Validate() error {
 		case m.MemoryMiB > maxMemoryMiB:
 			bad("memory_mib (%d) must be at most %d", m.MemoryMiB, maxMemoryMiB)
 		}
+		switch {
+		case m.MaxInputTokens < 0 || m.MaxOutputTokens < 0:
+			bad("max_input_tokens and max_output_tokens must not be negative")
+		case m.Modality == ModalityASR && m.MaxInputTokens > 0:
+			bad("max_input_tokens does not apply to %q models", m.Modality)
+		case m.MaxOutputTokens > 0 && m.Modality != ModalityChat && m.Modality != ModalityOCR:
+			bad("max_output_tokens applies to chat and ocr models, not %q", m.Modality)
+		}
+		if ctx, flag := contextFlag(m.Args); ctx > 0 && m.MaxInputTokens+m.MaxOutputTokens > ctx {
+			bad("max_input_tokens + max_output_tokens (%d) exceed the runtime's context of %d tokens (%s)", m.MaxInputTokens+m.MaxOutputTokens, ctx, flag)
+		}
 		for _, f := range m.Price.fields() {
 			switch {
 			case math.IsNaN(f.value) || math.IsInf(f.value, 0) || f.value < 0:
@@ -299,7 +325,38 @@ func (c *Catalog) Validate() error {
 			errs = append(errs, fmt.Errorf("alias %q: unknown model %q", alias, target))
 		}
 	}
+	for _, a := range c.LockedAliases {
+		if _, ok := c.Aliases[a]; !ok {
+			errs = append(errs, fmt.Errorf("locked_aliases: %q is not an alias", a))
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// contextFlags are the runtime flags that set the context length: llama.cpp's
+// and vLLM's.
+var contextFlags = []string{"--ctx-size", "-c", "--max-model-len"}
+
+// contextFlag returns the context length the args set and the flag that set
+// it (the last one wins, as for the runtimes), or 0.
+func contextFlag(args []string) (int, string) {
+	n, flag := 0, ""
+	for i, a := range args {
+		name, value, hasValue := strings.Cut(a, "=")
+		if !slices.Contains(contextFlags, name) {
+			continue
+		}
+		if !hasValue {
+			if i+1 == len(args) {
+				continue
+			}
+			value = args[i+1]
+		}
+		if v, err := strconv.Atoi(value); err == nil && v > 0 {
+			n, flag = v, name
+		}
+	}
+	return n, flag
 }
 
 // countMMProj counts the include entries that name a multimodal projector
