@@ -160,7 +160,7 @@ flowchart LR
     vg --> sp --> docker["Docker Engine"]
 ```
 
-The hops behind the edge are mutual TLS: Caddy and LiteLLM each get a `vramgate sidecar` in their network namespace and speak plain HTTP only on their own loopback, and the orchestrator serves its API with mTLS itself: the data API to LiteLLM only, `/metrics` to Prometheus only ([design §6.2](docs/design/2026-12-17-vramgate-design.md#62-mtls-between-components)). Grafana is reached through Caddy on the host's loopback, like LiteLLM's admin API, on a network of its own that only Prometheus and Caddy share. The edge network does not masquerade and Caddy's namespace resolves no public names, so Caddy cannot connect out either.
+The hops behind the edge are mutual TLS: Caddy and LiteLLM each get a `vramgate sidecar` in their network namespace and speak plain HTTP only on their own loopback, and the orchestrator serves its API with mTLS itself: the data API to LiteLLM only, `/metrics` to Prometheus only ([design §6.2](docs/design/2026-12-17-vramgate-design.md#62-mtls-between-components)). Grafana is reached through Caddy on the host's loopback, like LiteLLM's admin API, on a network of its own that only Prometheus and Caddy share. The edge network does not masquerade and Caddy's namespace resolves no public names, so Caddy cannot reach the internet either: a connection out gets no answer (packets with its private source address still leave, one way: [Residual risks](deploy/compose/README.md#residual-risks)).
 
 ### How a request is served
 
@@ -460,7 +460,7 @@ alias chat -> qwen2.5-1.5b-instruct
 
 ### Observability
 
-**Prometheus and Grafana.** The Compose stack runs both on its internal control network, without internet access ([setup guide, Observability](deploy/compose/README.md#observability)). Prometheus scrapes `/metrics` every 15 s over mTLS with a leaf the orchestrator issues and renews like the sidecars'; it reads the files on every scrape, so rotation needs no restart (checked with one-minute leaves). Grafana's provisioned dashboard covers health, GPU and VRAM, models, requests, latency and time to first token, queues and certificates, and has every phone-home feature off. Neither publishes a port of its own: Grafana is reached through an SSH tunnel to Caddy's listener on the host's loopback, with the admin password from `secrets/grafana_admin_password`, and Prometheus through Grafana's Explore view.
+**Prometheus and Grafana.** The Compose stack runs both on internal networks, without internet access: Prometheus on the control network, where it scrapes the orchestrator, and Grafana on a network of its own (`vramgate-grafana`) that only Prometheus and Caddy share ([setup guide, Observability](deploy/compose/README.md#observability)). Prometheus scrapes `/metrics` every 15 s over mTLS with a leaf the orchestrator issues and renews like the sidecars'; it reads the files on every scrape, so rotation needs no restart (checked with one-minute leaves). Grafana's provisioned dashboard covers health, GPU and VRAM, models, requests, latency and time to first token, queues and certificates, and has every phone-home feature off. Neither publishes a port of its own: Grafana is reached through an SSH tunnel to Caddy's listener on the host's loopback, with the admin password from `secrets/grafana_admin_password`, and Prometheus through Grafana's Explore view.
 
 ```bash
 ssh -N -L 13000:127.0.0.1:13000 gpu-host      # then http://localhost:13000, user admin
