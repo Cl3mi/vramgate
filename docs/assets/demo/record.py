@@ -8,6 +8,11 @@ with real timestamps, as an asciicast v2 file. Waits (model loads) stay in
 the cast; the header's idle_time_limit, and agg when it renders the GIF,
 shorten them. Nothing is typed or edited: each command is printed, then run.
 
+demo.sh stops at its first failed step, and the session has DEADLINE
+seconds: then the recorder ends the session's process group (the one
+pty.fork started, nothing else). Either way it exits non-zero and leaves
+--out alone; the partial cast stays in the demo directory.
+
 Afterwards it deactivates every model through the admin socket, stops the
 gateway it started, and removes the runtime containers of its own instance.
 
@@ -34,6 +39,7 @@ import time
 
 COLS, ROWS = 110, 32
 IDLE_TIME_LIMIT = 2.5
+DEADLINE = 600  # seconds for the whole session; it takes about 4 minutes
 
 
 def free_port():
@@ -42,23 +48,35 @@ def free_port():
         return s.getsockname()[1]
 
 
-def record(argv, cwd, env, out, cols, rows):
+def record(argv, cwd, env, out, cols, rows, timeout):
     """Runs argv in a pseudo-terminal of cols x rows and writes the output
-    as an asciicast v2 file. Returns the exit status."""
+    as an asciicast v2 file. Returns the exit status, 124 if argv is still
+    running after timeout seconds (its process group is then ended)."""
     pid, fd = pty.fork()
-    if pid == 0:  # the child: its terminal is the pty
-        import fcntl
-        import termios
+    if pid == 0:  # the child: its terminal is the pty, its session its own
+        try:
+            import fcntl
+            import termios
 
-        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-        os.chdir(cwd)
-        os.execvpe(argv[0], argv, env)
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.chdir(cwd)
+            os.execvpe(argv[0], argv, env)
+        except BaseException as e:
+            os.write(2, f"record.py: {argv[0]}: {e}\n".encode())
+        finally:
+            os._exit(127)  # never return into the caller's cleanup
     start = time.time()
+    deadline = start + timeout
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     events = []
+    timed_out = False
     while True:
+        left = deadline - time.time()
+        if left <= 0:
+            timed_out = True
+            break
         try:
-            ready, _, _ = select.select([fd], [], [], 1.0)
+            ready, _, _ = select.select([fd], [], [], min(1.0, left))
             if not ready:
                 continue
             data = os.read(fd, 65536)
@@ -69,7 +87,12 @@ def record(argv, cwd, env, out, cols, rows):
         text = decoder.decode(data)
         if text:
             events.append([round(time.time() - start, 6), "o", text])
-    _, status = os.waitpid(pid, 0)
+    if timed_out:
+        print(f"record.py: {argv[-1]} still runs after {timeout} s; ending it", file=sys.stderr)
+        status = end_group(pid)
+    else:
+        _, status = os.waitpid(pid, 0)
+    os.close(fd)
     header = {
         "version": 2,
         "width": cols,
@@ -83,7 +106,23 @@ def record(argv, cwd, env, out, cols, rows):
         f.write(json.dumps(header) + "\n")
         for e in events:
             f.write(json.dumps(e, ensure_ascii=False) + "\n")
-    return os.waitstatus_to_exitcode(status)
+    return 124 if timed_out else os.waitstatus_to_exitcode(status)
+
+
+def end_group(pid):
+    """Ends the process group of pid, the session leader pty.fork started
+    (its group id is its pid; bash without job control keeps its commands
+    in it): SIGTERM, then SIGKILL after 5 s. Signals it while pid is not yet
+    reaped, so the group id cannot have been reused. Returns pid's wait
+    status."""
+    os.killpg(pid, signal.SIGTERM)
+    for _ in range(50):
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        time.sleep(0.1)
+    os.killpg(pid, signal.SIGKILL)
+    return os.waitpid(pid, 0)[1]
 
 
 def wait_for(cond, what, timeout):
@@ -140,8 +179,11 @@ def main():
             "PATH": os.environ["PATH"], "TERM": "xterm-256color", "LANG": "C.UTF-8",
             "HOME": demo, "VG_PORT": str(port), "VG_SOCKET": ".data/admin.sock",
         }
+        cast = os.path.join(demo, "demo.cast")
         status = record(["bash", "--noprofile", "--norc", os.path.join(repo, "docs", "assets", "demo", "demo.sh")],
-                        demo, env, args.out, COLS, ROWS)
+                        demo, env, cast, COLS, ROWS, DEADLINE)
+        if status == 0:
+            shutil.copyfile(cast, args.out)
     finally:
         subprocess.run([vg, "models", "deactivate", "--all", "--timeout", "3m", "--admin-socket", sock],
                        cwd=demo, capture_output=True)
@@ -159,7 +201,8 @@ def main():
         if status == 0:
             shutil.rmtree(demo)
         else:
-            print(f"record.py: demo.sh exited with {status}; kept {demo}", file=sys.stderr)
+            print(f"record.py: demo.sh exited with {status}; kept {demo} (demo.cast, serve.log); {args.out} is unchanged",
+                  file=sys.stderr)
     sys.exit(status)
 
 
