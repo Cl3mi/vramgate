@@ -60,6 +60,18 @@ func ParseEnv(env []string) (Config, error) {
 	return c, nil
 }
 
+// usage is the token count of a response, as llama.cpp, vLLM and TEI
+// report it. The fake's are fixed, whatever the request, so that a test
+// knows what LiteLLM charges.
+type usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens,omitempty"`
+	TotalTokens      int `json:"total_tokens"`
+}
+
+// completionUsage is the usage of a (chat) completion: "pong" is one token.
+var completionUsage = usage{PromptTokens: 10, CompletionTokens: 1, TotalTokens: 11}
+
 // New returns the fake's HTTP handler; its load delay starts now.
 func New(c Config) http.Handler {
 	start := time.Now()
@@ -122,6 +134,7 @@ func New(c Config) http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"object": "chat.completion", "model": c.Name,
 				"choices": []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": "pong"}, "finish_reason": "stop"}},
+				"usage":   completionUsage,
 			})
 			return
 		}
@@ -148,12 +161,14 @@ func New(c Config) http.Handler {
 		writeJSON(w, map[string]any{
 			"object": "text_completion", "model": c.Name,
 			"choices": []any{map[string]any{"index": 0, "text": "pong", "finish_reason": "stop"}},
+			"usage":   completionUsage,
 		})
 	}))
 	mux.HandleFunc("POST /v1/embeddings", awake(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]any{
 			"object": "list", "model": c.Name,
-			"data": []any{map[string]any{"object": "embedding", "index": 0, "embedding": []float64{0.1, 0.2, 0.3}}},
+			"data":  []any{map[string]any{"object": "embedding", "index": 0, "embedding": []float64{0.1, 0.2, 0.3}}},
+			"usage": usage{PromptTokens: 4, TotalTokens: 4},
 		})
 	}))
 	mux.HandleFunc("POST /rerank", awake(rerank))

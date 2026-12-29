@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,9 +48,47 @@ type litellmConfig struct {
 type litellmModel struct {
 	ModelName     string        `yaml:"model_name"`
 	LiteLLMParams litellmParams `yaml:"litellm_params"`
-	ModelInfo     struct {
-		Mode string `yaml:"mode"`
-	} `yaml:"model_info"`
+	ModelInfo     modelInfo     `yaml:"model_info"`
+}
+
+// modelInfo carries the mode and the prices LiteLLM charges keys with; an
+// unpriced model costs 0 and renders no price fields.
+type modelInfo struct {
+	Mode               string  `yaml:"mode"`
+	InputCostPerToken  decimal `yaml:"input_cost_per_token,omitempty"`
+	OutputCostPerToken decimal `yaml:"output_cost_per_token,omitempty"`
+	InputCostPerQuery  decimal `yaml:"input_cost_per_query,omitempty"`
+	InputCostPerSecond decimal `yaml:"input_cost_per_second,omitempty"`
+}
+
+// decimal is a float rendered without an exponent: LiteLLM reads its
+// config with PyYAML, whose YAML 1.1 floats need a dot, so 1.5e-07 would be
+// a string. It is rounded to 15 significant digits, which hides the error
+// of dividing by a million.
+type decimal float64
+
+func (d decimal) MarshalYAML() (any, error) {
+	rounded, _ := strconv.ParseFloat(strconv.FormatFloat(float64(d), 'g', 15, 64), 64)
+	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!float", Value: strconv.FormatFloat(rounded, 'f', -1, 64)}, nil
+}
+
+// litellmPrices converts a catalog price to LiteLLM's model_info fields.
+func litellmPrices(mode string, p catalog.Price) modelInfo {
+	return modelInfo{
+		Mode:               mode,
+		InputCostPerToken:  decimal(p.InputPerMTok / 1e6),
+		OutputCostPerToken: decimal(p.OutputPerMTok / 1e6),
+		InputCostPerQuery:  decimal(p.PerQuery),
+		InputCostPerSecond: decimal(p.PerAudioSecond),
+	}
+}
+
+// maxPrice is the highest of two prices, per field.
+func maxPrice(a, b catalog.Price) catalog.Price {
+	return catalog.Price{
+		InputPerMTok: max(a.InputPerMTok, b.InputPerMTok), OutputPerMTok: max(a.OutputPerMTok, b.OutputPerMTok),
+		PerQuery: max(a.PerQuery, b.PerQuery), PerAudioSecond: max(a.PerAudioSecond, b.PerAudioSecond),
+	}
 }
 
 type litellmParams struct {
@@ -133,11 +172,14 @@ func renderLiteLLMConfig(cat *catalog.Catalog, apiBase string) ([]byte, error) {
 	// behind a load, then run. A swap points an alias at another model of
 	// its modality without a new config, so an alias gets the longest of
 	// any model it could point at.
+	// For the same reason an alias costs the most of any such model.
 	longest := map[catalog.Modality]time.Duration{}
+	dearest := map[catalog.Modality]catalog.Price{}
 	for _, m := range cat.Models {
 		longest[m.Modality] = max(longest[m.Modality], m.QueueTimeout+m.RequestTimeout)
+		dearest[m.Modality] = maxPrice(dearest[m.Modality], m.Price)
 	}
-	add := func(name string, m catalog.Model, wait time.Duration) error {
+	add := func(name string, m catalog.Model, wait time.Duration, price catalog.Price) error {
 		route, ok := litellmRoutes[m.Modality]
 		if !ok {
 			return fmt.Errorf("model %s: no LiteLLM route for modality %q", m.ID, m.Modality)
@@ -148,18 +190,18 @@ func renderLiteLLMConfig(cat *catalog.Catalog, apiBase string) ([]byte, error) {
 		e := litellmModel{ModelName: name, LiteLLMParams: litellmParams{
 			Model: route.provider + "/" + name, APIBase: apiBase, APIKey: "none", Timeout: timeout, StreamTimeout: timeout,
 		}}
-		e.ModelInfo.Mode = route.mode
+		e.ModelInfo = litellmPrices(route.mode, price)
 		cfg.ModelList = append(cfg.ModelList, e)
 		return nil
 	}
 	for _, alias := range slices.Sorted(maps.Keys(cat.Aliases)) {
 		m, _ := cat.Get(cat.Aliases[alias]) // the catalog checked the target
-		if err := add(alias, m, longest[m.Modality]); err != nil {
+		if err := add(alias, m, longest[m.Modality], dearest[m.Modality]); err != nil {
 			return nil, err
 		}
 	}
 	for _, m := range cat.Models {
-		if err := add(m.ID, m, m.QueueTimeout+m.RequestTimeout); err != nil {
+		if err := add(m.ID, m, m.QueueTimeout+m.RequestTimeout, m.Price); err != nil {
 			return nil, err
 		}
 	}

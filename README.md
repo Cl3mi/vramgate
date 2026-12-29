@@ -76,7 +76,7 @@ What it does not do: more than one GPU per gateway, backends other than Docker, 
 | ✅ | **Route allowlist** | Only five endpoints reach a runtime, and only a model of the matching modality: `404` for anything else, `400` for an embedder on `/v1/chat/completions`. Runtime admin endpoints (vLLM's `/sleep`, speaches' model downloads) are unreachable. |
 | ✅ | **Warm standby** | vLLM models with `standby_mib` sleep instead of unloading: eviction puts idle models to sleep first, `models standby` does it on demand, and the next request wakes the model in seconds instead of a cold load. |
 | ✅ | **One GPU operation at a time** | Loads, unloads, sleeps and wakes run one after another, because vLLM sizes its KV cache from the memory it finds free while it starts. |
-| ✅ | **API keys and limits** | LiteLLM virtual keys with per-key model allow-lists, RPM/TPM limits and budgets, usage logged in Postgres without prompts or responses. Its model list is rendered from the catalog (`vramgate litellm-config`), so a swap changes no LiteLLM config. |
+| ✅ | **API keys and limits** | LiteLLM virtual keys with per-key model allow-lists, RPM/TPM limits and budgets (charged at the catalog's per-model prices), usage logged in Postgres without prompts or responses. Its model list is rendered from the catalog (`vramgate litellm-config`), so a swap changes no LiteLLM config. |
 | ✅ | **TLS edge and isolated networks** | Caddy terminates TLS and forwards only the six API routes, with size limits. Runtimes, LiteLLM and Postgres sit on internal networks without internet access, and the orchestrator reaches Docker only through a socket proxy that allows exactly the calls it makes. |
 | ✅ | **Self-rotating internal mTLS** | Caddy → LiteLLM → orchestrator is mutual TLS with SPIFFE-style identities and a per-hop allow-list. The orchestrator runs its own CA and renews every certificate at two thirds of its 7-day life; sidecars give Caddy and LiteLLM mTLS and pick up new certificates without a restart or a dropped request (tested under load). `vramgate health` warns before anything expires. |
 | ✅ | **Metrics, dashboards and alerts** | `/metrics` for Prometheus only (mTLS, per-path authorization), scraped by the Compose stack's Prometheus with a self-rotating client certificate; a provisioned Grafana dashboard behind a loopback-only listener; alert rules unit-tested with `promtool`. |
@@ -395,9 +395,12 @@ models:
     args: [--ctx-size, "4096"]
     load_timeout: 3m                    # queue_timeout defaults to load_timeout + 1m
     # memory_mib: 16384                 # optional container RAM limit (default 16 GiB)
+    # price: {input_per_mtok: 0.10, output_per_mtok: 0.40}   # optional, for LiteLLM budgets
 ```
 
 `memory_mib` caps the runtime container's host RAM. vLLM models with `standby_mib` need more than the default (see [Limitations](#limitations)). For vLLM the gateway rewrites `model` to the served name, so aliases work everywhere.
+
+`price` is what LiteLLM charges a virtual key for each request, in the unit of the keys' `max_budget`; without it a model costs 0 and budgets never run out. Chat and OCR models take `input_per_mtok` and `output_per_mtok` (per million tokens), embedding models `input_per_mtok`, rerank models `per_query`, ASR models `per_audio_second` (LiteLLM measures the upload). An alias costs, field by field, the most of any model of its modality, because a swap can point it at any of them without a new LiteLLM config.
 
 See [`catalog/dev.yaml`](catalog/dev.yaml) for the complete development catalog, and [`catalog/prod.yaml`](catalog/prod.yaml) for a ~96 GB GPU (vLLM chat and OCR with standby, TEI, speaches large-v3).
 

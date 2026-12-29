@@ -5,6 +5,11 @@
 # The registry and the digest are placeholders (127.0.0.1:5000, 64 zeros):
 # run.sh pushes the fake runtime to a throwaway registry on a free loopback
 # port and replaces both in its copy of this file.
+#
+# The prices make each request cost a round sum with the fake's fixed usage
+# (10 prompt tokens and 1 completion token, 4 embedding tokens): a chat
+# completion 0.002, an embedding 0.001, a rerank 0.003, a second of audio
+# 0.004. run.sh checks a key's spend and budget against them.
 version: 1
 aliases:
   chat: fake-chat
@@ -24,6 +29,7 @@ models:
     # Streamed chunks are paced, so the test sees SSE arrive in pieces.
     args: [FAKE_TOKEN_DELAY=50ms]
     load_timeout: 1m
+    price: {input_per_mtok: 100, output_per_mtok: 1000}
 
   - id: fake-embed
     modality: embed
@@ -35,6 +41,7 @@ models:
       include: [config.json, model.safetensors, tokenizer.json]
     vram_estimate_mib: 512
     load_timeout: 1m
+    price: {input_per_mtok: 250}
 
   - id: fake-rerank
     modality: rerank
@@ -46,6 +53,7 @@ models:
       include: [config.json, model.safetensors, tokenizer.json]
     vram_estimate_mib: 512
     load_timeout: 1m
+    price: {per_query: 0.003}
 
   - id: fake-asr
     modality: asr
@@ -57,3 +65,4 @@ models:
       include: [README.md, config.json, model.bin, vocabulary.txt]
     vram_estimate_mib: 512
     load_timeout: 1m
+    price: {per_audio_second: 0.004}

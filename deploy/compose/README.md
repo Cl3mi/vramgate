@@ -178,8 +178,8 @@ curl -s http://127.0.0.1:4001/key/generate \
       }' | jq -r .key
 ```
 
-- `rpm_limit` and `tpm_limit` count requests and tokens per minute. Keep `tpm_limit` at 4096 or more: LiteLLM's documentation says that below that it may add a `max_tokens` to the requests of the key (not verified here).
-- `max_budget` is in the currency of LiteLLM's cost map. The local models are not in it and cost 0, so a budget has no effect until per-model prices exist (`litellm-config` renders none in v1). Requests and tokens are still logged per key.
+- `rpm_limit` and `tpm_limit` count requests and tokens per minute. LiteLLM (v1.108.33) does not change a request for a small `tpm_limit`; before forwarding, it reserves an estimate against the window: the prompt's characters divided by 4 and, without `max_tokens`, as much again for the output, at least a quarter of `tpm_limit` and at most 1024 tokens. Keep `tpm_limit` well above the largest request.
+- `max_budget` is in the unit of the catalog's prices (`price` per entry, rendered into LiteLLM's config by `litellm-config`; see the [catalog reference](../../README.md#the-catalog)). A model without a price costs 0, so a budget only counts priced models. Once a key's spend reaches its budget, LiteLLM refuses it with `422` and a "Budget has been exceeded" message until `budget_duration` resets the spend or the budget is raised (`key/update`). `make compose-test` checks spend per modality and the refusal. Requests and tokens are logged per key either way.
 - The counters live in LiteLLM's memory (one worker, no Redis), so they restart from zero when LiteLLM restarts.
 
 Look at, change or revoke a key. Keys go in request bodies, not in URLs (the access log drops query strings, but shell history and proxies keep them):

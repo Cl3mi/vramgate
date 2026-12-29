@@ -37,9 +37,9 @@ curl -s http://127.0.0.1:4001/key/generate \
 
 Hand the key over through a channel fit for a password. Record its `key_alias`: the lookup above takes the key itself.
 
-- `rpm_limit` and `tpm_limit` count requests and tokens per minute. Keep `tpm_limit` at 4096 or more (LiteLLM's documentation says that below that it may add a `max_tokens` to the key's requests; not verified here).
+- `rpm_limit` and `tpm_limit` count requests and tokens per minute. LiteLLM reserves an estimate of each request against the window before forwarding it (without `max_tokens`, up to 1024 output tokens, at least a quarter of `tpm_limit`), so keep `tpm_limit` well above the largest request.
 - The counters live in LiteLLM's memory and restart from zero when LiteLLM restarts.
-- `max_budget` and `budget_duration` are accepted but have no effect: the local models cost 0 in LiteLLM's cost map, and `litellm-config` renders no prices.
+- `max_budget` is in the unit of the catalog's prices (`price` on each catalog entry, [README](../../README.md#the-catalog)); unpriced models cost 0. A key whose spend reached its budget gets `422` ("Budget has been exceeded") until `budget_duration` resets the spend or `key/update` raises the budget. LiteLLM writes spend to Postgres every 10 s, so `v2/key/info` lags by that much.
 
 **Change** models or limits, for example after [adding a model](add-a-model.md):
 
@@ -57,7 +57,7 @@ curl -s http://127.0.0.1:4001/key/delete -H "Authorization: Bearer $MASTER_KEY" 
 
 To replace a key without an outage, create the new one, switch the client over, then delete the old one. If the master key itself may have leaked, [rotate it](rotate-secrets.md#litellm-master-key); the virtual keys stay valid.
 
-`make compose-test` exercises `key/generate` and `v2/key/info`; `key/update` and `key/delete` are LiteLLM's documented API, used as the deploy README shows, but not run by the tests. Check their effect as below.
+`make compose-test` exercises `key/generate`, `v2/key/info`, `key/update` (raising a spent key's budget) and `key/delete` (the key gets `401` at once). Check their effect as below.
 
 ## Verify
 

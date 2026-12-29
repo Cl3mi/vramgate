@@ -216,6 +216,7 @@ Flags come before positional arguments; a flag after them is refused.
 
 - Caddy terminates TLS with the company's certificate (a self-signed certificate for `dev`), TLS 1.2+ only. It sets HSTS and security headers and strips hop-by-hop and spoofable headers (`X-Forwarded-*` are rewritten).
 - LiteLLM virtual keys authenticate services: one key per team or app, with budgets, RPM/TPM limits and model allow-lists.
+  - **As built (after M6).** Budgets are charged at per-model prices from the catalog (`price`: per million input and output tokens, per rerank query, per second of audio), which `litellm-config` renders into each model's `model_info` as plain decimals (LiteLLM reads its config with PyYAML, whose floats need a dot). An alias gets the highest price of its modality, as it gets the longest timeout, because a swap re-points it without a new LiteLLM config. The compose test checks the spend of one request per modality and the `422` once a budget is spent.
 - The LiteLLM master key and admin UI are **not reachable through Caddy**. Admins use an SSH tunnel.
 
 ### 6.2 mTLS between components

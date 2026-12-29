@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -142,6 +143,42 @@ func TestValidate(t *testing.T) {
 		{"negative memory_mib", func(c *Catalog) { c.Models[0].MemoryMiB = -1 }, "memory_mib must be positive"},
 		{"memory_mib too large", func(c *Catalog) { c.Models[0].MemoryMiB = maxMemoryMiB + 1 }, "memory_mib (1048577) must be at most 1048576"},
 		{"standby not below estimate", func(c *Catalog) { c.Models[0].Runtime, c.Models[0].StandbyMiB = "vllm", 1024 }, "standby_mib (1024) must be less than vram_estimate_mib (1024)"},
+		{"chat price", func(c *Catalog) { c.Models[0].Price = Price{InputPerMTok: 0.1, OutputPerMTok: 0.4} }, ""},
+		{"negative price", func(c *Catalog) { c.Models[0].Price.OutputPerMTok = -1 }, "price.output_per_mtok must be a finite number of at least 0"},
+		{"infinite price", func(c *Catalog) { c.Models[0].Price.InputPerMTok = math.Inf(1) }, "price.input_per_mtok must be a finite number of at least 0"},
+		{"NaN price", func(c *Catalog) { c.Models[0].Price.InputPerMTok = math.NaN() }, "price.input_per_mtok must be a finite number of at least 0"},
+		{"chat per query", func(c *Catalog) { c.Models[0].Price.PerQuery = 0.01 }, `price.per_query does not apply to modality "chat" (it has input_per_mtok, output_per_mtok)`},
+		{"embed price", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityEmbed
+			c.Models[0].Price.InputPerMTok = 0.02
+		}, ""},
+		{"embed output price", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityEmbed
+			c.Models[0].Price.OutputPerMTok = 0.02
+		}, `price.output_per_mtok does not apply to modality "embed" (it has input_per_mtok)`},
+		{"rerank price", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityRerank
+			c.Models[0].Price.PerQuery = 0.001
+		}, ""},
+		{"rerank token price", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "tei", ModalityRerank
+			c.Models[0].Price.InputPerMTok = 0.02
+		}, `price.input_per_mtok does not apply to modality "rerank" (it has per_query)`},
+		{"asr price", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "speaches", ModalityASR
+			c.Models[0].Source.Include = []string{"README.md"}
+			c.Models[0].Price.PerAudioSecond = 0.0001
+		}, ""},
+		{"asr token price", func(c *Catalog) {
+			c.Models[0].Runtime, c.Models[0].Modality = "speaches", ModalityASR
+			c.Models[0].Source.Include = []string{"README.md"}
+			c.Models[0].Price.OutputPerMTok = 1
+		}, `price.output_per_mtok does not apply to modality "asr" (it has per_audio_second)`},
+		{"ocr per audio second", func(c *Catalog) {
+			c.Models[0].Modality = ModalityOCR
+			c.Models[0].Source.Include = []string{"m.gguf", "mmproj-m-f16.gguf"}
+			c.Models[0].Price.PerAudioSecond = 1
+		}, `price.per_audio_second does not apply to modality "ocr"`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -168,6 +205,19 @@ func TestParseMemoryMiB(t *testing.T) {
 	}
 	if m, _ := c.Get("qwen-chat"); m.MemoryMiB != 40960 {
 		t.Errorf("MemoryMiB = %d, want 40960", m.MemoryMiB)
+	}
+}
+
+func TestParsePrice(t *testing.T) {
+	c, err := Parse([]byte(validYAML + "    price: {input_per_mtok: 0.15, output_per_mtok: 0.6}\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if m, _ := c.Get("qwen-chat"); m.Price != (Price{InputPerMTok: 0.15, OutputPerMTok: 0.6}) {
+		t.Errorf("Price = %+v", m.Price)
+	}
+	if _, err := Parse([]byte(validYAML + "    price: {per_token: 1}\n")); err == nil || !strings.Contains(err.Error(), "per_token") {
+		t.Errorf("unknown price field: err = %v", err)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -237,6 +238,105 @@ func TestLiteLLMConfigShippedFilesAreCurrent(t *testing.T) {
 			t.Errorf("deploy/compose/litellm/%s.yaml is stale; re-render it with:\n"+
 				"  go run ./cmd/vramgate litellm-config --catalog catalog/%[1]s.yaml > deploy/compose/litellm/%[1]s.yaml", name)
 		}
+	}
+}
+
+// pricedCatalog prices two chat models differently, leaves the OCR model
+// free, and prices one model of each other modality.
+const pricedCatalog = `
+version: 1
+aliases:
+  chat: chat-b
+  ocr: ocr-a
+  asr: whisper
+models:
+  - id: chat-b
+    modality: chat
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-b, revision: 0000000000000000000000000000000000000000, include: [b.gguf]}
+    vram_estimate_mib: 1024
+    price: {input_per_mtok: 0.15, output_per_mtok: 0.6}
+  - id: chat-c
+    modality: chat
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/chat-c, revision: 0000000000000000000000000000000000000000, include: [c.gguf]}
+    vram_estimate_mib: 1024
+    price: {input_per_mtok: 1, output_per_mtok: 0.5}
+  - id: ocr-a
+    modality: ocr
+    runtime: llamacpp
+    image: example.org/llama@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/ocr-a, revision: 0000000000000000000000000000000000000000, include: [a.gguf, mmproj-a.gguf]}
+    vram_estimate_mib: 1024
+  - id: embed-a
+    modality: embed
+    runtime: tei
+    image: example.org/tei@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/embed-a, revision: 0000000000000000000000000000000000000000}
+    vram_estimate_mib: 512
+    price: {input_per_mtok: 0.02}
+  - id: rerank-a
+    modality: rerank
+    runtime: tei
+    image: example.org/tei@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/rerank-a, revision: 0000000000000000000000000000000000000000}
+    vram_estimate_mib: 512
+    price: {per_query: 0.001}
+  - id: whisper
+    modality: asr
+    runtime: speaches
+    image: example.org/speaches@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    source: {repo: org/whisper, revision: 0000000000000000000000000000000000000000, include: [README.md, model.bin]}
+    vram_estimate_mib: 512
+    price: {per_audio_second: 0.0001}
+`
+
+func TestLiteLLMConfigPrices(t *testing.T) {
+	out, err := renderLiteLLM(t, pricedCatalog)
+	if err != nil {
+		t.Fatalf("litellm-config: %v", err)
+	}
+	var cfg struct {
+		ModelList []struct {
+			ModelName string         `yaml:"model_name"`
+			ModelInfo map[string]any `yaml:"model_info"`
+		} `yaml:"model_list"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]any{
+		// An alias may be swapped to any model of its modality without a
+		// new config, so it costs the most of any of them, per field.
+		"chat":     {"mode": "chat", "input_cost_per_token": 0.000001, "output_cost_per_token": 0.0000006},
+		"chat-b":   {"mode": "chat", "input_cost_per_token": 0.00000015, "output_cost_per_token": 0.0000006},
+		"chat-c":   {"mode": "chat", "input_cost_per_token": 0.000001, "output_cost_per_token": 0.0000005},
+		"ocr":      {"mode": "chat"},
+		"ocr-a":    {"mode": "chat"},
+		"embed-a":  {"mode": "embedding", "input_cost_per_token": 0.00000002},
+		"rerank-a": {"mode": "rerank", "input_cost_per_query": 0.001},
+		"asr":      {"mode": "audio_transcription", "input_cost_per_second": 0.0001},
+		"whisper":  {"mode": "audio_transcription", "input_cost_per_second": 0.0001},
+	}
+	for _, e := range cfg.ModelList {
+		if w := want[e.ModelName]; !maps.Equal(e.ModelInfo, w) {
+			t.Errorf("%s: model_info %v, want %v", e.ModelName, e.ModelInfo, w)
+		}
+	}
+	if len(cfg.ModelList) != len(want) {
+		t.Errorf("%d models rendered, want %d", len(cfg.ModelList), len(want))
+	}
+	// LiteLLM reads its config with PyYAML, which takes 1.5e-07 for a
+	// string (YAML 1.1 floats need a dot): prices are plain decimals.
+	for _, line := range []string{"input_cost_per_token: 0.00000015", "output_cost_per_token: 0.0000006", "input_cost_per_token: 0.00000002"} {
+		if !strings.Contains(out, line) {
+			t.Errorf("output lacks %q:\n%s", line, out)
+		}
+	}
+	if strings.Contains(out, "e-0") {
+		t.Errorf("output has a float in exponent form:\n%s", out)
 	}
 }
 

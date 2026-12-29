@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"regexp"
@@ -85,6 +86,45 @@ type Model struct {
 	// default (16 GiB). A vLLM model with standby_mib needs room for its
 	// weights, which sleep mode copies to CPU memory.
 	MemoryMiB int `yaml:"memory_mib"`
+	// Price is what LiteLLM charges a virtual key per request, in the
+	// currency of the keys' max_budget. Unset fields cost nothing.
+	Price Price `yaml:"price"`
+}
+
+// Price holds a model's prices. Which fields apply depends on the modality
+// (priceFields); LiteLLM measures each.
+type Price struct {
+	// InputPerMTok is per million input tokens (chat, ocr, embed).
+	InputPerMTok float64 `yaml:"input_per_mtok"`
+	// OutputPerMTok is per million output tokens (chat, ocr).
+	OutputPerMTok float64 `yaml:"output_per_mtok"`
+	// PerQuery is per rerank request, whatever the number of documents.
+	PerQuery float64 `yaml:"per_query"`
+	// PerAudioSecond is per second of uploaded audio (asr).
+	PerAudioSecond float64 `yaml:"per_audio_second"`
+}
+
+// priceFields lists the price fields that apply to each modality, in the
+// order of Price.
+var priceFields = map[Modality][]string{
+	ModalityChat:   {"input_per_mtok", "output_per_mtok"},
+	ModalityOCR:    {"input_per_mtok", "output_per_mtok"},
+	ModalityEmbed:  {"input_per_mtok"},
+	ModalityRerank: {"per_query"},
+	ModalityASR:    {"per_audio_second"},
+}
+
+type priceField struct {
+	name  string
+	value float64
+}
+
+// fields returns the price's fields by their catalog names.
+func (p Price) fields() []priceField {
+	return []priceField{
+		{"input_per_mtok", p.InputPerMTok}, {"output_per_mtok", p.OutputPerMTok},
+		{"per_query", p.PerQuery}, {"per_audio_second", p.PerAudioSecond},
+	}
 }
 
 // Source pins the model weights to a Hugging Face Hub commit.
@@ -212,6 +252,14 @@ func (c *Catalog) Validate() error {
 			bad("memory_mib must be positive")
 		case m.MemoryMiB > maxMemoryMiB:
 			bad("memory_mib (%d) must be at most %d", m.MemoryMiB, maxMemoryMiB)
+		}
+		for _, f := range m.Price.fields() {
+			switch {
+			case math.IsNaN(f.value) || math.IsInf(f.value, 0) || f.value < 0:
+				bad("price.%s must be a finite number of at least 0", f.name)
+			case f.value != 0 && !slices.Contains(priceFields[m.Modality], f.name):
+				bad("price.%s does not apply to modality %q (it has %s)", f.name, m.Modality, strings.Join(priceFields[m.Modality], ", "))
+			}
 		}
 		if !digestPattern.MatchString(m.Image) {
 			bad("image must be pinned by digest (…@sha256:<64 hex>), got %q", m.Image)

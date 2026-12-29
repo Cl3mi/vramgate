@@ -323,6 +323,60 @@ done
 # Two windows at most (a minute boundary): one of them sees three requests.
 [ "${codes[0]}" = 200 ] && [ "${codes[1]}" = 200 ] && [[ " ${codes[*]:2} " == *" 429 "* ]] || fail "rpm_limit 2: statuses ${codes[*]}"
 
+# wav SECONDS: a silent 16 kHz mono 16-bit PCM WAV file on stdout.
+wav() {
+  local data=$(($1 * 32000))
+  le32() { printf '%08x' "$1" | sed -E 's/(..)(..)(..)(..)/\\x\4\\x\3\\x\2\\x\1/'; }
+  # shellcheck disable=SC2059 # the escapes are the format
+  printf "RIFF$(le32 $((36 + data)))WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00$(le32 16000)$(le32 32000)\x02\x00\x10\x00data$(le32 "$data")"
+  head -c "$data" /dev/zero
+}
+# key_info KEY: the key's row from the admin API into $TMP/keyinfo.
+key_info() {
+  curl -fsS --max-time 30 -o "$TMP/keyinfo" "$ADMIN/v2/key/info" -H "Authorization: Bearer $MASTER" \
+    -H 'Content-Type: application/json' -d "$(jq -nc --arg k "$1" '{keys: [$k]}')"
+}
+# admin_post PATH JSON: a call to the admin API; prints the status code.
+admin_post() {
+  curl -sS --max-time 30 -o "$TMP/body" -w '%{http_code}' "$ADMIN$1" -H "Authorization: Bearer $MASTER" \
+    -H 'Content-Type: application/json' -d "$2"
+}
+
+check "prices: a key's spend is the catalog's prices times what each request used"
+KEY_SPEND=$(key '["chat","embed","rerank","asr"]')
+expect 200 "$(edge POST /v1/chat/completions "$KEY_SPEND" -H 'Content-Type: application/json' -d "$(chat_body chat)")" "priced chat"
+expect 200 "$(edge POST /v1/embeddings "$KEY_SPEND" -H 'Content-Type: application/json' -d "{\"model\":\"embed\",\"input\":\"$PROMPT\"}")" "priced embeddings"
+expect 200 "$(edge POST /v1/rerank "$KEY_SPEND" -H 'Content-Type: application/json' -d '{"model":"rerank","query":"q","documents":["a","b"]}')" "priced rerank"
+wav 1 >"$TMP/second.wav"
+expect 200 "$(edge POST /v1/audio/transcriptions "$KEY_SPEND" -F "file=@$TMP/second.wav;type=audio/wav" -F model=asr)" "priced transcription"
+# 0.002 + 0.001 + 0.003 + 1 s × 0.004 (test/compose/catalog.yaml). LiteLLM
+# writes spend to the database in batches (every 10 s).
+spend=
+for _ in $(seq 1 60); do
+  key_info "$KEY_SPEND"
+  spend=$(jq -r '.info[0].spend' "$TMP/keyinfo")
+  jq -e '(.info[0].spend - 0.010) | fabs < 1e-9' "$TMP/keyinfo" >/dev/null && break
+  sleep 1
+done
+jq -e '(.info[0].spend - 0.010) | fabs < 1e-9' "$TMP/keyinfo" >/dev/null || fail "spend of one priced request per modality: $spend, want 0.010"
+
+check "max_budget: a key is refused once its spend reaches the budget, key/update and key/delete take effect"
+# A chat completion costs 0.002: the first two start under 0.003.
+KEY_BUDGET=$(key '["chat"]' '{"max_budget":0.003}')
+codes=()
+for _ in $(seq 1 10); do
+  codes+=("$(edge POST /v1/chat/completions "$KEY_BUDGET" -H 'Content-Type: application/json' -d "$(chat_body chat)")")
+  [ "${codes[-1]}" = 200 ] || break
+  sleep 0.5
+done
+[ "${codes[0]}" = 200 ] && [ "${codes[1]}" = 200 ] && [ "${codes[-1]}" = 422 ] && [ "${#codes[@]}" -le 4 ] ||
+  fail "max_budget 0.003: statuses ${codes[*]}; body: $(head -c 300 "$TMP/body")"
+jq -e '.error.message | test("budget"; "i")' "$TMP/body" >/dev/null || fail "budget refusal: $(head -c 300 "$TMP/body")"
+expect 200 "$(admin_post /key/update "$(jq -nc --arg k "$KEY_BUDGET" '{key: $k, max_budget: 1}')")" "key/update"
+expect 200 "$(edge POST /v1/chat/completions "$KEY_BUDGET" -H 'Content-Type: application/json' -d "$(chat_body chat)")" "chat after the budget was raised"
+expect 200 "$(admin_post /key/delete "$(jq -nc --arg k "$KEY_BUDGET" '{keys: [$k]}')")" "key/delete"
+expect 401 "$(edge POST /v1/chat/completions "$KEY_BUDGET" -H 'Content-Type: application/json' -d "$(chat_body chat)")" "chat with a deleted key"
+
 check "edge allowlist: other paths and methods are Caddy's JSON 404"
 # The raw path is forwarded as sent (--path-as-is): dot segments, encoded
 # dots, other case and empty segments would reach LiteLLM's catch-all

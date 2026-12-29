@@ -77,9 +77,13 @@ func TestChat(t *testing.T) {
 	defer resp.Body.Close()
 	var got struct {
 		Model string `json:"model"`
+		Usage usage  `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || got.Model != "m1" {
 		t.Fatalf("model = %q, err = %v", got.Model, err)
+	}
+	if want := (usage{PromptTokens: 10, CompletionTokens: 1, TotalTokens: 11}); got.Usage != want {
+		t.Errorf("usage = %+v, want %+v", got.Usage, want)
 	}
 }
 
@@ -153,12 +157,16 @@ func TestEmbeddings(t *testing.T) {
 		Data  []struct {
 			Embedding []float64 `json:"embedding"`
 		} `json:"data"`
+		Usage usage `json:"usage"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
 	if resp.StatusCode != http.StatusOK || got.Model != "m1" || len(got.Data) != 1 || len(got.Data[0].Embedding) != 3 {
 		t.Fatalf("status %d, response %+v", resp.StatusCode, got)
+	}
+	if want := (usage{PromptTokens: 4, TotalTokens: 4}); got.Usage != want {
+		t.Errorf("usage = %+v, want %+v", got.Usage, want)
 	}
 }
 
