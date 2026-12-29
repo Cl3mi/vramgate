@@ -575,6 +575,7 @@ make e2e-prod-gpu-dryrun # the same script with fake vLLM runtimes, on any NVIDI
 | **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ✅ |
 | **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ✅ |
 | **M6 Production polish** | Metrics, Prometheus, Grafana and alert rules, `doctor`, `models gc`, the runtime container-policy and egress-block tests, signed releases (SBOM, cosign, SLSA), threat model, runbooks, ADRs | ✅ |
+| **After M6** | Catalog prices for LiteLLM budgets, Alertmanager with a webhook receiver and a watchdog, Caddy and LiteLLM following a restarted sidecar, the prod acceptance test (`make e2e-prod-gpu`, dry-run on the dev GPU), a snapshot of the release chain on every change to it, a real Hugging Face pull through the `pull` service in CI | ✅ |
 
 ## Documentation
 
