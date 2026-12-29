@@ -498,7 +498,9 @@ compose --profile tools create pull >/dev/null 2>&1 || fail "could not create th
 got=$(docker run --rm --network "vramgate-test-$RUN_ID-egress" --user 65534:65534 --read-only --cap-drop ALL \
   --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c "$egress" | xargs)
 compose --profile tools rm -f pull >/dev/null 2>&1 || true
+ONLINE_HOST=
 if [ "$got" = "tcp dns" ]; then
+  ONLINE_HOST=1
   echo "positive control: the probe on the egress network reaches 1.1.1.1:443 and resolves huggingface.co"
 elif [ -n "${CI:-}" ] || [ "${ONLINE:-}" = 1 ]; then
   # CI runners and ONLINE=1 hosts have internet access: without it the
@@ -526,6 +528,32 @@ done
 # The positive control: the probe reaches a runtime from vramgate's netns.
 runtime_url=$(docker inspect -f '{{slice .Name 1}}:{{index .Config.Labels "vramgate.port"}}' "$RUNTIME_CID")
 probe "$VRAMGATE_CID" "wget -q -T 5 -O /dev/null http://$runtime_url/health" || fail "probe could not reach the runtime $runtime_url"
+
+check "pull: the pull service downloads and verifies a model from Hugging Face (with internet access only)"
+# A real hub repo of half a megabyte, pinned: config.json is checked by its
+# git blob id, model.safetensors (LFS) by its SHA-256.
+if [ -n "$ONLINE_HOST" ]; then
+  cat >"$TMP/pull-catalog.yaml" <<EOF
+version: 1
+models:
+  - id: tiny-random-bert
+    modality: embed
+    runtime: tei
+    image: ${FAKE%:*}@$digest
+    source:
+      repo: hf-internal-testing/tiny-random-bert-safetensors
+      revision: bd292ab7ea2501a25911efc4bbc2408792a6152d
+      include: [config.json, model.safetensors]
+    vram_estimate_mib: 256
+EOF
+  VRAMGATE_CATALOG=$TMP/pull-catalog.yaml compose --profile tools run --rm -q pull --all >"$TMP/pull.log" 2>&1 ||
+    fail "pull from Hugging Face: $(tail -c 600 "$TMP/pull.log")"
+  entry=$VRAMGATE_DATA/models/tiny-random-bert@bd292ab7ea2501a25911efc4bbc2408792a6152d
+  [ -s "$entry/manifest.json" ] && [ -s "$entry/model.safetensors" ] || fail "no verified store entry at $entry: $(ls -la "$entry" 2>&1)"
+  echo "pulled and verified hf-internal-testing/tiny-random-bert-safetensors through the egress network"
+else
+  echo "NOTE: this host has no internet access, so the pull from Hugging Face is skipped"
+fi
 
 check "socket proxy: the allowed calls pass, exec and info are refused"
 probe "$VRAMGATE_CID" 'wget -q -T 5 -O /dev/null http://docker-proxy:2375/v1.45/containers/json' || fail "GET /containers/json refused"
