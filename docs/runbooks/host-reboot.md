@@ -9,7 +9,7 @@
 - Runtime containers have no restart policy, so they are stopped after the reboot. At its start the orchestrator removes them (`removing leftover runtime`, reason `not running`). Pinned models load again, one at a time; on-demand models load at their first request. Adoption, which keeps runtimes across an orchestrator restart, has nothing to adopt after a reboot.
 - `state.json` restores the modes, the swapped aliases and the learned VRAM.
 - The orchestrator issues every leaf at its start. If the host was down longer than the leaves' remaining life, the sidecars start with expired leaves and their `/healthz` fails until the new ones arrive (within 10 seconds of the orchestrator's start).
-- Whether Docker starts Caddy and LiteLLM after their sidecars, so that they join the sidecars' current network namespaces, is not checked here. `docker compose up -d --wait` repairs either case.
+- Whatever order Docker starts them in, Caddy or LiteLLM left in a namespace its sidecar no longer owns is stopped by its entrypoint (`follow-sidecar.sh`) once three checks 10 s apart find nothing on the sidecar's port, and the restart policy starts it in the sidecar's namespace. `docker compose up -d --wait` repairs it at once.
 
 ## Diagnose
 

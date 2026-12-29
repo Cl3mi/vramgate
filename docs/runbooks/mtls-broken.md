@@ -69,11 +69,12 @@ The issuer retries every minute, so no restart is needed once the cause is gone.
 
 **`doctor`: a leaf `does not chain`.** A leaf from an earlier CA, for example after a new `ca init`. `docker compose restart vramgate` issues new ones from the current CA.
 
-**A sidecar is healthy but its component is `unhealthy`, and the edge answers `502`.** The sidecar was restarted outside Compose (its own crash), and Caddy or LiteLLM stayed in the old network namespace without networks. Recreate it:
+**A sidecar is healthy but its component is `unhealthy`, and the edge answers `502`.** The sidecar was restarted outside Compose (its own crash), and Caddy or LiteLLM stayed in the old network namespace without networks. Its entrypoint, `follow-sidecar.sh`, stops it within about 30 seconds (`docker compose logs caddy litellm | grep follow-sidecar`), and the restart policy starts it in the sidecar's new namespace; LiteLLM then needs up to two minutes to be healthy. If it stays `unhealthy` longer, or the sidecar keeps restarting (`docker compose ps` shows its uptime), recreate both and read the sidecar's log:
 
 ```bash
 # deploy/compose/
 docker compose up -d --wait
+docker compose logs --since 10m caddy-sidecar litellm-sidecar
 ```
 
 **The clock is off** (`doctor` `clock` warns over a minute, fails beyond the 5-minute backdate). Synchronise it (`timedatectl set-ntp true`, or chrony). Leaves issued while the clock was wrong may be refused by peers until they are renewed: `docker compose restart vramgate` once the clock is right.

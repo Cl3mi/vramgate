@@ -13,7 +13,10 @@
 # mTLS for each of the two. The sidecar owns the network namespace (it joins
 # the networks; the edge one publishes the ports) and Caddy or LiteLLM runs
 # in it (network_mode), speaking plain HTTP on loopback only: a crash or
-# restart of Caddy or LiteLLM rejoins the sidecar's namespace.
+# restart of Caddy or LiteLLM rejoins the sidecar's namespace. A sidecar
+# restarted on its own gets a new namespace; follow-sidecar.sh, their
+# entrypoint, then stops Caddy or LiteLLM, and the restart policy starts it
+# again in the new one.
 #
 # Prometheus scrapes the orchestrator's /metrics over mTLS as the identity
 # prometheus and evaluates the alert rules; Grafana shows its dashboard
@@ -48,6 +51,10 @@ services:
     pids_limit: 100
     mem_limit: 256m
     tmpfs: [/tmp]
+    # Caddy stops once its sidecar's namespace is gone (follow-sidecar.sh),
+    # and the restart policy starts it in the new one.
+    entrypoint: ["/bin/sh", "/etc/vramgate/follow-sidecar.sh"]
+    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
     environment:
       XDG_DATA_HOME: /tmp/data
       XDG_CONFIG_HOME: /tmp/config
@@ -55,13 +62,15 @@ services:
       # control network reaches :8443 or :4001.
       VRAMGATE_EDGE_IP: ${VRAMGATE_EDGE_IP:-10.231.88.10}
     volumes:
+      - {type: bind, source: ./follow-sidecar.sh, target: /etc/vramgate/follow-sidecar.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ./caddy/Caddyfile, target: /etc/caddy/Caddyfile, read_only: true, bind: {create_host_path: false}}
       # Single files: the TLS directory itself is 0700 on the host.
       - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/cert.pem", target: /certs/cert.pem, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${VRAMGATE_TLS_DIR:-./tls}/key.pem", target: /certs/key.pem, read_only: true, bind: {create_host_path: false}}
     # Its sidecar's health listener, reached in this namespace, and its own
     # edge listener: after a sidecar restarted alone, Caddy is left in the
-    # old namespace without networks and shows unhealthy.
+    # old namespace without networks and shows unhealthy until
+    # follow-sidecar.sh has stopped it (about 30 s).
     healthcheck:
       test: ["CMD-SHELL", "wget -q -T 3 -O /dev/null http://127.0.0.1:9901/healthz && nc -z -w 3 \"$$VRAMGATE_EDGE_IP\" 8443"]
       interval: 10s
@@ -143,8 +152,10 @@ services:
     # Starlette spools uploads here: at least twice Caddy's 26 MB limit.
     tmpfs: ["/tmp:size=256m"]
     # LiteLLM reads its secrets only from the environment; the shim exports
-    # them from the secret files.
-    entrypoint: ["/bin/sh", "/etc/litellm/entrypoint.sh"]
+    # them from the secret files. follow-sidecar.sh stops LiteLLM once its
+    # sidecar's namespace is gone, for the restart policy to start it in
+    # the new one.
+    entrypoint: ["/bin/sh", "/etc/vramgate/follow-sidecar.sh", "/bin/sh", "/etc/litellm/entrypoint.sh"]
     # One worker: rate-limit counters are kept in memory per process.
     # Loopback only: the control network reaches LiteLLM through the mTLS
     # listener of its sidecar (:4443).
@@ -156,6 +167,7 @@ services:
       NO_REDOC: "True"
       DISABLE_ADMIN_UI: "True"
     volumes:
+      - {type: bind, source: ./follow-sidecar.sh, target: /etc/vramgate/follow-sidecar.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ./litellm/entrypoint.sh, target: /etc/litellm/entrypoint.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LITELLM_CONFIG:-./litellm/prod.yaml}", target: /etc/litellm/config.yaml, read_only: true, bind: {create_host_path: false}}
     secrets: [litellm_master_key, postgres_password]

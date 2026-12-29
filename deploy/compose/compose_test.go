@@ -567,8 +567,11 @@ var wantMounts = map[string]map[string]bool{
 
 // wantEntrypoints are the only entrypoints; the orchestrator and the
 // sidecars run the image's, so their flags are all in command.
+// Caddy and LiteLLM start under follow-sidecar.sh, which stops them when
+// their sidecar's namespace is gone.
 var wantEntrypoints = map[string][]string{
-	"litellm": {"/bin/sh", "/etc/litellm/entrypoint.sh"},
+	"caddy":   {"/bin/sh", "/etc/vramgate/follow-sidecar.sh"},
+	"litellm": {"/bin/sh", "/etc/vramgate/follow-sidecar.sh", "/bin/sh", "/etc/litellm/entrypoint.sh"},
 	"pull":    {"/vramgate", "models", "pull", "--catalog=/etc/vramgate/catalog.yaml", "--store=" + dataDir + "/models"},
 	"ca":      {"/vramgate", "ca"},
 }
@@ -603,6 +606,8 @@ var wantVolumes = map[string][]string{
 // wantCommands are commands pinned whole. Prometheus: no lifecycle or admin
 // API, no remote-write or OTLP receiver, retention in prometheus.yml.
 var wantCommands = map[string][]string{
+	// The image's command, which the entrypoint above replaces.
+	"caddy": {"caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"},
 	"prometheus": {
 		"--config.file=/etc/prometheus/prometheus.yml",
 		"--storage.tsdb.path=/prometheus",

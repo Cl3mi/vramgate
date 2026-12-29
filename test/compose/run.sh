@@ -828,6 +828,36 @@ for svc in litellm caddy; do
 done
 [ "$(started caddy-sidecar) $(started litellm-sidecar)" = "$sidecars_before" ] || fail "a sidecar was restarted"
 
+check "restarts: a sidecar restarted alone takes its component along (follow-sidecar.sh)"
+# A restarted sidecar has a new network namespace; Caddy or LiteLLM is left
+# in the old one until follow-sidecar.sh stops it (three missed checks, 10 s
+# apart) and the restart policy starts it in the new one.
+for svc in litellm caddy; do
+  component_before=$(started "$svc")
+  t0=$(date +%s)
+  docker restart -t 5 "$(compose ps -q "$svc-sidecar")" >/dev/null
+  code=
+  while [ "$(date +%s)" -lt $((t0 + 240)) ]; do
+    # The test publishes on ephemeral ports, which a restarted caddy
+    # sidecar gets anew (a deployment's are fixed).
+    if [ "$svc" = caddy ]; then
+      EDGE=https://localhost:$(compose port caddy-sidecar 8443 | sed 's/.*://')
+      ADMIN=http://$(compose port caddy-sidecar 4001)
+      GRAFANA=http://$(compose port caddy-sidecar 13000)
+    fi
+    code=$(edge GET /v1/models "$KEY" --max-time 5 2>/dev/null) && [ "$code" = 200 ] && break
+    sleep 2
+  done
+  [ "$code" = 200 ] || fail "the edge did not answer 200 within 240 s of restarting $svc-sidecar (last status $code)"
+  [ "$(started "$svc")" != "$component_before" ] || fail "$svc was not restarted after its sidecar"
+  # Into a file first: grep -q stops at the match, and with pipefail the
+  # SIGPIPE of compose logs would fail the check.
+  compose logs "$svc" >"$TMP/$svc.log" 2>&1
+  grep -q "follow-sidecar: nothing has listened on 127.0.0.1:9901 for 3 checks" "$TMP/$svc.log" ||
+    fail "$svc's log lacks follow-sidecar's message (restarts: $(docker inspect -f '{{.RestartCount}}' "$(compose ps -q "$svc")"))"
+  echo "$svc-sidecar restarted: $svc followed, the edge answers again after $(($(date +%s) - t0)) s"
+done
+
 check "metrics: Prometheus scrapes on after its first leaf expired, on new connections, without a restart (design §13)"
 # Prometheus reads its certificate files on every scrape and opens a new
 # connection once they changed; the server checks the certificate at the
