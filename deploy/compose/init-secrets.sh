@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Creates the secrets of the compose stack: the LiteLLM master key, the
-# Postgres password, the CA passphrase (the intermediate key, given to the
+# Creates the secrets of the compose stack: the LiteLLM master key and salt
+# key, the Postgres password, the CA passphrase (the intermediate key, given to the
 # orchestrator), the root CA passphrase (the root key, given only to the
 # ca tool) and Grafana's admin password, one file each in DIR (default:
 # secrets/ next to this script), and an empty alertmanager_webhook_url for
@@ -48,6 +48,8 @@ write() {
 # LiteLLM requires the master key to start with sk-. Hex keeps both values
 # safe inside the database URL.
 write litellm_master_key "sk-$(openssl rand -hex 32)"
+# Fixed once LiteLLM has started with it: it encrypts stored credentials.
+write litellm_salt_key "sk-$(openssl rand -hex 32)"
 write postgres_password "$(openssl rand -hex 32)"
 if [ -e "$dir/ca_passphrase" ] && [ ! -e "$dir/ca_root_passphrase" ]; then
   echo "skipped $dir/ca_root_passphrase (the CA exists; its root passphrase belongs off this machine)"

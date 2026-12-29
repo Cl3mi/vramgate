@@ -564,7 +564,7 @@ var wantWiring = map[string]wiring{
 
 // wantSecrets are the secrets of each service; the others get none.
 var wantSecrets = map[string][]string{
-	"litellm":  {"litellm_master_key", "postgres_password"},
+	"litellm":  {"litellm_master_key", "litellm_salt_key", "postgres_password"},
 	"postgres": {"postgres_password"},
 	"vramgate": {"ca_passphrase"},
 	"ca":       {"ca_passphrase", "ca_root_passphrase"},

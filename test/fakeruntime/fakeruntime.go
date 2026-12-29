@@ -1,6 +1,7 @@
 // Package fakeruntime is an OpenAI-compatible stand-in for an inference
 // server, for tests without a GPU. It reports healthy after a configurable
-// load delay, answers chat completions (optionally streamed), completions, embeddings,
+// load delay, answers chat completions (optionally streamed, with a tool call
+// when the request offers tools), completions, embeddings,
 // TEI's /rerank and multipart transcriptions, sleeps and wakes like vLLM in
 // sleep mode, and can be told never to become ready.
 package fakeruntime
@@ -115,6 +116,11 @@ func New(c Config) http.Handler {
 		var req struct {
 			Model  string `json:"model"`
 			Stream bool   `json:"stream"`
+			Tools  []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)
@@ -127,6 +133,10 @@ func New(c Config) http.Handler {
 				"object": "error", "type": "NotFoundError", "code": http.StatusNotFound,
 				"message": fmt.Sprintf("The model `%s` does not exist.", req.Model),
 			})
+			return
+		}
+		if len(req.Tools) > 0 {
+			toolCall(w, r, c, req.Tools[0].Function.Name, req.Stream)
 			return
 		}
 		if !req.Stream {
@@ -174,6 +184,55 @@ func New(c Config) http.Handler {
 	mux.HandleFunc("POST /rerank", awake(rerank))
 	mux.HandleFunc("POST /v1/audio/transcriptions", awake(transcribe))
 	return mux
+}
+
+// toolArguments are the fake's arguments for any tool.
+const toolArguments = `{"city":"Vienna"}`
+
+// toolCall answers a chat completion that offers tools by calling the first
+// one with toolArguments, as llama.cpp (--jinja) and vLLM (a tool-call
+// parser) do: no content, finish_reason tool_calls. Streamed, the name
+// comes first and the arguments in two pieces.
+func toolCall(w http.ResponseWriter, r *http.Request, c Config, name string, stream bool) {
+	const id = "call_fake0"
+	if !stream {
+		writeJSON(w, map[string]any{
+			"object": "chat.completion", "model": c.Name,
+			"choices": []any{map[string]any{"index": 0, "finish_reason": "tool_calls", "message": map[string]any{
+				"role": "assistant", "content": nil,
+				"tool_calls": []any{map[string]any{"id": id, "type": "function", "function": map[string]string{"name": name, "arguments": toolArguments}}},
+			}}},
+			"usage": completionUsage,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	flusher, _ := w.(http.Flusher)
+	half := len(toolArguments) / 2
+	deltas := []map[string]any{
+		{"index": 0, "id": id, "type": "function", "function": map[string]string{"name": name, "arguments": ""}},
+		{"index": 0, "function": map[string]string{"arguments": toolArguments[:half]}},
+		{"index": 0, "function": map[string]string{"arguments": toolArguments[half:]}},
+	}
+	for i, d := range deltas {
+		choice := map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{d}}}
+		if i == 0 {
+			choice["delta"].(map[string]any)["role"] = "assistant"
+		}
+		chunk, _ := json.Marshal(map[string]any{"object": "chat.completion.chunk", "model": c.Name, "choices": []any{choice}})
+		fmt.Fprintf(w, "data: %s\n\n", chunk)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-time.After(c.TokenDelay):
+		case <-r.Context().Done():
+			return
+		}
+	}
+	last, _ := json.Marshal(map[string]any{"object": "chat.completion.chunk", "model": c.Name,
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}}})
+	fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", last)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

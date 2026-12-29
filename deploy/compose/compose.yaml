@@ -63,6 +63,10 @@ services:
       # The sites bind only the edge address (Caddyfile), so nothing on the
       # control network reaches :8443 or :4001.
       VRAMGATE_EDGE_IP: ${VRAMGATE_EDGE_IP:-10.231.88.10}
+      # The source addresses (CIDRs, separated by spaces) that may use the
+      # API on :8443; others get 403. Clients connecting through the host's
+      # loopback appear as the edge network's gateway.
+      VRAMGATE_ALLOWED_CLIENTS: ${VRAMGATE_ALLOWED_CLIENTS:-0.0.0.0/0 ::/0}
     volumes:
       - {type: bind, source: ./follow-sidecar.sh, target: /etc/vramgate/follow-sidecar.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ./caddy/Caddyfile, target: /etc/caddy/Caddyfile, read_only: true, bind: {create_host_path: false}}
@@ -172,7 +176,7 @@ services:
       - {type: bind, source: ./follow-sidecar.sh, target: /etc/vramgate/follow-sidecar.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: ./litellm/entrypoint.sh, target: /etc/litellm/entrypoint.sh, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${LITELLM_CONFIG:-./litellm/prod.yaml}", target: /etc/litellm/config.yaml, read_only: true, bind: {create_host_path: false}}
-    secrets: [litellm_master_key, postgres_password]
+    secrets: [litellm_master_key, litellm_salt_key, postgres_password]
     healthcheck:
       # LiteLLM itself, and its sidecar's health listener in this namespace
       # (unreachable once a sidecar restarted alone left LiteLLM behind).
@@ -595,6 +599,9 @@ networks:
 secrets:
   litellm_master_key:
     file: ${VRAMGATE_SECRETS:-./secrets}/litellm_master_key
+  # Never changes after LiteLLM's first start with it (rotate-secrets.md).
+  litellm_salt_key:
+    file: ${VRAMGATE_SECRETS:-./secrets}/litellm_salt_key
   postgres_password:
     file: ${VRAMGATE_SECRETS:-./secrets}/postgres_password
   ca_passphrase:

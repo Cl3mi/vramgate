@@ -339,6 +339,29 @@ check "GET /v1/models lists only the key's models"
 expect 200 "$(edge GET /v1/models "$KEY")" models
 [ "$(jq -c '[.data[].id] | sort' "$TMP/body")" = '["asr","chat","embed","rerank"]' ] || fail "models: $(cat "$TMP/body")"
 
+check "tool calls: tools reach the runtime, tool_calls come back (also streamed)"
+tools='[{"type":"function","function":{"name":"get_weather","description":"Weather of a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]'
+tool_body() { jq -nc --argjson t "$tools" --argjson s "$1" '{model: "chat", stream: $s, tools: $t, messages: [{role: "user", content: "Weather in Vienna?"}]}'; }
+expect 200 "$(edge POST /v1/chat/completions "$KEY" -H 'Content-Type: application/json' -d "$(tool_body false)")" "tool call"
+jq -e '.choices[0].finish_reason == "tool_calls" and .choices[0].message.tool_calls[0].function.name == "get_weather"
+  and (.choices[0].message.tool_calls[0].function.arguments | fromjson | .city == "Vienna")' "$TMP/body" >/dev/null ||
+  fail "tool call: $(head -c 400 "$TMP/body")"
+expect 200 "$(edge POST /v1/chat/completions "$KEY" -N -H 'Content-Type: application/json' -d "$(tool_body true)")" "streamed tool call"
+sed -n 's/^data: {/{/p' "$TMP/body" | jq -s -e '([.[].choices[0].delta.tool_calls[]?.function.name // empty] | join("")) == "get_weather"
+  and ([.[].choices[0].delta.tool_calls[]?.function.arguments // empty] | join("") | fromjson | .city == "Vienna")
+  and ([.[].choices[0].finish_reason // empty] | index("tool_calls") != null)' >/dev/null ||
+  fail "streamed tool call: $(head -c 600 "$TMP/body")"
+
+check "model info: context sizes and provider through the edge, only the key's models, no credentials"
+for path in /v1/model/info /model/info; do
+  expect 200 "$(edge GET "$path" "$KEY_CHAT")" "GET $path"
+  jq -e '[.data[].model_name] == ["chat"]' "$TMP/body" >/dev/null || fail "GET $path lists $(jq -c '[.data[].model_name]' "$TMP/body")"
+  jq -e '.data[0].model_info | .max_input_tokens == 3072 and .max_output_tokens == 1024 and .provider == "llamacpp" and .region == "on-premise"' \
+    "$TMP/body" >/dev/null || fail "GET $path model_info: $(jq -c '.data[0].model_info' "$TMP/body" | head -c 400)"
+  ! grep -q '"api_key"' "$TMP/body" || fail "GET $path shows an api_key"
+done
+expect 401 "$(edge GET /v1/model/info "")" "model info without a key"
+
 check "no key: 401"
 expect 401 "$(edge POST /v1/chat/completions "" -H 'Content-Type: application/json' -d "$(chat_body chat)")" "no key"
 
@@ -414,7 +437,7 @@ check "edge allowlist: other paths and methods are Caddy's JSON 404"
 for req in "POST /key/generate" "GET /ui/" "GET /health" "GET /metrics" "GET /v1/chat/completions" "GET /v1/models/" "POST /v1/models" \
   "POST /openai/../v1/chat/completions" "POST /openai/%2e%2e/v1/chat/completions" "POST /V1/CHAT/COMPLETIONS" \
   "POST /v1//chat/completions" "POST /v1/./chat/completions" "POST /key/generate/../../v1/chat/completions" \
-  "GET /key/x/../../v1/models"; do
+  "GET /key/x/../../v1/models" "POST /model/info" "GET /model/info/../key/list" "GET /v1/model/info/" "GET /v2/model/info"; do
   # shellcheck disable=SC2086 # method and path
   code=$(edge ${req% *} "${req#* }" "$MASTER" --path-as-is -H 'Content-Type: application/json' -d "$(chat_body chat)")
   [ "$code" = 404 ] && jq -e '.error == {message: "not found", type: "invalid_request_error", param: null, code: "404"}' "$TMP/body" >/dev/null ||
@@ -902,6 +925,17 @@ for target in "vramgate 8090" "litellm 4443" "postgres 5432"; do
     fail "Alertmanager reaches $target"
   fi
 done
+
+check "client allowlist: VRAMGATE_ALLOWED_CLIENTS refuses other sources with 403"
+# This host's requests reach Caddy from the edge network's gateway.
+VRAMGATE_ALLOWED_CLIENTS=192.0.2.0/24 compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 || fail "caddy with an allowlist did not start"
+expect 403 "$(edge GET /v1/models "$KEY")" "a source outside VRAMGATE_ALLOWED_CLIENTS"
+jq -e '.error.message == "client address not allowed"' "$TMP/body" >/dev/null || fail "allowlist refusal: $(head -c 300 "$TMP/body")"
+edge_gw=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "vramgate-test-$RUN_ID-edge")
+VRAMGATE_ALLOWED_CLIENTS="192.0.2.0/24 $edge_gw/32" compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 || fail "caddy with the gateway allowed did not start"
+expect 200 "$(edge GET /v1/models "$KEY")" "a source in VRAMGATE_ALLOWED_CLIENTS ($edge_gw)"
+compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 || fail "caddy did not start with the default allowlist"
+expect 200 "$(edge GET /v1/models "$KEY")" "the default allowlist"
 
 check "restarts: Caddy and LiteLLM restarted outside compose rejoin their sidecars' namespaces"
 # docker restart, as the restart policy does after a crash or an OOM kill:

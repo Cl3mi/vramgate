@@ -129,9 +129,19 @@
 		method POST
 		expression `{http.request.uri.path} == "/v1/audio/transcriptions"`
 	}
+	# The model list, and LiteLLM's model metadata (context sizes, provider),
+	# which clients read to size their prompts or for a model picker; LiteLLM
+	# lists the key's models only and drops their credentials.
 	@models {
 		method GET
-		expression `{http.request.uri.path} == "/v1/models"`
+		expression `{http.request.uri.path} in ["/v1/models", "/v1/model/info", "/model/info"]`
+	}
+	# Only these sources may use the API (VRAMGATE_ALLOWED_CLIENTS, CIDRs);
+	# the peer address, not a forwarded header.
+	@foreign not remote_ip {$VRAMGATE_ALLOWED_CLIENTS}
+
+	handle @foreign {
+		import openai_error 403 "client address not allowed"
 	}
 
 	handle @json {

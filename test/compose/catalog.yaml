@@ -30,6 +30,8 @@ models:
     args: [FAKE_TOKEN_DELAY=50ms]
     load_timeout: 1m
     price: {input_per_mtok: 100, output_per_mtok: 1000}
+    max_input_tokens: 3072
+    max_output_tokens: 1024
 
   - id: fake-embed
     modality: embed

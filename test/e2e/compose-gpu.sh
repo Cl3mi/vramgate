@@ -188,6 +188,27 @@ text=$(edge /v1/completions -N -H 'Content-Type: application/json' \
 echo "completion: $text"
 [ -n "$text" ] || fail "the streamed completion has no text"
 
+check "tool call ($LARGE, llama.cpp --jinja): the model calls the tool it is offered"
+# tool_choice required: llama.cpp constrains the output to a call, so the
+# small model answers with one every time.
+edge /v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"chat","max_tokens":64,"tool_choice":"required",
+  "messages":[{"role":"user","content":"What is the weather in Vienna?"}],
+  "tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather of a city",
+    "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}' >"$TMP/tool.json" ||
+  fail "tool call request"
+jq -c '.choices[0].message.tool_calls' "$TMP/tool.json"
+jq -e '.choices[0].message.tool_calls[0].function | .name == "get_weather" and (.arguments | fromjson | .city | test("vienna|wien"; "i"))' \
+  "$TMP/tool.json" >/dev/null || fail "no get_weather call for Vienna: $(head -c 400 "$TMP/tool.json")"
+
+check "/v1/model/info has the context sizes; the locked alias embed refuses a swap"
+edge /v1/model/info >"$TMP/model-info.json" || fail "GET /v1/model/info"
+jq -e '[.data[] | select(.model_name == "chat")][0].model_info | .max_input_tokens == 3072 and .max_output_tokens == 1024' \
+  "$TMP/model-info.json" >/dev/null || fail "chat model_info: $(jq -c '[.data[] | select(.model_name == "chat")][0].model_info' "$TMP/model-info.json")"
+if out=$("$BIN" models swap --admin-socket "$SOCK" embed bge-small-en-v1.5 bge-small-en-v1.5 2>&1); then
+  fail "the locked alias embed was swapped"
+fi
+grep -q "alias embed is locked" <<<"$out" || fail "swap of the locked alias: $out"
+
 check "learned VRAM: nvidia-smi in the container sees the runtime's processes"
 admin status
 learned=$(jq -r --arg k "$LARGE@" '.learned_mib // {} | to_entries[] | select(.key | startswith($k)) | .value' "$VRAMGATE_DATA/state.json")

@@ -4,7 +4,7 @@ This directory deploys vramgate as one Compose stack on the GPU host. Clients re
 
 | Service | Image | Does |
 |---|---|---|
-| `caddy` | `caddy:2.11.9-alpine` | TLS on `${VRAMGATE_HTTPS_PORT:-443}`, allows six API routes (exact paths), `404` for everything else. Also serves the admin listener on `127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}` (host loopback only). Runs in its sidecar's network namespace and listens only on the sidecar's fixed edge address; both sites proxy to the sidecar on `127.0.0.1:14000`. |
+| `caddy` | `caddy:2.11.9-alpine` | TLS on `${VRAMGATE_HTTPS_PORT:-443}`, allows eight API routes (exact paths), `404` for everything else, and only sources in `VRAMGATE_ALLOWED_CLIENTS` (all by default; others `403`). Also serves the admin listener on `127.0.0.1:${VRAMGATE_ADMIN_PORT:-4001}` (host loopback only). Runs in its sidecar's network namespace and listens only on the sidecar's fixed edge address; both sites proxy to the sidecar on `127.0.0.1:14000`. |
 | `caddy-sidecar` | `vramgate:local` | `vramgate sidecar` that owns Caddy's network namespace (the edge address, the control network, the published ports): carries Caddy's requests over mTLS to the LiteLLM sidecar, which must present the identity `litellm`. |
 | `litellm` | `litellm-non_root:v1.108.33` | Virtual keys, model allow-lists, RPM/TPM limits, budgets, spend logs without prompts or responses. Runs in its sidecar's network namespace and listens on `127.0.0.1:4000` only. |
 | `litellm-sidecar` | `vramgate:local` | `vramgate sidecar` that owns LiteLLM's network namespace (`litellm` on the control network): accepts mTLS from `caddy` only on `:4443` and forwards to LiteLLM; LiteLLM's upstream `127.0.0.1:18090` goes over mTLS to `vramgate:8090`. |
@@ -73,7 +73,7 @@ The data directory must be readable by others (`0755`), because runtimes run as 
 make image        # vramgate:local
 ```
 
-**3. Secrets.** `init-secrets.sh` writes the LiteLLM master key, the Postgres password, the CA passphrase (`ca_passphrase`, for the intermediate key; the orchestrator gets it), the root passphrase (`ca_root_passphrase`; only the `ca` tool gets it) and Grafana's admin password (`grafana_admin_password`) into `secrets/` (gitignored), and an empty `alertmanager_webhook_url` for the URL that receives the alerts ([Alerting](#alerting)). It keeps files that already exist, and writes `ca_root_passphrase` only together with a new `ca_passphrase`, so a later run does not replace the one you moved off the machine.
+**3. Secrets.** `init-secrets.sh` writes the LiteLLM master key and salt key (`litellm_salt_key`: it encrypts what LiteLLM stores encrypted, and must never change once LiteLLM has started with it), the Postgres password, the CA passphrase (`ca_passphrase`, for the intermediate key; the orchestrator gets it), the root passphrase (`ca_root_passphrase`; only the `ca` tool gets it) and Grafana's admin password (`grafana_admin_password`) into `secrets/` (gitignored), and an empty `alertmanager_webhook_url` for the URL that receives the alerts ([Alerting](#alerting)). It keeps files that already exist, and writes `ca_root_passphrase` only together with a new `ca_passphrase`, so a later run does not replace the one you moved off the machine.
 
 ```bash
 ./init-secrets.sh
@@ -211,7 +211,7 @@ curl -s https://gpu-host/v1/chat/completions -H "Authorization: Bearer sk-…" \
 | `404` | Not one of the allowed routes (Caddy). |
 | `413` | Body over 10 MB (JSON) or 26 MB (transcriptions). |
 
-The edge forwards only `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions` and `GET /v1/models`, compared with the path exactly as sent: `/v1//chat/completions`, `/V1/MODELS` or `/openai/../v1/models` are a `404`, too. LiteLLM's key API, UI, health and metrics endpoints are not reachable through it. Clients authenticate with `Authorization: Bearer`; the edge deletes every `X-Litellm-*` request header (LiteLLM would take per-request retries, timeouts, tags and spend-log metadata from them, and keys in `X-Litellm-Api-Key`).
+The edge forwards only `POST /v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions` and `GET /v1/models`, `/v1/model/info` and `/model/info` (LiteLLM's model metadata: the key's models only, with the catalog's context sizes, the runtime as provider and the LiteLLM-internal `api_base`, without credentials), compared with the path exactly as sent: `/v1//chat/completions`, `/V1/MODELS` or `/openai/../v1/models` are a `404`, too. LiteLLM's key API, UI, health and metrics endpoints are not reachable through it. `VRAMGATE_ALLOWED_CLIENTS` in `.env` (CIDRs, separated by spaces) limits who may use the API at all: other source addresses get `403` before anything reaches LiteLLM. Caddy compares the peer address of the connection; clients on the host's own loopback arrive from the edge network's gateway. For a single client application, set its address ([connect a client](../../docs/runbooks/connect-a-client.md)), and publish the port on the internal address (`VRAMGATE_HTTPS_PORT=10.0.0.20:443`): Docker's published ports bypass `ufw` and `firewalld`. Clients authenticate with `Authorization: Bearer`; the edge deletes every `X-Litellm-*` request header (LiteLLM would take per-request retries, timeouts, tags and spend-log metadata from them, and keys in `X-Litellm-Api-Key`).
 
 ## Operating
 
@@ -423,6 +423,9 @@ Alertmanager is a new service, as an account of its own, with two new networks (
 1. The uid 64183 free on the host, or reserved with a system account (Setup step 1: `vramgate-alertmanager`), or `VRAMGATE_ALERTMANAGER_UID`/`_GID` in `.env`.
 2. `./init-secrets.sh` again: it keeps the existing secrets, adds an empty `alertmanager_webhook_url` and checks the accounts. Then write the receiver's URL into it ([Alerting](#alerting)).
 3. To make budgets count, `price` on the catalog entries ([README, The catalog](../../README.md#the-catalog)), and a re-rendered LiteLLM config (`vramgate litellm-config`), as after [adding a catalog entry](#operating).
+4. `./init-secrets.sh` also adds `litellm_salt_key`. The stack keeps no credentials in LiteLLM's database (models come from the config file, the UI is off), so a salt key added now finds nothing to re-encrypt.
+5. A re-rendered custom LiteLLM config: `drop_params: true`, and `model_info` with the catalog's context sizes, `provider` and `region` (the shipped `litellm/dev.yaml` and `prod.yaml` are rendered).
+6. The prod catalog's `embed` alias now points at `bge-m3`, no longer `multilingual-e5-large-instruct`, and both catalogs lock it (`locked_aliases`): pull it (`pull bge-m3`). A search index built with e5's vectors does not match bge-m3's; keep e5 in your catalog for it, or re-index.
 
 `up` creates the two networks and Alertmanager, and recreates Prometheus (its networks changed), Caddy and LiteLLM (their entrypoints changed).
 

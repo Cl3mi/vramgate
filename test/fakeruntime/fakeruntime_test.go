@@ -3,6 +3,8 @@ package fakeruntime
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,6 +86,89 @@ func TestChat(t *testing.T) {
 	}
 	if want := (usage{PromptTokens: 10, CompletionTokens: 1, TotalTokens: 11}); got.Usage != want {
 		t.Errorf("usage = %+v, want %+v", got.Usage, want)
+	}
+}
+
+const toolsBody = `{"model":"x","stream":%t,"messages":[{"role":"user","content":"weather?"}],
+	"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}},
+	         {"type":"function","function":{"name":"other"}}]}`
+
+// TestToolCall: with tools, the fake calls the first one with fixed
+// arguments, as a model with tool calling (llama.cpp --jinja, vLLM's
+// parsers) answers.
+func TestToolCall(t *testing.T) {
+	srv := httptest.NewServer(New(Config{Name: "m1"}))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(fmt.Sprintf(toolsBody, false)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got struct {
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
+				Content   *string `json:"content"`
+				ToolCalls []struct {
+					ID       string `json:"id"`
+					Type     string `json:"type"`
+					Function struct{ Name, Arguments string }
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil || len(got.Choices) != 1 {
+		t.Fatalf("response: %+v, %v", got, err)
+	}
+	c := got.Choices[0]
+	if c.FinishReason != "tool_calls" || c.Message.Content != nil || len(c.Message.ToolCalls) != 1 {
+		t.Fatalf("choice %+v, want one tool call and no content", c)
+	}
+	call := c.Message.ToolCalls[0]
+	if call.ID == "" || call.Type != "function" || call.Function.Name != "get_weather" || call.Function.Arguments != `{"city":"Vienna"}` {
+		t.Errorf("tool call %+v", call)
+	}
+}
+
+func TestToolCallStreamed(t *testing.T) {
+	srv := httptest.NewServer(New(Config{Name: "m1"}))
+	defer srv.Close()
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(fmt.Sprintf(toolsBody, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var name, args, finish string
+	for _, line := range strings.Split(string(body), "\n") {
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				FinishReason *string `json:"finish_reason"`
+				Delta        struct {
+					ToolCalls []struct {
+						Index    int `json:"index"`
+						Function struct{ Name, Arguments string }
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			t.Fatalf("chunk %q: %v", data, err)
+		}
+		for _, tc := range chunk.Choices[0].Delta.ToolCalls {
+			name += tc.Function.Name
+			args += tc.Function.Arguments
+		}
+		if f := chunk.Choices[0].FinishReason; f != nil {
+			finish = *f
+		}
+	}
+	if name != "get_weather" || args != `{"city":"Vienna"}` || finish != "tool_calls" || !strings.HasSuffix(strings.TrimSpace(string(body)), "data: [DONE]") {
+		t.Errorf("streamed tool call %q(%s), finish %q:\n%s", name, args, finish, body)
 	}
 }
 
