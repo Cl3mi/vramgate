@@ -707,7 +707,7 @@ check "metrics: the alert rules are loaded and evaluated; no lifecycle or admin 
 # left. A renewal a few seconds late can leave a leaf under 15 s at one
 # evaluation (pending, for: 1m): a pending rule gets 45 s, three
 # evaluations, to turn inactive; a firing one fails at once.
-want_rules=$(sed -n 's/^ *- alert: //p' deploy/compose/prometheus/rules.yml | sort | tr '\n' ' ')
+want_rules=$(sed -n 's/^ *- alert: //p' deploy/compose/prometheus/rules.yml | LC_ALL=C sort | tr '\n' ' ')
 for _ in $(seq 1 60); do
   prom_rules >"$TMP/rules"
   [ "$(jq -r '[.data.groups[].rules[] | select(.health == "ok" and (.lastEvaluation | startswith("0001") | not)) | .name] | sort | join(" ")' "$TMP/rules") " = "$want_rules" ] && break
