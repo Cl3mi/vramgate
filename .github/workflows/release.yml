@@ -4,9 +4,20 @@ name: release
 # signed checksums file on the GitHub release, a signed multi-arch image on
 # ghcr.io, and SLSA build provenance for both. SECURITY.md shows how to
 # verify them.
+#
+# Every change to the release files (and a manual run) builds a snapshot
+# instead: the same GoReleaser configuration, binaries, archives, SBOMs and
+# both image platforms, without publishing or signing and with read-only
+# permissions, so the chain is tested before the first tag.
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    # Path filters apply to the branch, not to tags.
+    paths: [.goreleaser.yaml, build/release.Dockerfile, .github/workflows/release.yml, go.mod]
+  pull_request:
+    paths: [.goreleaser.yaml, build/release.Dockerfile, .github/workflows/release.yml, go.mod]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -15,7 +26,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  snapshot:
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: v1.58.0
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.6
+          args: check
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.6
+          args: release --snapshot --clean --skip=publish,sign
+      # What the release job signs and attests: the checksums of every
+      # archive and SBOM, and an image per platform.
+      - name: Check the snapshot
+        run: |
+          test -s dist/checksums.txt
+          grep -q 'linux_amd64.tar.gz$' dist/checksums.txt
+          grep -q 'linux_arm64.tar.gz$' dist/checksums.txt
+          grep -q '\.spdx\.json$' dist/checksums.txt
+          while read -r sum file; do
+            (cd dist && echo "$sum  $file" | sha256sum -c --quiet)
+          done < dist/checksums.txt
+          docker image ls --format '{{.Repository}}:{{.Tag}}' | grep '^ghcr.io/cl3mi/vramgate:'
+          ./dist/vramgate_linux_amd64_v1/vramgate version
+
   release:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

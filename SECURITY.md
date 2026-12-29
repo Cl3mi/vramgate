@@ -38,7 +38,7 @@ Out of scope:
 
 ## Verifying a release
 
-Every release is built by [`.github/workflows/release.yml`](.github/workflows/release.yml) from a `v*` tag. It publishes:
+Every release is built by [`.github/workflows/release.yml`](.github/workflows/release.yml) from a `v*` tag ([how to cut one](docs/runbooks/release.md)). It publishes:
 
 - static Linux binaries for amd64 and arm64 as `vramgate_<version>_linux_<arch>.tar.gz`, each with an SPDX SBOM (`.spdx.json`);
 - `checksums.txt` with the SHA-256 of every archive and SBOM, signed with cosign keyless signing (`checksums.txt.sigstore.json`);

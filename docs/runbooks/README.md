@@ -17,6 +17,7 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | [Remove old weights](add-a-model.md#roll-back) | a disk filling with revisions the catalog no longer pins (`vramgate models gc`) |
 | [Restore after a host reboot](host-reboot.md) | the host restarted |
 | [Create and revoke API keys](api-keys.md) | a new team or app; a leaked or unused key |
+| [Cut a release](release.md) | a version to publish (binaries, image, signatures, provenance) |
 | [Alerting](alerting.md) | `VramgateNotificationsFailing`, `VramgateAlertmanagerDown`; a missed notification; a receiver to set up; a silence |
 
 ## Conventions

@@ -520,7 +520,7 @@ sudo ./bin/vramgate doctor --catalog catalog/prod.yaml --store /srv/vramgate/mod
 
 ### Verifying a release
 
-Releases are built by GitHub Actions from a tag: static binaries and a multi-arch image (`ghcr.io/cl3mi/vramgate`), each with an SBOM, signed with cosign keyless signing and with SLSA build provenance. [`SECURITY.md`](SECURITY.md#verifying-a-release) has the commands to check them, and how to report a vulnerability.
+Releases are built by GitHub Actions from a tag: static binaries and a multi-arch image (`ghcr.io/cl3mi/vramgate`), each with an SBOM, signed with cosign keyless signing and with SLSA build provenance. [`SECURITY.md`](SECURITY.md#verifying-a-release) has the commands to check them, and how to report a vulnerability. Every change to the release files builds a snapshot of the same chain in CI, without publishing or signing ([release runbook](docs/runbooks/release.md)).
 
 ## Testing
 
