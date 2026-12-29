@@ -2,6 +2,7 @@ package compose_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,11 +79,11 @@ func runCheckCASettings(t *testing.T, env map[string]string, passwd, group strin
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	err = cmd.Run()
-	if exit, ok := err.(*exec.ExitError); ok {
+	var exit *exec.ExitError
+	switch err := cmd.Run(); {
+	case errors.As(err, &exit):
 		return exit.ExitCode(), stderr.String()
-	}
-	if err != nil {
+	case err != nil:
 		t.Fatal(err)
 	}
 	return 0, stderr.String()
