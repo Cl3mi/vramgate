@@ -41,7 +41,7 @@ VRAMGATE_HTTPS_PORT=10.0.0.20:443            # the GPU server's internal address
 VRAMGATE_ALLOWED_CLIENTS=10.0.0.10/32        # the client's server; space-separated CIDRs
 ```
 
-`docker compose up -d --wait caddy caddy-sidecar`. Docker's published ports bypass `ufw` and `firewalld`, which is why the address matters; the allowlist answers other sources with `403` before anything reaches LiteLLM. Connections from the GPU server itself (for tests) arrive from the edge network's gateway (`docker network inspect vramgate-edge`), so add that address while testing on the host.
+`docker compose up -d --wait caddy caddy-sidecar`. Docker's published ports bypass `ufw` and `firewalld`, which is why the address matters; the allowlist answers other sources with `403` before anything reaches LiteLLM. Connections from the GPU server itself (for tests) arrive from the edge network's gateway, an address in `VRAMGATE_EDGE_SUBNET` (`10.231.88.0/24` by default), so add that subnet while testing on the host.
 
 **4. Certificate.** Use the company certificate (`tls/cert.pem` with the full chain, with the Authority Key Identifier extension, which strict validators require); if an internal CA signed it, the client needs that CA. `gen-dev-cert.sh` is for development only.
 

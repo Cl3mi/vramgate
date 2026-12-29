@@ -931,9 +931,11 @@ check "client allowlist: VRAMGATE_ALLOWED_CLIENTS refuses other sources with 403
 VRAMGATE_ALLOWED_CLIENTS=192.0.2.0/24 compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 || fail "caddy with an allowlist did not start"
 expect 403 "$(edge GET /v1/models "$KEY")" "a source outside VRAMGATE_ALLOWED_CLIENTS"
 jq -e '.error.message == "client address not allowed"' "$TMP/body" >/dev/null || fail "allowlist refusal: $(head -c 300 "$TMP/body")"
-edge_gw=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "vramgate-test-$RUN_ID-edge")
-VRAMGATE_ALLOWED_CLIENTS="192.0.2.0/24 $edge_gw/32" compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 || fail "caddy with the gateway allowed did not start"
-expect 200 "$(edge GET /v1/models "$KEY")" "a source in VRAMGATE_ALLOWED_CLIENTS ($edge_gw)"
+# The edge subnet holds the gateway (docker network inspect does not show
+# the gateway on every Docker version).
+VRAMGATE_ALLOWED_CLIENTS="192.0.2.0/24 $VRAMGATE_EDGE_SUBNET" compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 ||
+  fail "caddy with the edge subnet allowed did not start"
+expect 200 "$(edge GET /v1/models "$KEY")" "a source in VRAMGATE_ALLOWED_CLIENTS ($VRAMGATE_EDGE_SUBNET)"
 compose up -d --wait --wait-timeout 120 caddy >/dev/null 2>&1 || fail "caddy did not start with the default allowlist"
 expect 200 "$(edge GET /v1/models "$KEY")" "the default allowlist"
 
