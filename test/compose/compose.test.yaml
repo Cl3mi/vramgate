@@ -24,3 +24,7 @@ networks:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-grafana
   egress:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-egress
+  alerting:
+    name: vramgate-test-${VRAMGATE_TEST_ID:?}-alerting
+  alert-egress:
+    name: vramgate-test-${VRAMGATE_TEST_ID:?}-alert-egress

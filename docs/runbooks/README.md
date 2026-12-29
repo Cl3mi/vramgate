@@ -5,7 +5,7 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | Runbook | Trigger |
 |---|---|
 | [Deploy from scratch](deploy-from-scratch.md) | a new GPU host |
-| [Upgrade](upgrade.md) | a new vramgate version, or a stack from M4 or M5 |
+| [Upgrade](upgrade.md) | a new vramgate version, or a stack from M4, M5 or M6 |
 | [Add a model](add-a-model.md) | a model the catalog does not have yet |
 | [Swap a model](swap-a-model.md) | an alias should serve another model |
 | [Model failed, breaker open](model-failed.md) | `VramgateModelFailed`; `503 model_unavailable`; `failed` in `models status` |
@@ -17,6 +17,7 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | [Remove old weights](add-a-model.md#roll-back) | a disk filling with revisions the catalog no longer pins (`vramgate models gc`) |
 | [Restore after a host reboot](host-reboot.md) | the host restarted |
 | [Create and revoke API keys](api-keys.md) | a new team or app; a leaked or unused key |
+| [Alerting](alerting.md) | `VramgateNotificationsFailing`, `VramgateAlertmanagerDown`; a missed notification; a receiver to set up; a silence |
 
 ## Conventions
 
@@ -40,7 +41,7 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 
 ## Alerts and health reasons
 
-The alert rules are in [`deploy/compose/prometheus/rules.yml`](../../deploy/compose/prometheus/rules.yml); each one's `runbook_url` annotation links the runbook below. They fire in Prometheus and show in Grafana; there is no Alertmanager, so nothing sends them. Until something does, run `vramgate health` from cron as the deploy README's [mTLS section](../../deploy/compose/README.md#mtls) shows.
+The alert rules are in [`deploy/compose/prometheus/rules.yml`](../../deploy/compose/prometheus/rules.yml); each one's `runbook_url` annotation links the runbook below. They fire in Prometheus, show in Grafana, and Alertmanager posts them to the URL in `secrets/alertmanager_webhook_url` ([alerting](alerting.md)); while that file is empty, nothing is sent and `VramgateNotificationsFailing` fires at the first alert.
 
 | Alert | Fires when | Runbook |
 |---|---|---|
@@ -51,6 +52,9 @@ The alert rules are in [`deploy/compose/prometheus/rules.yml`](../../deploy/comp
 | `VramgateRuntimeRestartLoop` | a model's runtime lost twice or more in an hour (`vramgate_runtime_restarts_total`) | [runtime-restart-loop](runtime-restart-loop.md) |
 | `VramgateDown` | Prometheus cannot scrape the orchestrator, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
 | `VramgateNotReady` | health `failing`, for 2 min | [mtls-broken](mtls-broken.md#orchestrator-down-or-not-ready) |
+| `VramgateWatchdog` | always (a heartbeat for a dead man's switch; routed to no receiver by default) | [alerting](alerting.md#watchdog) |
+| `VramgateAlertmanagerDown` | Prometheus cannot scrape Alertmanager, for 5 min | [alerting](alerting.md#alertmanager-down) |
+| `VramgateNotificationsFailing` | Alertmanager failed to deliver a notification in the last 15 min | [alerting](alerting.md#notifications-failing) |
 
 `vramgate health` (and `/readyz`, and `vramgate_health_status`) reports these reasons. `degraded` exits 1, `failing` exits 2 and makes `/readyz` answer `503`.
 

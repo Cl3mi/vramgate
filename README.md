@@ -79,7 +79,7 @@ What it does not do: more than one GPU per gateway, backends other than Docker, 
 | ✅ | **API keys and limits** | LiteLLM virtual keys with per-key model allow-lists, RPM/TPM limits and budgets (charged at the catalog's per-model prices), usage logged in Postgres without prompts or responses. Its model list is rendered from the catalog (`vramgate litellm-config`), so a swap changes no LiteLLM config. |
 | ✅ | **TLS edge and isolated networks** | Caddy terminates TLS and forwards only the six API routes, with size limits. Runtimes, LiteLLM and Postgres sit on internal networks without internet access, and the orchestrator reaches Docker only through a socket proxy that allows exactly the calls it makes. |
 | ✅ | **Self-rotating internal mTLS** | Caddy → LiteLLM → orchestrator is mutual TLS with SPIFFE-style identities and a per-hop allow-list. The orchestrator runs its own CA and renews every certificate at two thirds of its 7-day life; sidecars give Caddy and LiteLLM mTLS and pick up new certificates without a restart or a dropped request (tested under load). `vramgate health` warns before anything expires. |
-| ✅ | **Metrics, dashboards and alerts** | `/metrics` for Prometheus only (mTLS, per-path authorization), scraped by the Compose stack's Prometheus with a self-rotating client certificate; a provisioned Grafana dashboard behind a loopback-only listener; alert rules unit-tested with `promtool`. |
+| ✅ | **Metrics, dashboards and alerts** | `/metrics` for Prometheus only (mTLS, per-path authorization), scraped by the Compose stack's Prometheus with a self-rotating client certificate; a provisioned Grafana dashboard behind a loopback-only listener; alert rules unit-tested with `promtool`, delivered by Alertmanager to a webhook (or any receiver it supports), with a watchdog for a dead man's switch. |
 | ✅ | **Hardening tested at runtime** | The compose test inspects every running container against the policy and shows that no component but the one-shot model download reaches the internet (TCP and DNS), Caddy's namespace on the edge network included. |
 | ✅ | **Signed releases** | A tag builds static binaries and a multi-arch image with GoReleaser, each with an SBOM, a cosign keyless signature and SLSA build provenance ([verifying a release](SECURITY.md#verifying-a-release)). |
 | ✅ | **Operator documentation** | A [threat model](docs/THREAT_MODEL.md), [runbooks](docs/runbooks/README.md) for every alert and routine task, and [ADRs](docs/adr/README.md) for the decisions that are expensive to reverse. |
@@ -142,6 +142,9 @@ flowchart LR
     subgraph grafananet["grafana (internal)"]
         graf["Grafana<br/>dashboard"]
     end
+    subgraph alerting["alerting (internal)"]
+        am["Alertmanager<br/>webhook"]
+    end
     subgraph runtime["runtime (internal)"]
         rts["runtime containers"]
     end
@@ -156,6 +159,7 @@ flowchart LR
     litellm == "mTLS (sidecar)" ==> vg
     litellm --> pg
     prom == "mTLS /metrics" ==> vg
+    prom --> am -- "alert-egress" --> receiver(["alert receiver"])
     vg --> rts
     vg --> sp --> docker["Docker Engine"]
 ```
@@ -480,8 +484,11 @@ ssh -N -L 13000:127.0.0.1:13000 gpu-host      # then http://localhost:13000, use
 | `VramgateRuntimeRestartLoop` | a model's runtime was lost twice or more within an hour |
 | `VramgateDown` | Prometheus cannot scrape the orchestrator for 2 minutes |
 | `VramgateNotReady` | the orchestrator's health is `failing` for 2 minutes |
+| `VramgateWatchdog` | always: a heartbeat for a dead man's switch (routed to no receiver by default) |
+| `VramgateAlertmanagerDown` | Prometheus cannot scrape Alertmanager for 5 minutes |
+| `VramgateNotificationsFailing` | Alertmanager failed to deliver a notification in the last 15 minutes |
 
-There is no Alertmanager in v1: firing alerts show in Prometheus and Grafana but notify nobody. Run `vramgate health` from cron until something sends them.
+**Alerting.** Alertmanager, on an internal network shared only with Prometheus, posts the firing alerts as JSON to the URL in `secrets/alertmanager_webhook_url`, which `init-secrets.sh` leaves empty; write your receiver's URL into it, or point `VRAMGATE_ALERTMANAGER_CONFIG` at your own configuration for e-mail, Slack or a pager ([setup guide, Alerting](deploy/compose/README.md#alerting)). It is the one long-running container with a way out (`alert-egress`), for its notifications. `make compose-test` sends alerts through it to a test receiver. `vramgate health` from cron also catches what no alert covers, such as a root key left in the data directory.
 
 **`vramgate health`** reads the running gateway's aggregate health through the admin socket: `ok`, `degraded` (a certificate close to expiry, mTLS permissive, a root CA key where the orchestrator can read it) or `failing` (a certificate expired or not issued), with the reasons and every certificate's expiry, and exits 0, 1 or 2:
 
@@ -509,7 +516,7 @@ sudo ./bin/vramgate doctor --catalog catalog/prod.yaml --store /srv/vramgate/mod
 | **Admin plane** | Unix socket only (`0660`); a second instance refuses to take over a live socket. Every action is audited with the caller's uid, and actions a client abandons are recorded as `pending`, not `error`. |
 | **Edge and API keys** (Compose) | Caddy: TLS 1.2+, the six API routes only, matched on the exact raw path (`404` in the OpenAI format for everything else, including LiteLLM's key API and UI), 10 MB JSON and 26 MB upload limits, security headers, spoofable headers and every client `X-Litellm-*` header stripped, LiteLLM's response headers removed, keys and query strings kept out of the access log. LiteLLM: a virtual key per team or app with a model allow-list, limits and budgets; the master key and key API only on the host's loopback. No prompts or responses are stored. |
 | **Internal mTLS** (Compose) | Caddy → LiteLLM → orchestrator is mutual TLS 1.3 with SPIFFE-style identities (`spiffe://vramgate/<service>`) and an allow-list per listener: the orchestrator's API serves its data API only to `litellm` and `/metrics` only to `prometheus` (`403` otherwise), LiteLLM's sidecar accepts only `caddy`, and every client checks the server's identity. LiteLLM listens on its own loopback only. Caddy listens only on its edge address, not on the control network. Own CA (root 10 years, intermediate 1 year, name-constrained to `spiffe://vramgate/`), keys encrypted at rest; the orchestrator gets the intermediate and its passphrase only, the root key and its own passphrase stay with the `ca` tool and belong off the machine (health turns `degraded` if a root key is in the orchestrator's `pki/`). 7-day leaves renewed at two thirds of their life, loaded per handshake, so rotation drops nothing (tested under load with one-minute leaves). Health turns `degraded` 48 hours before a leaf or 30 days before the intermediate expires, and in the permissive escape-hatch mode. |
-| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus and Grafana have no internet access, TCP or DNS (tested from each network namespace); only the one-shot `pull` container does. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace; Caddy, LiteLLM and the socket proxy run as uids of their own, so no host process of a shared uid reads their environment through `/proc`. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file, and the compose test inspects every running container and runtime. |
+| **Networks and Docker access** (Compose) | Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus, Grafana and Caddy have no internet access, TCP or DNS (tested from each network namespace); only the one-shot `pull` container does, and Alertmanager, on a network of its own, to deliver notifications. The orchestrator reaches Docker through a socket proxy that allows exactly its nine API calls and bind mounts only from the model store (both tested). The orchestrator runs as a dedicated system account, since it shares the host's PID namespace; Caddy, LiteLLM and the socket proxy run as uids of their own, so no host process of a shared uid reads their environment through `/proc`. Every container is non-root, read-only, without capabilities, with pids and memory limits; a test checks the Compose file, and the compose test inspects every running container and runtime. |
 
 ### Verifying a release
 
@@ -524,14 +531,14 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 | **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (over 400 test functions across all layers) | `make test` |
 | **Property-based** | Random event sequences against the pure core, checking the six invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
 | **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors, certificate rotation under load through the sidecar chain (3-second leaves) | `go test -race ./test/integration` |
-| **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, the socket proxy's refusals, mTLS refusals (no certificate, wrong identity, LiteLLM unreachable except through its sidecar), over 70 s of requests across a certificate rotation with none failed, no prompts in Postgres; Prometheus' scrape (`promtool check metrics` on a live scrape, per-path `403`s, scraping on across its own rotation without a restart), Grafana behind its listener, the policy of every running container (with negative controls), no TCP or DNS to the internet from any component but `pull`, Caddy's included | `make compose-test` |
+| **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, the socket proxy's refusals, mTLS refusals (no certificate, wrong identity, LiteLLM unreachable except through its sidecar), over 70 s of requests across a certificate rotation with none failed, no prompts in Postgres; Prometheus' scrape (`promtool check metrics` on a live scrape, per-path `403`s, scraping on across its own rotation without a restart), Grafana behind its listener, alerts through Alertmanager to a webhook receiver (and a failed delivery without a URL), spend per modality at the catalog's prices and a spent budget refused, each sidecar restarted alone with its component following, the policy of every running container (with negative controls), no TCP or DNS to the internet from any component but `pull` and Alertmanager, Caddy's included | `make compose-test` |
 | **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), one request per modality (embeddings, rerank, transcription of generated speech, OCR of a rendered image), route allowlist, full stop | `make e2e-gpu` |
 | **Compose (GPU)** | The Compose stack as shipped (GPU device, host PID namespace, mTLS) with the dev catalog and real models: VRAM measured from inside the container, the GPU figures and learned VRAM in Prometheus, runtimes on the internal network, one request per modality through Caddy and LiteLLM with a virtual key, an alias swap through the host CLI while LiteLLM's config and container stay the same | `make e2e-compose-gpu` |
 
 ```bash
 make test             # unit, property-based and integration tests (no GPU needed)
 make lint             # golangci-lint
-make prometheus-check # promtool: the Prometheus config, the alert rules and their unit tests (needs Docker)
+make prometheus-check # promtool and amtool: the Prometheus and Alertmanager configs, the alert rules and their unit tests (needs Docker)
 make compose-test     # the Compose stack with fake runtimes (needs Docker, curl, jq, openssl)
 make e2e-gpu          # real-GPU smoke test (pulls ~5 GB of models and ~7 GB of runtime images;
                       # needs curl, jq, Docker, ImageMagick and espeak-ng or pico2wave)

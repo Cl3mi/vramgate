@@ -16,12 +16,12 @@ Before the setup, `clock` (without `--online`), `ca`, `certificates` and `gatewa
 
 ## Fix: set up the stack
 
-**1. Accounts and directories.** Two system accounts without a login; the uids of Caddy, LiteLLM and the socket proxy (64180-64182 by default) reserved with accounts of their own, or left free (`getent passwd 64180 64181 64182` prints nothing); the operator joins the `vramgate` group (log in again afterwards). Prometheus' storage lies outside the data directory.
+**1. Accounts and directories.** Two system accounts without a login; the uids of Caddy, LiteLLM, the socket proxy and Alertmanager (64180-64183 by default) reserved with accounts of their own, or left free (`getent passwd 64180 64181 64182 64183` prints nothing); the operator joins the `vramgate` group (log in again afterwards). Prometheus' storage lies outside the data directory.
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca
-for a in caddy:64180 litellm:64181 docker-proxy:64182; do
+for a in caddy:64180 litellm:64181 docker-proxy:64182 alertmanager:64183; do
   sudo groupadd --system --gid "${a#*:}" "vramgate-${a%%:*}"
   sudo useradd --system --uid "${a#*:}" --gid "${a#*:}" --no-create-home --shell /usr/sbin/nologin "vramgate-${a%%:*}"
 done
@@ -45,7 +45,7 @@ cp .env.example .env
 # Set VRAMGATE_DATA, VRAMGATE_CA_ROOT, VRAMGATE_PROMETHEUS_DATA (/srv/vramgate-prometheus),
 # VRAMGATE_UID/GID (id -u vramgate; id -g vramgate), VRAMGATE_CA_UID/GID (id -u vramgate-ca; id -g vramgate-ca),
 # DOCKER_GID (stat -c %g /var/run/docker.sock), VRAMGATE_CATALOG and LITELLM_CONFIG (the prod pair by default);
-# VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID only if 64180-64182 are taken.
+# VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID, VRAMGATE_ALERTMANAGER_UID/GID only if 64180-64183 are taken.
 ./init-secrets.sh
 install -d -m 0700 tls
 install -m 0644 /path/to/fullchain.pem tls/cert.pem
@@ -91,7 +91,15 @@ The first start runs LiteLLM's database migrations (up to a minute). Pin the mod
 ./bin/vramgate models activate <id>…
 ```
 
-**6. Health from cron.** Until alerts are sent somewhere, mail a non-zero `vramgate health`:
+**6. Alerts and health.** Write the URL that receives the alerts (Alertmanager's webhook JSON) into the secret, in place, and send a test alert ([alerting](alerting.md)):
+
+```bash
+# deploy/compose/
+printf '%s' 'https://alerts.example.com/hooks/vramgate' > secrets/alertmanager_webhook_url
+docker compose exec alertmanager amtool --alertmanager.url=http://127.0.0.1:9093 alert add VramgateTestAlert severity=warning
+```
+
+Health also reports what no alert covers (a root key left in the data directory, permissive mode), so mail a non-zero `vramgate health` as well:
 
 ```bash
 # /etc/cron.d/vramgate

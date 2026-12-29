@@ -23,7 +23,9 @@
 # through Caddy's loopback-only listener. Prometheus is on the control
 # network (for the scrape) and on the grafana network, Grafana on the
 # grafana network only (with Prometheus and Caddy's namespace); neither has
-# internet access. The edge network does not masquerade, and Caddy's
+# internet access. Alertmanager gets Prometheus' alerts on the internal
+# alerting network and delivers them through alert-egress, the only way out
+# besides pull's. The edge network does not masquerade, and Caddy's
 # namespace has no DNS server for public names, so Caddy, which sees
 # requests in plaintext, cannot connect out either (README.md, Residual
 # risks).
@@ -342,8 +344,9 @@ services:
       # copy. Outside the data directory, so the orchestrator does not mount
       # the TSDB, nor walk it in its root-key scan.
       - {type: bind, source: "${VRAMGATE_PROMETHEUS_DATA:?set VRAMGATE_PROMETHEUS_DATA in .env}", target: /prometheus, bind: {create_host_path: false}}
-    # control for the scrape, grafana for Grafana's queries.
-    networks: [control, grafana]
+    # control for the scrape, grafana for Grafana's queries, alerting for
+    # Alertmanager.
+    networks: [alerting, control, grafana]
     healthcheck:
       test: ["CMD", "/bin/promtool", "check", "ready", "--url=http://127.0.0.1:9090"]
       interval: 10s
@@ -423,6 +426,42 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+
+  # Delivers Prometheus' alerts (alertmanager/alertmanager.yml): a webhook
+  # to the URL in secrets/alertmanager_webhook_url, or what the operator's
+  # own VRAMGATE_ALERTMANAGER_CONFIG says. Prometheus reaches it on the
+  # internal alerting network; it reaches the receiver through alert-egress,
+  # the only way out besides pull's. No cluster (gossip) listener.
+  alertmanager:
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    restart: unless-stopped
+    # An account of its own (README.md, Setup step 1): the webhook URL may
+    # carry a token, which a host process of the same uid could read
+    # through /proc. Not the image's nobody.
+    user: "${VRAMGATE_ALERTMANAGER_UID:-64183}:${VRAMGATE_ALERTMANAGER_GID:-64183}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    # Silences and the notification log: they do not survive a restart
+    # (README.md, Alerting). The image's /alertmanager belongs to nobody.
+    tmpfs: ["/alertmanager:uid=${VRAMGATE_ALERTMANAGER_UID:-64183},gid=${VRAMGATE_ALERTMANAGER_GID:-64183},mode=0700"]
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=0.0.0.0:9093
+      - --cluster.listen-address=
+    volumes:
+      - {type: bind, source: "${VRAMGATE_ALERTMANAGER_CONFIG:-./alertmanager/alertmanager.yml}", target: /etc/alertmanager/alertmanager.yml, read_only: true, bind: {create_host_path: false}}
+    secrets: [alertmanager_webhook_url]
+    networks: [alerting, alert-egress]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:9093/-/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
   # Allows exactly the Docker API calls of internal/backend/docker (pinned
   # by TestSocketProxyAllowlist there). It does not filter create bodies
@@ -545,6 +584,13 @@ networks:
     internal: true
   egress:
     name: vramgate-egress
+  # Prometheus -> Alertmanager.
+  alerting:
+    name: vramgate-alerting
+    internal: true
+  # Alertmanager -> the receiver of its notifications.
+  alert-egress:
+    name: vramgate-alert-egress
 
 secrets:
   litellm_master_key:
@@ -558,6 +604,9 @@ secrets:
     file: ${VRAMGATE_SECRETS:-./secrets}/ca_root_passphrase
   grafana_admin_password:
     file: ${VRAMGATE_SECRETS:-./secrets}/grafana_admin_password
+  # The receiver of the alerts; empty until it is set (README.md, Alerting).
+  alertmanager_webhook_url:
+    file: ${VRAMGATE_SECRETS:-./secrets}/alertmanager_webhook_url
 
 volumes:
   pgdata:

@@ -54,7 +54,8 @@ for f in state.json pki certs; do
     exit 1
   fi
 done
-for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api vramgate-egress vramgate-grafana; do
+for net in vramgate-edge vramgate-control vramgate-runtime vramgate-docker-api vramgate-egress vramgate-grafana \
+  vramgate-alerting vramgate-alert-egress; do
   if docker network inspect "$net" >/dev/null 2>&1; then
     echo "network $net exists: a vramgate stack is deployed on this host; stop it first" >&2
     exit 1
@@ -222,6 +223,16 @@ grafana_addr=$(compose port caddy-sidecar 13000)
 curl -fsS --max-time 30 "http://$grafana_addr/api/health" | jq -e '.database == "ok"' >/dev/null || fail "Grafana /api/health"
 curl -fsS --max-time 30 -u "admin:$(cat "$VRAMGATE_SECRETS/grafana_admin_password")" \
   "http://$grafana_addr/api/datasources/uid/prometheus/health" | jq -e '.status == "OK"' >/dev/null || fail "Grafana cannot query Prometheus"
+
+check "alerting: Prometheus scrapes Alertmanager, which has the watchdog"
+[ "$(promq 'up{job="alertmanager"}' | jq -r '.[0].value[1] // empty')" = 1 ] || fail "Prometheus does not scrape Alertmanager: $(promq up)"
+for _ in $(seq 1 60); do
+  compose exec -T alertmanager wget -q -T 5 -O - 'http://127.0.0.1:9093/api/v2/alerts?filter=alertname%3D%22VramgateWatchdog%22' |
+    jq -e 'length == 1' >/dev/null && break
+  sleep 1
+done
+compose exec -T alertmanager wget -q -T 5 -O - 'http://127.0.0.1:9093/api/v2/alerts?filter=alertname%3D%22VramgateWatchdog%22' |
+  jq -e 'length == 1' >/dev/null || fail "Alertmanager has no VramgateWatchdog from Prometheus"
 
 check "swap chat: $LARGE -> $SMALL through the host CLI; LiteLLM unchanged"
 config_before=$(sha256sum "$LITELLM_CONFIG")

@@ -1,0 +1,29 @@
+# Alertmanager of the compose stack: Prometheus sends it the alerts of
+# ../prometheus/rules.yml, and it posts them as JSON (Alertmanager's webhook
+# format, also when they resolve) to the URL in secrets/alertmanager_webhook_url.
+# The URL is read for each notification, so writing it needs no restart;
+# while the file is empty, notifications fail, Alertmanager logs that, and
+# VramgateNotificationsFailing fires in Prometheus. For e-mail, Slack, a
+# pager or anything else Alertmanager supports, write your own file and set
+# VRAMGATE_ALERTMANAGER_CONFIG (README.md, Alerting).
+route:
+  receiver: webhook
+  # One notification per alert and model or service, resent every 4 hours
+  # while it fires.
+  group_by: [alertname, model, service]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    # Always firing: it shows the path from Prometheus to here works. Route
+    # it to a dead man's switch to be told when alerting itself breaks.
+    - matchers: ['alertname="VramgateWatchdog"']
+      receiver: none
+
+receivers:
+  - name: webhook
+    webhook_configs:
+      - url_file: /run/secrets/alertmanager_webhook_url
+        send_resolved: true
+  - name: none
+

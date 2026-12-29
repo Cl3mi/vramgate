@@ -324,7 +324,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "count(ALERTS{alertstate=\"firing\"}) or vector(0)",
+          "expr": "count(ALERTS{alertstate=\"firing\",alertname!=\"VramgateWatchdog\"}) or vector(0)",
           "refId": "A",
           "legendFormat": "__auto",
           "instant": true,

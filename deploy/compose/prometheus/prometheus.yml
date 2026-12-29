@@ -1,7 +1,7 @@
 # Prometheus of the compose stack (design §9): scrapes the orchestrator's
-# /metrics over mTLS as the identity prometheus and evaluates the alert
-# rules in rules.yml. There is no Alertmanager in v1: firing alerts are
-# shown on Prometheus' alerts page and in Grafana (README.md, Observability).
+# /metrics over mTLS as the identity prometheus, evaluates the alert rules
+# in rules.yml and sends firing alerts to Alertmanager, which delivers them
+# (../alertmanager/alertmanager.yml, README.md, Alerting).
 #
 # The client certificate is the leaf the orchestrator issues into
 # $VRAMGATE_DATA/certs/prometheus, mounted read-only at /certs. Prometheus
@@ -26,6 +26,13 @@ storage:
       time: 30d
       size: 10GB
 
+# On the internal alerting network, which only Prometheus and Alertmanager
+# share.
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
   - job_name: vramgate
     scheme: https
@@ -39,3 +46,9 @@ scrape_configs:
       # The orchestrator's leaf has the DNS name vramgate (its service name).
       server_name: vramgate
       min_version: TLS13
+
+  # Alertmanager's own metrics (failed notifications), plain HTTP on the
+  # alerting network.
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["alertmanager:9093"]

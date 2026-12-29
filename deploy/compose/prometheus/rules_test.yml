@@ -324,3 +324,70 @@ tests:
       - eval_time: 0m
         alertname: VramgateNotReady
         exp_alerts: []
+
+  - name: the watchdog always fires
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: VramgateWatchdog
+        exp_alerts:
+          - exp_labels:
+              severity: none
+            exp_annotations:
+              summary: "Alerting works: Prometheus evaluates the rules and reaches Alertmanager"
+              description: "Always firing. Route it to a dead man's switch to be told when alerting stops."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/alerting.md#watchdog"
+
+  - name: Alertmanager unreachable for 5 minutes
+    interval: 1m
+    input_series:
+      - series: 'up{job="alertmanager",instance="alertmanager:9093"}'
+        values: '1 0 0 0 0 0 0'
+      # The orchestrator's scrape is not Alertmanager's.
+      - series: 'up{job="vramgate",instance="vramgate:8090"}'
+        values: '0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: VramgateAlertmanagerDown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: VramgateAlertmanagerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: alertmanager
+              instance: alertmanager:9093
+            exp_annotations:
+              summary: "Prometheus cannot reach Alertmanager (alertmanager:9093)"
+              description: "No alert is delivered while it lasts; they show only on Prometheus' alerts page and in Grafana."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/alerting.md#alertmanager-down"
+
+  - name: a failed notification fires at once and clears 15 minutes later
+    interval: 1m
+    input_series:
+      # Alertmanager registers every integration and reason at 0.
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager",instance="alertmanager:9093",integration="webhook",reason="other"}'
+        values: '0 0 1 1x20'
+      - series: 'alertmanager_notifications_failed_total{job="alertmanager",instance="alertmanager:9093",integration="email",reason="other"}'
+        values: '0x22'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: VramgateNotificationsFailing
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: VramgateNotificationsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: alertmanager
+              instance: alertmanager:9093
+              integration: webhook
+              reason: other
+            exp_annotations:
+              summary: "Alertmanager could not deliver webhook notifications in the last 15 minutes"
+              description: "No receiver URL (secrets/alertmanager_webhook_url is empty), or the receiver is unreachable or refuses them. Alertmanager's log has the error."
+              runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/alerting.md#notifications-failing"
+      - eval_time: 18m
+        alertname: VramgateNotificationsFailing
+        exp_alerts: []

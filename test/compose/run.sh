@@ -33,6 +33,9 @@ PROBE_IMAGE=caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031f
 RUN_ID=$(openssl rand -hex 4)
 PROJECT=vramgate-test-$RUN_ID
 REGISTRY=$PROJECT-registry
+# The receiver of Alertmanager's webhook (test/compose/alert-receiver.py), on
+# the alert-egress network.
+RECEIVER=$PROJECT-alert-receiver
 FAKE= # 127.0.0.1:<registry port>/vramgate-fakeruntime:test-$RUN_ID, once the registry runs
 # The socket the docker CLI uses (DOCKER_HOST=unix://…), for its group.
 DOCKER_SOCKET=/var/run/docker.sock
@@ -95,6 +98,8 @@ cleanup() {
     "$TMP/vramgate" models deactivate --all --timeout 60s --admin-socket "$VRAMGATE_RUN/admin.sock" >/dev/null 2>&1 || true
   fi
   docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" | xargs -r docker rm -f >/dev/null || true
+  # Before down: it holds the alert-egress network.
+  docker rm -f "$RECEIVER" >/dev/null 2>&1 || true
   # --profile tools: also the egress network, created for the positive control.
   compose --profile tools down -v --remove-orphans >/dev/null 2>&1 || true
   docker rm -fv "$REGISTRY" >/dev/null 2>&1 || true
@@ -234,6 +239,31 @@ tlsprobe() {
   docker run --rm --network "vramgate-test-$RUN_ID-${TLSPROBE_NET:-control}" --user "$VRAMGATE_UID:$VRAMGATE_GID" --read-only --cap-drop ALL \
     --security-opt no-new-privileges "${mounts[@]}" --entrypoint python3 "$LITELLM_IMAGE" /tlsprobe.py "$@"
 }
+
+check "alerting: with no receiver URL a notification fails; then the receiver gets one"
+# amtool in Alertmanager's container posts an alert as Prometheus does.
+am() { compose exec -T alertmanager "$@"; }
+am_alert() { am amtool --alertmanager.url=http://127.0.0.1:9093 alert add "$1" severity=warning "run=$RUN_ID" >/dev/null; }
+am_failed() { am wget -q -T 5 -O - http://127.0.0.1:9093/metrics | awk '/^alertmanager_notifications_failed_total\{integration="webhook"/ { n += $2 } END { print n + 0 }'; }
+docker run -d --name "$RECEIVER" --network "vramgate-test-$RUN_ID-alert-egress" --user 65534:65534 --read-only --cap-drop ALL \
+  --security-opt no-new-privileges -v "$PWD/test/compose/alert-receiver.py:/alert-receiver.py:ro" \
+  --entrypoint python3 "$LITELLM_IMAGE" -I /alert-receiver.py >/dev/null
+[ ! -s "$VRAMGATE_SECRETS/alertmanager_webhook_url" ] || fail "init-secrets.sh wrote a webhook URL"
+am_alert VramgateComposeTestNoURL
+# The group waits 30 s (group_wait) before its first notification.
+for _ in $(seq 1 90); do
+  [ "$(am_failed)" -ge 1 ] && break
+  sleep 1
+done
+[ "$(am_failed)" -ge 1 ] || fail "no failed webhook notification within 90 s of an alert with an empty URL"
+compose logs alertmanager >"$TMP/alertmanager.log" 2>&1
+grep -q "webhook URL is empty" "$TMP/alertmanager.log" || fail "Alertmanager's log does not say the URL is empty: $(tail -c 600 "$TMP/alertmanager.log")"
+# Written in place, as the deploy README says: the bind-mounted secret is
+# the same file, and Alertmanager reads it for each notification.
+printf 'http://%s:8080/hook' "$RECEIVER" >"$VRAMGATE_SECRETS/alertmanager_webhook_url"
+am_alert VramgateComposeTest
+# Checked before the restarts below: the receiver must get this alert and
+# Prometheus' VramgateNotificationsFailing (fired by the failure above).
 
 # Continuous load through the whole chain while the other checks run: two
 # loops, each request on a new connection to the edge. Leaves live 1 min
@@ -459,7 +489,7 @@ if compose exec -T litellm python3 -c "import urllib.request; urllib.request.url
   fail "litellm reached 1.1.1.1"
 fi
 
-check "egress: nothing but pull reaches the internet (TCP to 1.1.1.1:443, DNS of a public name)"
+check "egress: nothing but pull and Alertmanager reaches the internet (TCP to 1.1.1.1:443, DNS of a public name)"
 # The positive control first: the same probe on the egress network (pull's,
 # created for this without starting pull) connects, if this host has
 # internet access.
@@ -476,6 +506,12 @@ elif [ -n "${CI:-}" ] || [ "${ONLINE:-}" = 1 ]; then
   fail "positive control: the probe on the egress network got '$got', not 'tcp dns' (CI or ONLINE=1 is set)"
 else
   echo "NOTE: the probe on the egress network got '$got', not 'tcp dns': this host has no internet access, so the blocks below are not shown against a reachable target (ONLINE=1 makes this a failure)"
+fi
+# Alertmanager's namespace is the other way out, for its notifications
+# (alert-egress); reported like the positive control.
+got=$(probe "$(compose ps -q alertmanager)" "$egress" | xargs)
+if [ "$got" != "tcp dns" ] && { [ -n "${CI:-}" ] || [ "${ONLINE:-}" = 1 ]; }; then
+  fail "Alertmanager's namespace got '$got', not 'tcp dns' (CI or ONLINE=1 is set)"
 fi
 # In each component's network namespace (a probe shares it: vramgate and the
 # runtime are distroless). The caddy sidecar's is Caddy's: on the edge
@@ -635,7 +671,9 @@ got=$(TLSPROBE_CERTS=litellm tlsprobe get vramgate 8090 /metrics /certs/litellm 
 refused "vramgate:8090/metrics without a client certificate" CERTIFICATE_REQUIRED "$(tlsprobe get vramgate 8090 /metrics)"
 
 check "metrics: the alert rules are loaded and evaluated; no lifecycle or admin API"
-# Every rule of rules.yml, evaluated without error; none active, the
+# Every rule of rules.yml, evaluated without error; none active but the
+# watchdog (always firing) and VramgateNotificationsFailing (the failed
+# notification of the alerting check), the
 # certificate alerts included: one-minute leaves warn at a quarter of their
 # lifetime (vramgate_cert_warning_seconds, 15 s), and they renew with 20 s
 # left. A renewal a few seconds late can leave a leaf under 15 s at one
@@ -649,15 +687,19 @@ for _ in $(seq 1 60); do
 done
 [ "$(jq -r '[.data.groups[].rules[] | select(.health == "ok" and (.lastEvaluation | startswith("0001") | not)) | .name] | sort | join(" ")' "$TMP/rules") " = "$want_rules" ] ||
   fail "not every alert rule is loaded and evaluated ($want_rules): $(jq -c '[.data.groups[].rules[] | {name, health, lastEvaluation, lastError}]' "$TMP/rules" | head -c 600)"
-active() { jq '[.data.groups[].rules[] | select(.state != "inactive")] | length' "$TMP/rules"; }
+expected='["VramgateNotificationsFailing", "VramgateWatchdog"]'
+others() { jq --argjson x "$expected" '[.data.groups[].rules[] | select(.name as $n | $x | index($n) | not)]' "$TMP/rules"; }
+active() { others | jq '[.[] | select(.state != "inactive")] | length'; }
 deadline=$((SECONDS + 45))
 until [ "$(active)" = 0 ] || [ "$SECONDS" -ge "$deadline" ] ||
-  [ "$(jq '[.data.groups[].rules[] | select(.state == "firing")] | length' "$TMP/rules")" != 0 ]; do
+  [ "$(others | jq '[.[] | select(.state == "firing")] | length')" != 0 ]; do
   sleep 1
   prom_rules >"$TMP/rules"
 done
 [ "$(active)" = 0 ] ||
-  fail "alerts are active: $(jq -c '[.data.groups[].rules[] | select(.state != "inactive") | {name, state, alerts}]' "$TMP/rules" | head -c 600)"
+  fail "alerts are active: $(others | jq -c '[.[] | select(.state != "inactive") | {name, state, alerts}]' | head -c 600)"
+jq -e '[.data.groups[].rules[] | select(.name == "VramgateWatchdog" and .state == "firing")] | length == 1' "$TMP/rules" >/dev/null ||
+  fail "VramgateWatchdog is not firing: $(jq -c '[.data.groups[].rules[] | select(.name == "VramgateWatchdog")]' "$TMP/rules" | head -c 300)"
 # The certificate rules compare two series that both arrive.
 [ "$(promq 'vramgate_cert_expiry_seconds{service="litellm"} - vramgate_cert_warning_seconds{service="litellm"}' | jq length)" = 1 ] ||
   fail "no vramgate_cert_warning_seconds for litellm: $(promq 'vramgate_cert_warning_seconds')"
@@ -809,6 +851,29 @@ stored=$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE $(
 compose exec -T postgres pg_dump -U litellm -d litellm --data-only >"$TMP/dump.sql"
 grep -q "$PROMPT" "$TMP/dump.sql" && fail "the prompt text is stored in the database"
 echo "$rows spend log rows, no prompt or response stored"
+
+check "alerting: Prometheus reaches Alertmanager, which delivers to the receiver (but not the watchdog)"
+received() { docker logs "$RECEIVER" 2>/dev/null | jq -s --arg a "$1" '[.[].alerts[] | select(.labels.alertname == $a and .status == "firing")] | length'; }
+for _ in $(seq 1 150); do
+  [ "$(received VramgateComposeTest)" -ge 1 ] && [ "$(received VramgateNotificationsFailing)" -ge 1 ] && break
+  sleep 1
+done
+[ "$(received VramgateComposeTest)" -ge 1 ] || fail "the receiver did not get VramgateComposeTest: $(docker logs "$RECEIVER" 2>&1 | tail -c 600)"
+# Fired by Prometheus from Alertmanager's own metrics: the whole path.
+[ "$(received VramgateNotificationsFailing)" -ge 1 ] ||
+  fail "the receiver did not get Prometheus' VramgateNotificationsFailing: $(docker logs "$RECEIVER" 2>&1 | tail -c 600)"
+[ "$(received VramgateWatchdog)" = 0 ] || fail "the watchdog reached the receiver (it is routed to none)"
+am wget -q -T 5 -O - 'http://127.0.0.1:9093/api/v2/alerts?filter=alertname%3D%22VramgateWatchdog%22' >"$TMP/am-alerts"
+jq -e 'length == 1' "$TMP/am-alerts" >/dev/null || fail "Alertmanager has no VramgateWatchdog from Prometheus: $(head -c 300 "$TMP/am-alerts")"
+[ "$(promq 'up{job="alertmanager"}' | jq -r '.[0].value[1]')" = 1 ] || fail "Prometheus does not scrape Alertmanager: $(promq 'up')"
+# Alertmanager reaches Prometheus' network only: not the control network's
+# services, nor the orchestrator.
+AM_CID=$(compose ps -q alertmanager)
+for target in "vramgate 8090" "litellm 4443" "postgres 5432"; do
+  if probe "$AM_CID" "nc -z -w 3 $target" >/dev/null 2>&1; then
+    fail "Alertmanager reaches $target"
+  fi
+done
 
 check "restarts: Caddy and LiteLLM restarted outside compose rejoin their sidecars' namespaces"
 # docker restart, as the restart policy does after a crash or an OOM kill:

@@ -27,6 +27,7 @@ type service struct {
 	Ports       []string `yaml:"ports"`
 	Networks    networks `yaml:"networks"`
 	Command     []string `yaml:"command"`
+	Tmpfs       []string `yaml:"tmpfs"`
 }
 
 // networks are the networks of a service, in the short (list) or long
@@ -303,6 +304,9 @@ func TestNetworks(t *testing.T) {
 		"docker-api": {Name: "vramgate-docker-api", Internal: true},
 		"egress":     {Name: "vramgate-egress"},
 		"grafana":    {Name: "vramgate-grafana", Internal: true},
+		"alerting":   {Name: "vramgate-alerting", Internal: true},
+		// Alertmanager's way to the receiver of its notifications.
+		"alert-egress": {Name: "vramgate-alert-egress"},
 	}
 	if got := slices.Sorted(maps.Keys(f.Networks)); !slices.Equal(got, slices.Sorted(maps.Keys(want))) {
 		t.Errorf("networks %v, want %v", got, slices.Sorted(maps.Keys(want)))
@@ -340,8 +344,11 @@ func TestNetworks(t *testing.T) {
 		// Internal only: Grafana has no way out (it phones home by default),
 		// and the control network does not reach it: its network has only
 		// Prometheus and Caddy's namespace.
-		"prometheus": {"control", "grafana"},
+		"prometheus": {"alerting", "control", "grafana"},
 		"grafana":    {"grafana"},
+		// Prometheus' alerts in, notifications out; no other service is
+		// on either network.
+		"alertmanager": {"alert-egress", "alerting"},
 	}
 	if got := slices.Sorted(maps.Keys(f.Services)); !slices.Equal(got, slices.Sorted(maps.Keys(members))) {
 		t.Fatalf("services %v, want %v", got, slices.Sorted(maps.Keys(members)))
@@ -488,6 +495,17 @@ func TestTestOverlay(t *testing.T) {
 			t.Errorf("overlay network %s sets %v, want only its name", name, got)
 		}
 	}
+	// Every network gets a name of the run, so a test never joins a deployed
+	// stack's; the runtime network's comes from VRAMGATE_RUNTIME_NETWORK.
+	var want []string
+	for name := range load(t).Networks {
+		if name != "runtime" {
+			want = append(want, name)
+		}
+	}
+	if got := slices.Sorted(maps.Keys(overlay.Networks)); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+		t.Errorf("overlay renames the networks %v, want %v", got, slices.Sorted(slices.Values(want)))
+	}
 }
 
 // wiring pins the security-relevant settings of design §6.2 per service:
@@ -551,6 +569,8 @@ var wantSecrets = map[string][]string{
 	"vramgate": {"ca_passphrase"},
 	"ca":       {"ca_passphrase", "ca_root_passphrase"},
 	"grafana":  {"grafana_admin_password"},
+	// The receiver's URL, which may carry a token.
+	"alertmanager": {"alertmanager_webhook_url"},
 }
 
 // wantMounts are, per service, the mounts from the data directory, the
@@ -601,6 +621,10 @@ var wantVolumes = map[string][]string{
 		"./grafana/dashboards>/etc/grafana/dashboards:ro",
 		"grafana-data>/var/lib/grafana",
 	},
+	// Alertmanager its configuration only (its storage is a tmpfs).
+	"alertmanager": {
+		"${VRAMGATE_ALERTMANAGER_CONFIG:-./alertmanager/alertmanager.yml}>/etc/alertmanager/alertmanager.yml:ro",
+	},
 }
 
 // wantCommands are commands pinned whole. Prometheus: no lifecycle or admin
@@ -608,6 +632,14 @@ var wantVolumes = map[string][]string{
 var wantCommands = map[string][]string{
 	// The image's command, which the entrypoint above replaces.
 	"caddy": {"caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"},
+	// Alertmanager: no cluster (gossip) listener, which listens on all
+	// addresses by default.
+	"alertmanager": {
+		"--config.file=/etc/alertmanager/alertmanager.yml",
+		"--storage.path=/alertmanager",
+		"--web.listen-address=0.0.0.0:9093",
+		"--cluster.listen-address=",
+	},
 	"prometheus": {
 		"--config.file=/etc/prometheus/prometheus.yml",
 		"--storage.tsdb.path=/prometheus",
@@ -624,6 +656,7 @@ var serviceUsers = map[string]string{
 	"caddy":        "${VRAMGATE_CADDY_UID:-64180}:${VRAMGATE_CADDY_GID:-64180}",
 	"litellm":      "${VRAMGATE_LITELLM_UID:-64181}:${VRAMGATE_LITELLM_GID:-64181}",
 	"docker-proxy": "${VRAMGATE_DOCKER_PROXY_UID:-64182}:${VRAMGATE_DOCKER_PROXY_GID:-64182}",
+	"alertmanager": "${VRAMGATE_ALERTMANAGER_UID:-64183}:${VRAMGATE_ALERTMANAGER_GID:-64183}",
 }
 
 // grafanaUser is the Grafana image's own uid, with a group of the same
@@ -850,6 +883,13 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 				bad("grafana: environment %s=%q is not expected", k, env[k])
 			}
 		}
+	}
+	// Alertmanager's storage is a tmpfs of its own account (the image's
+	// /alertmanager belongs to nobody).
+	if got, want := f.Services["alertmanager"].Tmpfs, []string{
+		"/alertmanager:uid=${VRAMGATE_ALERTMANAGER_UID:-64183},gid=${VRAMGATE_ALERTMANAGER_GID:-64183},mode=0700",
+	}; !slices.Equal(got, want) {
+		bad("alertmanager: tmpfs %v, want %v", got, want)
 	}
 	// The ca tool sees the pki dir and the root key directory at their host
 	// paths, so --data-dir checks the host's layout.

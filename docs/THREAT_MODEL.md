@@ -15,7 +15,7 @@ The model assumes:
 - **The host is trusted.** Root, members of the `docker` group and anyone who can write the data directory, the catalog or `deploy/compose/` control vramgate completely. Docker group membership is root on the host.
 - **The operator is trusted.** Members of the `vramgate` group may use the admin socket and read `pki/`. Whoever owns `deploy/compose/secrets/` holds every secret of the stack.
 - **The host runs Docker Engine 28 or later with CDI**, as the deploy README requires. On older engines, LAN hosts that route to a bridge subnet can reach published ports directly.
-- **Two dedicated system accounts** run the stack: `vramgate` (orchestrator, sidecars, Prometheus, `pull`) and `vramgate-ca` (the `ca` tool). Neither is a personal login. Caddy, LiteLLM and the socket proxy run as uids of their own (64180-64182 by default) that no host account or daemon uses.
+- **Two dedicated system accounts** run the stack: `vramgate` (orchestrator, sidecars, Prometheus, `pull`) and `vramgate-ca` (the `ca` tool). Neither is a personal login. Caddy, LiteLLM, the socket proxy and Alertmanager run as uids of their own (64180-64183 by default) that no host account or daemon uses.
 - **The Hugging Face Hub and the image registries are trusted for what they publish under a pin**: a commit SHA for weights, a digest for images. vramgate checks that it got what the pin names, not that the pinned content is benign.
 - **Clients reach only the published HTTPS port.** The admin listener (`127.0.0.1:4001`) and Grafana's listener (`127.0.0.1:13000`) are on the host's loopback.
 - **The root CA key and its passphrase are off the machine** except while the intermediate is renewed (yearly).
@@ -34,6 +34,7 @@ The model assumes:
 | Intermediate CA key and `ca_passphrase` | `pki/intermediate.key` (encrypted, `0640`, group `vramgate`); `secrets/ca_passphrase`; decrypted in the orchestrator's memory | the orchestrator; key file: the `vramgate` group; passphrase: the secrets' owner | any identity can be minted until the intermediate is renewed |
 | Leaf keys | `certs/<service>/current/key.pem` (`0600`, dirs `0700`, owner `vramgate`); the orchestrator's own leaf only in memory | the `vramgate` uid | impersonation of that service for at most 7 days |
 | Edge TLS key | `tls/key.pem` | the operator; Caddy | impersonation of the gateway to clients |
+| Alert receiver URL | `secrets/alertmanager_webhook_url` (a token in it, perhaps); Alertmanager's memory | the secrets' owner; Alertmanager's own uid (`VRAMGATE_ALERTMANAGER_UID`, 64183) | forged or suppressed notifications at the receiver |
 | Admin socket | `/run/vramgate/admin.sock` (`0660`, run dir `0750`, group `vramgate`) | the `vramgate` group | control of the models: load, unload, swap, disable |
 | State | `state.json` (modes, aliases, learned VRAM) | the `vramgate` uid | wrong aliases or reservations after a restart |
 | The GPU host | — | — | the orchestrator's Docker access and host PID namespace make it the path to the host |
@@ -59,7 +60,7 @@ The model assumes:
 flowchart LR
     client(["API clients<br/>virtual key"])
     op(["Operator<br/>SSH to the host"])
-    inet(["Internet<br/>Hugging Face · registries"])
+    inet(["Internet<br/>Hugging Face · registries · alert receiver"])
 
     subgraph host["GPU host"]
         lo{{"host loopback<br/>127.0.0.1:4001 admin · 127.0.0.1:13000 Grafana"}}
@@ -80,6 +81,7 @@ flowchart LR
         vg["vramgate serve<br/>pid host · GPU"]
         prom["Prometheus"]
         graf["Grafana"]
+        am["Alertmanager"]
         sp["docker-proxy"]
         rt["runtime containers"]
         pull["pull · one-shot"]
@@ -98,6 +100,8 @@ flowchart LR
     prom ==>|"control · mTLS prometheus to /metrics"| vg
     graf -->|"grafana · plain HTTP"| prom
     caddy -->|"grafana · plain HTTP"| graf
+    prom -->|"alerting · plain HTTP"| am
+    am -->|"alert-egress · webhook"| inet
     sock --> vg
     vg -->|"docker-api · plain HTTP"| sp
     sp -->|"Docker socket"| dockerd
@@ -122,7 +126,9 @@ Thick arrows are mutual TLS, dotted ones file access.
 | `runtime` | yes | the orchestrator, every runtime container | the runtimes. No member reaches the internet |
 | `docker-api` | yes | the orchestrator, docker-proxy | the Docker API, filtered by the proxy |
 | `grafana` | yes | Grafana, Prometheus, caddy-sidecar (Caddy's `:13000` site) | Grafana's login and its queries to Prometheus; the control network does not reach Grafana |
-| `egress` | no | `pull` | the only container path to the internet. `pull` mounts only the model store |
+| `egress` | no | `pull` | a container path to the internet. `pull` mounts only the model store |
+| `alerting` | yes | Prometheus, Alertmanager | the alerts. Alertmanager reaches no other component |
+| `alert-egress` | no | Alertmanager | the other container path to the internet, to the receiver of the notifications |
 | none | — | the `ca` tool | `network_mode: none` |
 
 `TestNetworks` in [`deploy/compose/compose_test.go`](../deploy/compose/compose_test.go) pins the names, the `internal` flags and every service's networks.
@@ -140,6 +146,8 @@ Thick arrows are mutual TLS, dotted ones file access.
 | Prometheus → orchestrator `:8090/metrics` | `control` | mutual TLS 1.3 | server: `/metrics` only for `prometheus`; client expects `vramgate` (`server_name`) |
 | LiteLLM → Postgres `:5432` | `control` | plain TCP | password |
 | Grafana → Prometheus `:9090` | `grafana` | plain HTTP | none (Prometheus' API has no authentication; it is on `control` too) |
+| Prometheus → Alertmanager `:9093` | `alerting` | plain HTTP | none (Alertmanager's API has no authentication; only Prometheus shares the network) |
+| Alertmanager → receiver | `alert-egress` | as the URL says (use HTTPS) | what the URL carries (a token in it, or none) |
 | admin → Caddy's Grafana site → Grafana `:3000` | host loopback `127.0.0.1:13000`, then `grafana` | plain HTTP, reached through SSH | Grafana's admin login |
 | orchestrator → docker-proxy `:2375` | `docker-api` | plain HTTP | source name (`-allowfrom=vramgate`) and the path allowlist |
 | docker-proxy → Docker | the socket, bind-mounted read-only, socket group | — | — |
@@ -165,7 +173,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | R | A request cannot be tied to its usage record | JSON access log; the request UUID is LiteLLM's `litellm_call_id` | `Caddyfile` (`access_log`); run.sh "privacy" |
 | I | Keys end up in logs; LiteLLM's response headers leak its version, `api_base` or spend; weak TLS | Key headers and query strings dropped from the access log; `X-Litellm-*` and `Llm_provider-*` response headers removed; TLS 1.2 minimum; HSTS and security headers | `Caddyfile`; run.sh "access log: no key …", "edge: no x-litellm-* response headers …", "edge: TLS 1.1 is refused, TLS 1.2 accepted" |
 | I | A control member uses Caddy's admin site to reach LiteLLM's whole API as `caddy` | Caddy binds only the edge address; with the address unset it listens nowhere | `bind {$VRAMGATE_EDGE_IP}`; `TestCaddyBindsEdgeOnly`; run.sh "edge: Caddy is unreachable from the control network …" |
-| I | A compromised Caddy sends the plaintext it sees out | The edge network does not masquerade; Caddy's namespace has no DNS server for public names; the sites' upstreams are pinned | `TestNetworks` (`driver_opts`), `TestServicePolicy` (`dns`), `TestCaddyUpstreams`; run.sh "egress: nothing but pull reaches the internet …"; one-way packets: residual (section 6, item 17) |
+| I | A compromised Caddy sends the plaintext it sees out | The edge network does not masquerade; Caddy's namespace has no DNS server for public names; the sites' upstreams are pinned | `TestNetworks` (`driver_opts`), `TestServicePolicy` (`dns`), `TestCaddyUpstreams`; run.sh "egress: nothing but pull and Alertmanager reaches the internet …"; one-way packets: residual (section 6, item 17) |
 | D | Large or slow requests | 10 MB JSON and 26 MB upload limits; header, body and idle timeouts | `Caddyfile` (`request_body`, `timeouts`); run.sh "edge: an 11 MB JSON body is a 413 …" |
 | E | Caddy's admin API reconfigures it at run time | `admin off`, `persist_config off`; config mounted read-only | `Caddyfile`; `compose.yaml` |
 
@@ -190,7 +198,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | R | — | Postgres keeps no audit of its own; LiteLLM's records are the record of API use | — |
 | I | Usage data read in transit | Plain TCP on the internal `control` network; containers have no `NET_RAW` to sniff | `TestNetworks`; `cap_drop: [ALL]` |
 | D | Storage fills | Named volume on the host disk; nothing else writes to it | — |
-| E | — | Runs as uid 70 with tmpfs for its run and temp directories; no internet | `compose.yaml`; run.sh "egress: nothing but pull reaches the internet …" |
+| E | — | Runs as uid 70 with tmpfs for its run and temp directories; no internet | `compose.yaml`; run.sh "egress: nothing but pull and Alertmanager reaches the internet …" |
 
 ### Orchestrator (`vramgate serve`)
 
@@ -200,7 +208,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | T | Requests reach runtime endpoints (vLLM `/sleep`, speaches downloads) | Five routes only, each to its modalities; an ambiguous `model` field is refused | [`internal/proxy`](../internal/proxy); `TestUnknownPathIsNotFoundBeforeResolving`, `TestEveryRouteReachesItsModalities`, `TestJSONModelKeyMustBeUnambiguous` |
 | T | The catalog weakens runtime containers | Hardening is fixed in the backend; reserved runtime flags are refused; model mounts read-only | [`internal/backend/docker`](../internal/backend/docker); `TestStartPullsImageAndAppliesHardening`, `TestStartRejectsWritableMount`, the adapters' `TestContainerSpecRejectsReservedArgs` |
 | R | Admin actions without an actor | Every admin action is an audit event with the caller's uid and the result | [`internal/audit`](../internal/audit); `TestAdminRoundTripAndAudit`, `TestAdminCancelledCallAuditedAsPending` |
-| I | Prompts in logs or at runtimes' side doors; credentials forwarded | Request bodies are never logged; `Authorization`, cookies and API-key headers are stripped before runtimes; no internet | `TestForwardsRequestAndStripsCredentials`; run.sh "egress: nothing but pull reaches the internet …" |
+| I | Prompts in logs or at runtimes' side doors; credentials forwarded | Request bodies are never logged; `Authorization`, cookies and API-key headers are stripped before runtimes; no internet | `TestForwardsRequestAndStripsCredentials`; run.sh "egress: nothing but pull and Alertmanager reaches the internet …" |
 | I | The health listener tells too much | Only on the container's loopback; `/readyz` returns the status only | `--health-listen=127.0.0.1:8091` (default); `TestHealthHandler` |
 | D | Overload or a model that cannot fit | Bounded per-model queues (`max_queue` → `429`, `queue_timeout` → `504`), `503` with `Retry-After` for a model that cannot fit, `--max-upload-mib` | [`internal/scheduler`](../internal/scheduler) (property tests of the invariants), [`internal/proxy/errors.go`](../internal/proxy/errors.go); `TestUploadLimitIsSeparateFromJSONLimit` |
 | E | Its compromise reaches the host | Dedicated uid, no capabilities; Docker only through the proxy. It still shares the host PID namespace and can create containers (section 6) | [ADR 0006](adr/0006-host-pid-namespace-for-learned-vram.md), [ADR 0007](adr/0007-docker-socket-proxy-allowlist.md); `pid: host` allowed for this service only (`TestServicePolicy`) |
@@ -235,7 +243,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | S | Something other than the orchestrator calls a runtime | No ports published; only on the internal `runtime` network. Other runtimes on that network can (section 6) | `--runtime-network` in `compose.yaml`; `TestStartOnNetworkUsesContainerName` |
 | T | A runtime changes its weights or fetches others | Model mounted read-only; offline flags (`--offline`, `HF_HUB_OFFLINE=1`); catalog `args` that fetch weights or override vramgate's flags are refused | `TestStartRejectsWritableMount`, `TestContainerSpecRejectsReservedArgs` |
 | R | A crash leaves no trace | The last 30 log lines go into the orchestrator's log (`runtime_logs`) on a failed load or a crash | [`internal/scheduler/runtime.go`](../internal/scheduler/runtime.go), [`reconcile.go`](../internal/scheduler/reconcile.go) |
-| I | A runtime sends prompts out | No internet from `runtime` | run.sh "egress: nothing but pull reaches the internet …" |
+| I | A runtime sends prompts out | No internet from `runtime` | run.sh "egress: nothing but pull and Alertmanager reaches the internet …" |
 | D | A runtime eats host memory or crash-loops | `memory_mib` (default 16 GiB) and pids limits; restarts with backoff, then the circuit breaker | `TestStartMemoryLimit`; scheduler breaker (`internal/scheduler/core.go`) |
 | E | Container escape | uid 65534, read-only root, no capabilities, `no-new-privileges`, never privileged; the GPU through CDI exposes the NVIDIA kernel driver (section 6) | `TestStartPullsImageAndAppliesHardening` |
 
@@ -248,7 +256,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | R | — | — | — |
 | I | Metrics read by others | Plain HTTP API on `control` (for the scrape) and `grafana` without authentication: metrics (model ids, counts, latencies, VRAM, certificate expiry; no prompts), `/debug/pprof`, `/api/v1/status/*` | residual (section 6, item 5) |
 | D | TSDB fills; expensive queries | Retention in `prometheus.yml` (30 days or 10 GB); pids and 1 GB memory limits (an OOM kill restarts it) | `TestPrometheusConfig`; `TestServicePolicy`; expensive queries from control members: residual (section 6, item 5) |
-| E | — | Runs as the orchestrator's uid (design §6.2: it reads its key, `0600`, as the owner), read-only, no internet; its storage outside the data directory | `TestMTLSWiring`; `check-ca-settings.sh` (storage apart); run.sh "egress: nothing but pull reaches the internet …" |
+| E | — | Runs as the orchestrator's uid (design §6.2: it reads its key, `0600`, as the owner), read-only, no internet; its storage outside the data directory | `TestMTLSWiring`; `check-ca-settings.sh` (storage apart); run.sh "egress: nothing but pull and Alertmanager reaches the internet …" |
 
 ### Grafana
 
@@ -257,9 +265,20 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | S | Anonymous use, sign-up, or a guessed login | Anonymous access and sign-up off; the admin password from the secret `grafana_admin_password`; on its own network (`grafana`), reached only through Caddy's `127.0.0.1:13000` | `wantGrafanaEnv` (the whole environment, with mutations); `TestNetworks`; `TestCaddyUpstreams`; run.sh "Grafana: healthy behind its listener, the datasource and the dashboard provisioned, no anonymous access", "edge: Caddy is unreachable from the control network, …" (Grafana unreachable from control); lockout: residual (section 6, item 18) |
 | T | Dashboards or data sources changed | Provisioned from git, mounted read-only | `TestGrafanaProvisioning`; `wantVolumes` |
 | R | — | Grafana logs to the console (`GF_LOG_MODE=console`) | `wantGrafanaEnv` |
-| I | Phone-home | Analytics, update checks, gravatar, plugin catalog, news, snapshots and public dashboards off; no internet | `wantGrafanaEnv`; run.sh "egress: nothing but pull reaches the internet …" (its log is also searched for phone-home attempts, weak evidence) |
+| I | Phone-home | Analytics, update checks, gravatar, plugin catalog, news, snapshots and public dashboards off; no internet | `wantGrafanaEnv`; run.sh "egress: nothing but pull and Alertmanager reaches the internet …" (its log is also searched for phone-home attempts, weak evidence) |
 | D | — | pids and memory limits | `TestServicePolicy` |
 | E | — | uid and gid 472 (not root's group, not the orchestrator's uid), read-only root, tmpfs `/tmp` | `grafanaUser` in `TestMTLSWiring`; `TestServicePolicy` |
+
+### Alertmanager
+
+| | Threat | Mitigation | Enforced by |
+|---|---|---|---|
+| S | Forged alerts or silences | Its API is reached only from the `alerting` network (Prometheus) and inside its own container; not published | `TestNetworks`; run.sh "alerting: Prometheus reaches Alertmanager, …" (it reaches neither the orchestrator, LiteLLM nor Postgres) |
+| T | Routing or receivers changed at run time | Configuration from git (or the operator's `VRAMGATE_ALERTMANAGER_CONFIG`), mounted read-only; the command pinned whole | `wantVolumes`, `wantCommands`; `amtool check-config` (`make prometheus-check`) |
+| R | — | Every failed delivery logged, counted (`alertmanager_notifications_failed_total`) and alerted on (`VramgateNotificationsFailing`) | `rules_test.yml`; run.sh "alerting: with no receiver URL a notification fails; …" |
+| I | Alert contents or the webhook URL sent elsewhere | Alerts hold labels and annotations (model ids, services, instances), no prompts or keys; the URL is a secret file of its own account (`VRAMGATE_ALERTMANAGER_UID`) | `wantSecrets`, `serviceUsers`, `check-ca-settings.sh`; a compromised Alertmanager with internet access: residual (section 6, item 12) |
+| D | Notifications lost | `VramgateAlertmanagerDown`, `VramgateNotificationsFailing`; `VramgateWatchdog` for a dead man's switch outside the host; silences and the notification log are lost on restart (tmpfs) | `rules_test.yml`; run.sh "alerting: …" |
+| E | — | Its own uid and gid (not the image's `nobody`), read-only root, no capabilities, pids and memory limits, no cluster listener | `serviceUsers`; `TestServicePolicy`; `wantCommands` (`--cluster.listen-address=`) |
 
 ### The `ca` tool
 
@@ -298,12 +317,12 @@ These remain by design or for now. Each is also where an attacker would look fir
 9. **The model supply chain trusts the hub and the pin.** vramgate checks each file against the SHA-256 (or git blob id) the hub publishes for the pinned commit, so transport and CDN tampering are caught, but the hub's own answer is trusted. A commit pinned by the operator can hold malicious weights in an allowed format; the runtimes' parsers (GGUF, safetensors, tokenizers) are the attack surface. Images are pinned by digest and trusted as their publishers built them.
 10. **The GPU is shared.** Every runtime gets the NVIDIA device through CDI, so the NVIDIA kernel driver is an attack surface from each runtime.
 11. **A sidecar restarted alone takes its component down for a while.** After a sidecar crash, its restart policy gives it a new network namespace while Caddy or LiteLLM stays in the old one, without networks. The component's entrypoint (`follow-sidecar.sh`) stops it after three checks 10 s apart find nothing listening on the sidecar's port, and the restart policy starts it in the new namespace: the edge answers `502` for about 30 s plus the component's start. A sidecar that crashes over and over keeps the edge down; its log and `unhealthy` status show it.
-12. **No Alertmanager.** The alert rules ([`rules.yml`](../deploy/compose/prometheus/rules.yml)) fire in Prometheus and show in Grafana; nothing sends them anywhere. Until then, run `vramgate health` from cron (deploy README, [mTLS](../deploy/compose/README.md#mtls)).
+12. **Alertmanager has internet access.** It must reach the receiver of its notifications, so it is on `alert-egress`, a network with a way out, as `pull` is on `egress`. It holds the alerts (labels and annotations: model ids, services, instances; no prompts or keys) and the webhook URL, which may carry a token; a compromised Alertmanager could send them anywhere. It shares a network only with Prometheus, and its API has no authentication: anything in Prometheus' namespace can add or silence alerts. While `secrets/alertmanager_webhook_url` is empty, no alert reaches anyone (`VramgateNotificationsFailing` then fires, and shows in Prometheus and Grafana).
 13. **Budgets count only priced models.** `max_budget` is charged at the catalog's per-model prices (`price`, rendered by `litellm-config`); a model without one costs 0, so a key limited only by a budget can use it without limit. An alias costs the most of any model of its modality. Spend is checked before a request, so the request that crosses the budget completes; streamed requests are counted when they end. Rate-limit counters live in LiteLLM's memory and restart from zero with it.
 14. **The audit log is the orchestrator's stdout.** It lives as long as Docker's log driver keeps it and is not tamper-evident. Ship it elsewhere if it must survive the host.
 15. **No rate limit before authentication.** Caddy has size limits and timeouts but no request rate limit; a flood of unauthenticated requests reaches LiteLLM's key check.
 16. **Escape hatches.** `--mtls=permissive` accepts clients without a certificate (health stays `degraded`, `compose_test.go` fails while it is in `compose.yaml`); `--mtls off` is for host development only.
-17. **Caddy's namespace is not cut off like the internal ones.** The edge network cannot be internal (Docker publishes no ports from internal networks). It does not masquerade (`com.docker.network.bridge.enable_ip_masquerade: "false"`, pinned by `TestNetworks`) and the caddy sidecar's DNS server is its own loopback (`dns: ["127.0.0.1"]`, pinned by `TestServicePolicy`), so a connection out gets no answer and public names do not resolve (run.sh "egress: nothing but pull reaches the internet …" probes Caddy's namespace like the others). But a packet with the private source address still leaves through the host's uplink: a compromised Caddy, which sees requests in plaintext, could send data one way (to a router that translates any source, or a LAN peer with a route back), and it reaches the host's own addresses. A host firewall rule for `VRAMGATE_EDGE_SUBNET` (drop forwarded traffic from it except replies to published ports) closes that; vramgate does not install one.
+17. **Caddy's namespace is not cut off like the internal ones.** The edge network cannot be internal (Docker publishes no ports from internal networks). It does not masquerade (`com.docker.network.bridge.enable_ip_masquerade: "false"`, pinned by `TestNetworks`) and the caddy sidecar's DNS server is its own loopback (`dns: ["127.0.0.1"]`, pinned by `TestServicePolicy`), so a connection out gets no answer and public names do not resolve (run.sh "egress: nothing but pull and Alertmanager reaches the internet …" probes Caddy's namespace like the others). But a packet with the private source address still leaves through the host's uplink: a compromised Caddy, which sees requests in plaintext, could send data one way (to a router that translates any source, or a LAN peer with a route back), and it reaches the host's own addresses. A host firewall rule for `VRAMGATE_EDGE_SUBNET` (drop forwarded traffic from it except replies to published ports) closes that; vramgate does not install one.
 18. **Grafana's login can be locked.** Grafana is on its own network (`grafana`: Grafana, Prometheus, Caddy's namespace), so of the containers only Caddy and Prometheus reach port 3000, and from the host only its loopback listener does. Its brute-force protection locks a user after repeated failed logins, so anyone with a shell on the host can keep `admin` locked out; `grafana cli admin reset-admin-password` inside the container (deploy README, Observability) still works.
 
 ## 7. Out of scope

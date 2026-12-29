@@ -3,7 +3,8 @@
 # Postgres password, the CA passphrase (the intermediate key, given to the
 # orchestrator), the root CA passphrase (the root key, given only to the
 # ca tool) and Grafana's admin password, one file each in DIR (default:
-# secrets/ next to this script). Existing files are kept: the Postgres
+# secrets/ next to this script), and an empty alertmanager_webhook_url for
+# the URL of the alerts' receiver, which only the operator knows. Existing files are kept: the Postgres
 # password is fixed in the database volume when it is first created, the
 # passphrases in the encrypted keys of vramgate ca init, and Grafana's
 # password in its volume when its admin user is created on the first start.
@@ -14,8 +15,8 @@
 #
 # Compose mounts file secrets with the host file's owner and mode, so the
 # files are 0644 (readable by the container users: LiteLLM's account,
-# Postgres' 70, Grafana's 472 and the vramgate account) inside a 0700
-# directory (not readable by other host users).
+# Postgres' 70, Grafana's 472, Alertmanager's account and the vramgate
+# account) inside a 0700 directory (not readable by other host users).
 #
 # Once VRAMGATE_CA_ROOT is set (in the environment or .env), it first runs
 # check-ca-settings.sh and refuses to write anything if the settings would
@@ -55,3 +56,7 @@ else
 fi
 write ca_passphrase "$(openssl rand -hex 32)"
 write grafana_admin_password "$(openssl rand -hex 24)"
+write alertmanager_webhook_url ""
+if [ ! -s "$dir/alertmanager_webhook_url" ]; then
+  echo "note: $dir/alertmanager_webhook_url is empty: alerts are not delivered until it holds the receiver's URL (README.md, Alerting)"
+fi

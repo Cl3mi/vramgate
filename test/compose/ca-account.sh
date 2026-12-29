@@ -12,12 +12,12 @@
 # back) does it, with only these two directories mounted.
 
 # ca_account: exports VRAMGATE_CA_UID and VRAMGATE_CA_GID; never the
-# defaults of Caddy's, LiteLLM's and the socket proxy's accounts
-# (64180-64182 in compose.yaml), which the tests keep.
+# defaults of Caddy's, LiteLLM's, the socket proxy's and Alertmanager's
+# accounts (64180-64183 in compose.yaml), which the tests keep.
 ca_account() {
   local id
   for id in $(seq 64000 64999); do
-    case $id in 64180 | 64181 | 64182) continue ;; esac
+    case $id in 64180 | 64181 | 64182 | 64183) continue ;; esac
     if ! getent passwd "$id" >/dev/null && ! getent group "$id" >/dev/null; then
       export VRAMGATE_CA_UID=$id VRAMGATE_CA_GID=$id
       return

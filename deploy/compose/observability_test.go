@@ -26,6 +26,15 @@ type promConfig struct {
 			} `yaml:"retention"`
 		} `yaml:"tsdb"`
 	} `yaml:"storage"`
+	Alerting struct {
+		Alertmanagers []struct {
+			StaticConfigs []struct {
+				Targets []string `yaml:"targets"`
+			} `yaml:"static_configs"`
+			Rest map[string]any `yaml:",inline"`
+		} `yaml:"alertmanagers"`
+		Rest map[string]any `yaml:",inline"`
+	} `yaml:"alerting"`
 	ScrapeConfigs []struct {
 		JobName       string `yaml:"job_name"`
 		Scheme        string `yaml:"scheme"`
@@ -40,11 +49,11 @@ type promConfig struct {
 	Rest   map[string]any `yaml:",inline"`
 }
 
-// prometheusViolations checks prometheus.yml: one scrape job, the
+// prometheusViolations checks prometheus.yml: two scrape jobs, the
 // orchestrator over mTLS with the certificate files of its own directory
-// and the orchestrator's name, nothing else (no remote write, no
-// Alertmanager, no other scrape target, no TLS opt-out), the rule file and
-// retention in the file.
+// and the orchestrator's name, and Alertmanager's metrics; alerts to
+// Alertmanager; nothing else (no remote write, no other scrape target or
+// Alertmanager, no TLS opt-out); the rule file and retention in the file.
 func prometheusViolations(t *testing.T, data []byte) []string {
 	t.Helper()
 	var c promConfig
@@ -54,7 +63,12 @@ func prometheusViolations(t *testing.T, data []byte) []string {
 	var v []string
 	bad := func(format string, args ...any) { v = append(v, fmt.Sprintf(format, args...)) }
 	if len(c.Rest) > 0 {
-		bad("prometheus.yml: top-level %v (only global, rule_files, storage, scrape_configs)", slices.Sorted(maps.Keys(c.Rest)))
+		bad("prometheus.yml: top-level %v (only global, rule_files, storage, alerting, scrape_configs)", slices.Sorted(maps.Keys(c.Rest)))
+	}
+	alertmanager := []string{"alertmanager:9093"}
+	if a := c.Alerting; len(a.Rest) > 0 || len(a.Alertmanagers) != 1 || len(a.Alertmanagers[0].Rest) > 0 ||
+		len(a.Alertmanagers[0].StaticConfigs) != 1 || !slices.Equal(a.Alertmanagers[0].StaticConfigs[0].Targets, alertmanager) {
+		bad("prometheus.yml: alerting %+v, want exactly the alertmanager %v", a, alertmanager)
 	}
 	if !slices.Equal(c.RuleFiles, []string{"rules.yml"}) {
 		bad("prometheus.yml: rule_files %v, want [rules.yml]", c.RuleFiles)
@@ -62,9 +76,15 @@ func prometheusViolations(t *testing.T, data []byte) []string {
 	if r := c.Storage.TSDB.Retention; r.Time == "" || r.Size == "" {
 		bad("prometheus.yml: storage.tsdb.retention %+v, want a time and a size", r)
 	}
-	if len(c.ScrapeConfigs) != 1 {
-		bad("prometheus.yml: %d scrape configs, want 1 (vramgate)", len(c.ScrapeConfigs))
+	if len(c.ScrapeConfigs) != 2 {
+		bad("prometheus.yml: %d scrape configs, want 2 (vramgate, alertmanager)", len(c.ScrapeConfigs))
 		return v
+	}
+	// Alertmanager's own metrics: plain HTTP on the alerting network, which
+	// only Prometheus and Alertmanager share.
+	if am := c.ScrapeConfigs[1]; am.JobName != "alertmanager" || am.Scheme != "" || am.MetricsPath != "" || am.TLSConfig != nil ||
+		len(am.Rest) > 0 || len(am.StaticConfigs) != 1 || !slices.Equal(am.StaticConfigs[0].Targets, alertmanager) {
+		bad("prometheus.yml: second job %+v, want alertmanager with the target %v and nothing else", am, alertmanager)
 	}
 	s := c.ScrapeConfigs[0]
 	if s.JobName != "vramgate" || s.Scheme != "https" || s.MetricsPath != "/metrics" {
@@ -116,9 +136,22 @@ func TestPrometheusConfigRejects(t *testing.T) {
 		{"another target", func(d map[string]any) {
 			job(d)["static_configs"] = []any{map[string]any{"targets": []any{"vramgate:8090", "litellm:4443"}}}
 		}, "prometheus.yml: targets"},
-		{"a second job", func(d map[string]any) {
+		{"a third job", func(d map[string]any) {
 			d["scrape_configs"] = append(d["scrape_configs"].([]any), map[string]any{"job_name": "x"})
-		}, "prometheus.yml: 2 scrape configs"},
+		}, "prometheus.yml: 3 scrape configs"},
+		{"another target of the alertmanager job", func(d map[string]any) {
+			d["scrape_configs"].([]any)[1].(map[string]any)["static_configs"] = []any{map[string]any{"targets": []any{"litellm:4000"}}}
+		}, "prometheus.yml: second job"},
+		{"a proxy for the alertmanager job", func(d map[string]any) {
+			d["scrape_configs"].([]any)[1].(map[string]any)["proxy_url"] = "http://proxy:3128"
+		}, "prometheus.yml: second job"},
+		{"another alertmanager", func(d map[string]any) {
+			d["alerting"] = map[string]any{"alertmanagers": []any{map[string]any{"static_configs": []any{map[string]any{"targets": []any{"example.com:9093"}}}}}}
+		}, "prometheus.yml: alerting"},
+		{"alert relabeling", func(d map[string]any) {
+			d["alerting"].(map[string]any)["alert_relabel_configs"] = []any{map[string]any{"action": "drop"}}
+		}, "prometheus.yml: alerting"},
+		{"no alertmanager", func(d map[string]any) { delete(d, "alerting") }, "prometheus.yml: alerting"},
 		{"no retention", func(d map[string]any) { delete(d, "storage") }, "prometheus.yml: storage"},
 		{"proxy", func(d map[string]any) { job(d)["proxy_url"] = "http://proxy:3128" }, "prometheus.yml: scrape config sets"},
 	}
@@ -217,7 +250,8 @@ func TestObservabilityMetricNames(t *testing.T) {
 		}
 	}
 	// Design §9 / M6 decision 5: one alert per condition, on these series.
-	// The certificate alerts compare with the thresholds of health.
+	// The certificate alerts compare with the thresholds of health. The
+	// last three watch alerting itself.
 	for alert, uses := range map[string][]string{
 		"VramgateCertificateExpiring":    {`vramgate_cert_expiry_seconds{service!="intermediate-ca"}`, `< vramgate_cert_warning_seconds{service!="intermediate-ca"}`},
 		"VramgateIntermediateCAExpiring": {`vramgate_cert_expiry_seconds{service="intermediate-ca"}`, `< vramgate_cert_warning_seconds{service="intermediate-ca"}`},
@@ -226,6 +260,9 @@ func TestObservabilityMetricNames(t *testing.T) {
 		"VramgateRuntimeRestartLoop":     {"increase(vramgate_runtime_restarts_total[1h]) >= 2"},
 		"VramgateDown":                   {`up{job="vramgate"}`},
 		"VramgateNotReady":               {`vramgate_health_status{status="failing"}`},
+		"VramgateWatchdog":               {"vector(1)"},
+		"VramgateAlertmanagerDown":       {`up{job="alertmanager"}`},
+		"VramgateNotificationsFailing":   {"increase(alertmanager_notifications_failed_total[15m]) > 0"},
 	} {
 		for _, u := range uses {
 			if !strings.Contains(exprs[alert], u) {
@@ -233,8 +270,8 @@ func TestObservabilityMetricNames(t *testing.T) {
 			}
 		}
 	}
-	if len(exprs) != 7 {
-		t.Errorf("rules.yml has the alerts %v, want the 7 above", slices.Sorted(maps.Keys(exprs)))
+	if len(exprs) != 10 {
+		t.Errorf("rules.yml has the alerts %v, want the 10 above", slices.Sorted(maps.Keys(exprs)))
 	}
 }
 

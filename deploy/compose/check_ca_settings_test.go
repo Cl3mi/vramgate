@@ -108,9 +108,10 @@ func TestCheckCASettingsAccounts(t *testing.T) {
 	}{
 		{name: "defaults, no account has them"},
 		{
-			name:   "vramgate's own accounts and groups",
-			passwd: "vramgate-caddy:x:64180:64180::/:/usr/sbin/nologin\nvramgate-litellm:x:64181:64181::/:/usr/sbin/nologin\nvramgate-docker-proxy:x:64182:64182::/:/usr/sbin/nologin\n",
-			group:  "vramgate-caddy:x:64180:\nvramgate-litellm:x:64181:\nvramgate-docker-proxy:x:64182:\n",
+			name: "vramgate's own accounts and groups",
+			passwd: "vramgate-caddy:x:64180:64180::/:/usr/sbin/nologin\nvramgate-litellm:x:64181:64181::/:/usr/sbin/nologin\n" +
+				"vramgate-docker-proxy:x:64182:64182::/:/usr/sbin/nologin\nvramgate-alertmanager:x:64183:64183::/:/usr/sbin/nologin\n",
+			group: "vramgate-caddy:x:64180:\nvramgate-litellm:x:64181:\nvramgate-docker-proxy:x:64182:\nvramgate-alertmanager:x:64183:\n",
 		},
 		{name: "settings with leading zeros", env: map[string]string{"VRAMGATE_UID": "01000", "VRAMGATE_LITELLM_UID": "064181"}},
 		{
@@ -142,6 +143,13 @@ func TestCheckCASettingsAccounts(t *testing.T) {
 		{name: "nobody's gid", env: map[string]string{"VRAMGATE_DOCKER_PROXY_GID": "65534"}, refuse: "is also nobody's gid"},
 		{name: "root's gid", env: map[string]string{"VRAMGATE_CADDY_GID": "000"}, refuse: "is also root's gid"},
 		{name: "another service's gid", env: map[string]string{"VRAMGATE_LITELLM_GID": "64182"}, refuse: "is also"},
+		{
+			name:   "a daemon with Alertmanager's default uid",
+			passwd: "ntfy:x:64183:64183::/:/usr/sbin/nologin\n",
+			refuse: "VRAMGATE_ALERTMANAGER_UID (64183) is the account ntfy",
+		},
+		{name: "Alertmanager as the orchestrator", env: map[string]string{"VRAMGATE_ALERTMANAGER_UID": "1000"}, refuse: "is also VRAMGATE_UID's uid"},
+		{name: "Alertmanager as nobody, the image's user", env: map[string]string{"VRAMGATE_ALERTMANAGER_GID": "65534"}, refuse: "is also nobody's gid"},
 		{name: "the Docker socket's gid", env: map[string]string{"VRAMGATE_CADDY_GID": "0967"}, refuse: "is also DOCKER_GID's gid"},
 		{name: "the ca tool's uid as the orchestrator's, with a leading zero", env: map[string]string{"VRAMGATE_CA_UID": "01000"}, refuse: "must differ from VRAMGATE_UID/GID"},
 		{name: "a uid that is not a number", env: map[string]string{"VRAMGATE_UID": "vramgate"}, refuse: "VRAMGATE_UID (vramgate) is not a number"},

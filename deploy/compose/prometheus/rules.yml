@@ -1,6 +1,7 @@
-# Alert rules of the compose stack (design §9). No Alertmanager in v1: the
-# alerts show on Prometheus' alerts page (/alerts) and in Grafana. Checked
-# with promtool (check rules, and test rules with rules_test.yml) by
+# Alert rules of the compose stack (design §9). The alerts show on
+# Prometheus' alerts page (/alerts) and in Grafana, and Alertmanager
+# delivers them (../alertmanager/alertmanager.yml). Checked with promtool
+# (check rules, and test rules with rules_test.yml) by
 # test/compose/promtool.sh, which make compose-test and CI run. Each alert
 # links its runbook (docs/runbooks/).
 groups:
@@ -101,3 +102,39 @@ groups:
           summary: "The orchestrator's health is failing"
           description: "A certificate has expired or was never issued, or the intermediate CA expired. vramgate health shows the reasons."
           runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/mtls-broken.md#orchestrator-down-or-not-ready"
+
+  # Alerting itself: whether alerts reach Alertmanager and leave it.
+  - name: alerting
+    rules:
+      # Always firing, so that a dead man's switch (a service that raises an
+      # alarm when the heartbeat stops) tells when the path from here through
+      # Alertmanager breaks. alertmanager.yml routes it to no receiver.
+      - alert: VramgateWatchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Alerting works: Prometheus evaluates the rules and reaches Alertmanager"
+          description: "Always firing. Route it to a dead man's switch to be told when alerting stops."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/alerting.md#watchdog"
+
+      - alert: VramgateAlertmanagerDown
+        expr: up{job="alertmanager"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus cannot reach Alertmanager ({{ $labels.instance }})"
+          description: "No alert is delivered while it lasts; they show only on Prometheus' alerts page and in Grafana."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/alerting.md#alertmanager-down"
+
+      # No "for": a failed delivery is retried until the alert's group is
+      # sent again, so one failure is already a lost notification.
+      - alert: VramgateNotificationsFailing
+        expr: increase(alertmanager_notifications_failed_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Alertmanager could not deliver {{ $labels.integration }} notifications in the last 15 minutes"
+          description: "No receiver URL (secrets/alertmanager_webhook_url is empty), or the receiver is unreachable or refuses them. Alertmanager's log has the error."
+          runbook_url: "https://github.com/Cl3mi/vramgate/blob/main/docs/runbooks/alerting.md#notifications-failing"

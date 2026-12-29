@@ -1,6 +1,6 @@
 # Upgrade
 
-**Trigger.** A new vramgate version (a commit or a release), or a stack deployed at M4 or M5 that should run the current one.
+**Trigger.** A new vramgate version (a commit or a release), or a stack deployed at M4, M5 or M6 that should run the current one.
 
 An upgrade recreates the services whose image or settings changed. The edge is unavailable while vramgate, the sidecars, LiteLLM and Caddy restart (LiteLLM can take up to two minutes). Runtimes keep running and are adopted, unless the new version builds a different container spec for them.
 
@@ -62,6 +62,20 @@ docker compose up -d --wait
 ### From M4
 
 M5 added mTLS and the CA. Follow the deploy README's [Upgrading from M4](../../deploy/compose/README.md#upgrading-from-m4) in order. In short: `./bin/vramgate models deactivate --all` and `docker compose down` first (the orchestrator must not run while the root key is created, and `down` lets the next `up` create the edge network with its fixed subnet); then the `vramgate-ca` account and the directories `pki/`, `certs/`, `certs/caddy`, `certs/litellm` and the root key directory; `VRAMGATE_CA_ROOT`, `VRAMGATE_CA_UID` and `VRAMGATE_CA_GID` in `.env`; `./init-secrets.sh`; the CA, with the root key and its passphrase moved off the machine; a re-rendered custom `LITELLM_CONFIG` (its `api_base` must be `http://127.0.0.1:18090/v1`, the sidecar); `docker compose up -d --wait`.
+
+### From M6
+
+Adds Alertmanager (an account of its own, uid 64183 by default, and the networks `alerting` and `alert-egress`), Caddy and LiteLLM under `follow-sidecar.sh`, and optional prices on catalog entries. Follow the deploy README's [Upgrading from M6](../../deploy/compose/README.md#upgrading-from-m6); before `docker compose up -d --wait`:
+
+```bash
+# the new uid: reserve it (deploy README, Setup step 1), or check it is free
+getent passwd 64183; getent group 64183
+# deploy/compose/
+./init-secrets.sh            # adds an empty alertmanager_webhook_url; checks the accounts
+printf '%s' 'https://alerts.example.com/hooks/vramgate' > secrets/alertmanager_webhook_url
+```
+
+`up` creates Alertmanager and its networks and recreates Prometheus, Caddy and LiteLLM; runtimes keep running and are adopted. Then send a test alert ([alerting](alerting.md#verify)).
 
 ### From M5
 
