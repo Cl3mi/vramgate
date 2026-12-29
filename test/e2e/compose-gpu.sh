@@ -189,16 +189,21 @@ echo "completion: $text"
 [ -n "$text" ] || fail "the streamed completion has no text"
 
 check "tool call ($LARGE, llama.cpp --jinja): the model calls the tool it is offered"
-# tool_choice required: llama.cpp constrains the output to a call, so the
-# small model answers with one every time.
-edge /v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"chat","max_tokens":64,"tool_choice":"required",
-  "messages":[{"role":"user","content":"What is the weather in Vienna?"}],
+# The small model sometimes writes a sentence before the call, which
+# tool_choice does not stop: room for it, and three attempts. What is
+# checked is that a call is parsed and passes Caddy and LiteLLM.
+tool_req='{"model":"chat","max_tokens":256,"tool_choice":"required",
+  "messages":[{"role":"system","content":"Answer only with tool calls."},{"role":"user","content":"What is the weather in Vienna?"}],
   "tools":[{"type":"function","function":{"name":"get_weather","description":"Current weather of a city",
-    "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}' >"$TMP/tool.json" ||
-  fail "tool call request"
+    "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}'
+for attempt in 1 2 3; do
+  edge /v1/chat/completions -H 'Content-Type: application/json' -d "$tool_req" >"$TMP/tool.json" || fail "tool call request"
+  jq -e '.choices[0].message.tool_calls[0].function | .name == "get_weather" and (.arguments | fromjson | .city | test("vienna|wien"; "i"))' \
+    "$TMP/tool.json" >/dev/null && break
+  echo "attempt $attempt: no tool call ($(jq -c '.choices[0] | {finish_reason, content: (.message.content // "" | .[0:80])}' "$TMP/tool.json"))"
+  [ "$attempt" = 3 ] && fail "no get_weather call for Vienna in 3 attempts: $(head -c 400 "$TMP/tool.json")"
+done
 jq -c '.choices[0].message.tool_calls' "$TMP/tool.json"
-jq -e '.choices[0].message.tool_calls[0].function | .name == "get_weather" and (.arguments | fromjson | .city | test("vienna|wien"; "i"))' \
-  "$TMP/tool.json" >/dev/null || fail "no get_weather call for Vienna: $(head -c 400 "$TMP/tool.json")"
 
 check "/v1/model/info has the context sizes; the locked alias embed refuses a swap"
 edge /v1/model/info >"$TMP/model-info.json" || fail "GET /v1/model/info"

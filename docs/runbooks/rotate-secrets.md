@@ -28,7 +28,11 @@ docker compose restart vramgate        # issues every leaf at its start; sidecar
 
 ## LiteLLM master key
 
-It must start with `sk-`. Virtual keys stay valid. The master key also encrypts credentials that LiteLLM stores in the database when `LITELLM_SALT_KEY` is unset; this stack stores none.
+It must start with `sk-`. Virtual keys stay valid. What LiteLLM stores encrypted in the database is encrypted with the salt key (`secrets/litellm_salt_key`), not the master key, so the master key can change.
+
+## LiteLLM salt key
+
+Do not rotate it. `secrets/litellm_salt_key` encrypts what LiteLLM stores encrypted in Postgres, and a new one makes that unreadable (LiteLLM has no re-encryption). This stack keeps its models in the config file and has no admin UI, so little or nothing is stored that way, but keep the file in the backup with the other secrets. Should it leak, an attacker also needs the database to use it.
 
 ```bash
 # deploy/compose/

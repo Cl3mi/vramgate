@@ -18,6 +18,7 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | [Restore after a host reboot](host-reboot.md) | the host restarted |
 | [Create and revoke API keys](api-keys.md) | a new team or app; a leaked or unused key |
 | [Cut a release](release.md) | a version to publish (binaries, image, signatures, provenance) |
+| [Connect a client application](connect-a-client.md) | an application should use this gateway as its OpenAI-compatible endpoint |
 | [Alerting](alerting.md) | `VramgateNotificationsFailing`, `VramgateAlertmanagerDown`; a missed notification; a receiver to set up; a silence |
 
 ## Conventions

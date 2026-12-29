@@ -43,7 +43,7 @@ The model assumes:
 
 | Actor | Can | Cannot (by design) |
 |---|---|---|
-| External client without a key | open TLS connections to the edge, send any path | get past Caddy's six routes; reach LiteLLM's key API, UI, health or metrics; reach anything but LiteLLM's authentication |
+| External client without a key | open TLS connections to the edge, send any path | get past Caddy's eight routes or its client allowlist; reach LiteLLM's key API, UI, health or metrics; reach anything but LiteLLM's authentication |
 | External client with a key | call the allowed routes for the models of its allow-list, within its limits | call other models, change its own limits, set per-request LiteLLM settings (`X-Litellm-*` is stripped), reach runtime endpoints outside the route allowlist |
 | Compromised client app | everything its key allows; exhaust its own budget and limits | affect other keys beyond shared capacity (VRAM, queues) |
 | Malicious model repo or upstream | publish weights or images that the operator then pins | change the content behind an existing pin without vramgate noticing; deliver pickle files unless `allow_pickle` |
@@ -169,7 +169,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | | Threat | Mitigation | Enforced by |
 |---|---|---|---|
 | S | A client poses as another or sets LiteLLM's per-request settings | Spoofable forwarding headers are stripped or rewritten; every client `X-Litellm-*` header is deleted, and `X-Litellm-Call-Id` is set to Caddy's request UUID | [`Caddyfile`](../deploy/compose/caddy/Caddyfile) (`request_header -X-Litellm-*`, `upstream` snippet); run.sh "privacy: spend logs …" checks client call ids and metadata have no effect |
-| T | A crafted path reaches LiteLLM routes beyond the six (`/openai/../v1/models`, `/V1/MODELS`) | Matchers compare the raw path exactly, per method | `Caddyfile` (`@json`, `@transcribe`, `@models`); run.sh "edge allowlist: other paths and methods are Caddy's JSON 404" with `--path-as-is` |
+| T | A crafted path reaches LiteLLM routes beyond the eight (`/openai/../v1/models`, `/V1/MODELS`) | Matchers compare the raw path exactly, per method | `Caddyfile` (`@json`, `@transcribe`, `@models`); run.sh "edge allowlist: other paths and methods are Caddy's JSON 404" with `--path-as-is` |
 | R | A request cannot be tied to its usage record | JSON access log; the request UUID is LiteLLM's `litellm_call_id` | `Caddyfile` (`access_log`); run.sh "privacy" |
 | I | Keys end up in logs; LiteLLM's response headers leak its version, `api_base` or spend; weak TLS | Key headers and query strings dropped from the access log; `X-Litellm-*` and `Llm_provider-*` response headers removed; TLS 1.2 minimum; HSTS and security headers | `Caddyfile`; run.sh "access log: no key …", "edge: no x-litellm-* response headers …", "edge: TLS 1.1 is refused, TLS 1.2 accepted" |
 | I | A control member uses Caddy's admin site to reach LiteLLM's whole API as `caddy` | Caddy binds only the edge address; with the address unset it listens nowhere | `bind {$VRAMGATE_EDGE_IP}`; `TestCaddyBindsEdgeOnly`; run.sh "edge: Caddy is unreachable from the control network …" |
@@ -186,6 +186,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | T | Requests change LiteLLM's behaviour toward the upstream | No client headers forwarded, no retries, no cooldowns, fixed rendered config, read-only | [`cmd/vramgate/litellm.go`](../cmd/vramgate/litellm.go) (`forward_client_headers_to_llm_api: false`); `TestLiteLLMConfigFixedSettings`, `TestLiteLLMConfigShippedFilesAreCurrent` |
 | R | API use without a record | Spend log per request in Postgres, correlated with Caddy's log | run.sh "privacy" |
 | I | Prompts stored or sent out | `store_prompts_in_spend_logs: false`, `turn_off_message_logging: true`, `callbacks: []`, telemetry off, no internet | `litellm-config` output; `compose.yaml` (`LITELLM_TELEMETRY_DISABLED`); run.sh "privacy: spend logs hold no prompts or responses", "isolation: LiteLLM has no internet access …" |
+| I | Model metadata to key holders | `GET /v1/model/info` and `/model/info` reach LiteLLM through the edge for clients' model pickers: the key's models only, their mode, context sizes, provider, prices, timeouts and the LiteLLM-internal `api_base` (`http://127.0.0.1:18090/v1`), without `api_key` | run.sh "model info: context sizes and provider through the edge, only the key's models, no credentials" |
 | D | A key exhausts capacity | Per-key RPM/TPM limits; one worker | run.sh "rpm_limit 2: a 429 …". Counters live in memory and reset on restart (section 6) |
 | E | A compromised LiteLLM holds the master key and the database password | Both only in its environment; it can call the orchestrator only as `litellm` (data API, not `/metrics` or admin) | [`cmd/vramgate/authz.go`](../cmd/vramgate/authz.go); `TestAPIAuthorizationPerPath` |
 

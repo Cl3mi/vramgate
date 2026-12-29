@@ -1,6 +1,6 @@
 # Swap a model
 
-**Trigger.** An alias (`chat`, `embed`, …) should serve another catalog model. A swap changes no LiteLLM configuration and restarts nothing: LiteLLM sends the alias, the orchestrator resolves it ([design §4.4](../design/2026-12-17-vramgate-design.md#44-swap-semantics)). The target must already be in the catalog and pulled ([add a model](add-a-model.md) otherwise).
+**Trigger.** An alias (`chat`, `embed`, …) should serve another catalog model. A swap changes no LiteLLM configuration and restarts nothing: LiteLLM sends the alias, the orchestrator resolves it ([design §4.4](../design/2026-12-17-vramgate-design.md#44-swap-semantics)). The target must already be in the catalog and pulled ([add a model](add-a-model.md) otherwise). An alias in the catalog's `locked_aliases` cannot be swapped (`alias … is locked`): `embed` in both catalogs, whose model a search index depends on. Change its target in the catalog, and re-index in the applications that use it ([connect a client](connect-a-client.md)).
 
 The orchestrator picks one of two strategies from the free VRAM:
 
