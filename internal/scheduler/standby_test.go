@@ -346,3 +346,39 @@ func TestAdoptAsleepPinnedWakesAndBudget(t *testing.T) {
 		t.Fatalf("adopt b asleep over budget: %v, want Unload b", acts)
 	}
 }
+
+// After a failed sleep, eviction unloads the model instead of trying to put
+// it to sleep again, for breakerWindow; then it sleeps it again.
+func TestFailedSleepIsNotRetriedByEviction(t *testing.T) {
+	s := newStandbyCore(1500, map[string]int{"a": 1000, "b": 1000}, map[string]int{"a": 200})
+	load(t, s, "a", 1)
+	if acts := decide(s, Request{Req: 2, Name: "b"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+		t.Fatalf("request b: %v, want Sleep a", acts)
+	}
+	if acts := decide(s, Slept{Model: "a", Err: errors.New("timeout")}); !has(acts, Unload{Model: "a"}) {
+		t.Fatalf("failed sleep: %v, want Unload a", acts)
+	}
+	decide(s, Unloaded{Model: "a"})
+	decide(s, Loaded{Model: "b"})
+	decide(s, Done{Model: "b"})
+	if acts := decide(s, Request{Req: 3, Name: "a"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+		t.Fatalf("request a: %v, want Unload b", acts)
+	}
+	decide(s, Unloaded{Model: "b"})
+	decide(s, Loaded{Model: "a"})
+	decide(s, Done{Model: "a"})
+	if acts := decide(s, Request{Req: 4, Name: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+		t.Fatalf("request b within the window: %v, want Unload a, not another sleep", acts)
+	}
+	decide(s, Unloaded{Model: "a"})
+	decide(s, Loaded{Model: "b"})
+	decide(s, Done{Model: "b"})
+	decide(s, Request{Req: 5, Name: "a"})
+	decide(s, Unloaded{Model: "b"})
+	decide(s, Loaded{Model: "a"})
+	decide(s, Done{Model: "a"})
+	later := t0.Add(breakerWindow)
+	if acts := Decide(s, later, Request{Req: 6, Name: "b"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+		t.Fatalf("request b after the window: %v, want Sleep a", acts)
+	}
+}

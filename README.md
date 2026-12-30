@@ -565,7 +565,7 @@ make e2e-prod-gpu-dryrun # the same script with fake vLLM runtimes, on any NVIDI
 - speaches loads an ASR model on its first request, so the measurement at load finds next to nothing. A model measured below a tenth of its estimate is measured again after its first successful request (once per load); until then, and for the load in progress, the catalog estimate is reserved.
 - Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
 - A wake that is running when `serve` stops is aborted and its runtime removed; the model loads cold when next needed. Runtimes that are asleep when `serve` stops are adopted asleep by the next start.
-- A sleep that keeps failing does not open the circuit breaker: the model is unloaded instead and reloads on its next request.
+- A failed sleep does not open the circuit breaker (the model still serves): the model is unloaded instead, and for the next 5 minutes eviction unloads it rather than trying to put it to sleep again. `models standby` still tries.
 - vLLM catalog `args` can't override vramgate's flags. Abbreviations of reserved flags are rejected, but unknown `*-url`/`*-endpoint` flags are blocked only by their full names.
 
 ## Roadmap

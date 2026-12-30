@@ -85,6 +85,9 @@ type Model struct {
 	hold        bool      // loading for a swap: never evicted, loads without requests
 	drainGen    uint64    // bumped by every drain; matches the live drain timer
 	sleepReqs   []ReqID   // SetStandby calls waiting for Slept
+	// noSleepUntil: after a failed sleep, eviction unloads the model
+	// instead of putting it to sleep until then (SetStandby still tries).
+	noSleepUntil time.Time
 	// readyGen is bumped each time the model becomes ready (a load, an
 	// adoption, a wake): a Measured with an earlier one is of a runtime that
 	// is gone or has slept since.
@@ -607,9 +610,11 @@ func (d *decider) slept(ev Slept) {
 	m.sleepReqs = nil
 	if ev.Err != nil {
 		m.Reason = "sleep failed: " + ev.Err.Error()
+		m.noSleepUntil = d.now.Add(breakerWindow)
 		d.unload(m)
 		return
 	}
+	m.noSleepUntil = time.Time{}
 	m.Phase = Sleeping
 	m.ReservedMiB = m.StandbyMiB
 	switch {
@@ -1044,18 +1049,25 @@ func (d *decider) schedule() {
 	}
 }
 
+// sleepable reports whether eviction may put m to sleep: it can sleep, and
+// its last sleep did not fail within breakerWindow.
+func (d *decider) sleepable(m *Model) bool {
+	return m.CanSleep() && !d.now.Before(m.noSleepUntil)
+}
+
 // evict frees want MiB, or nothing if that is not possible now (busy models
 // must finish first). Idle models that can sleep are put to sleep first,
 // then sleeping models are unloaded, then ready ones, least recently used
 // first in each group. If that is still not enough, models are unloaded
-// instead of put to sleep.
+// instead of put to sleep. A model whose sleep failed recently is unloaded
+// like one that cannot sleep.
 func (d *decider) evict(want int) {
 	var sleepers, asleep, others []*Model
 	for _, m := range d.victims() {
 		switch {
 		case m.Phase == Sleeping:
 			asleep = append(asleep, m)
-		case m.CanSleep():
+		case d.sleepable(m):
 			sleepers = append(sleepers, m)
 		default:
 			others = append(others, m)
@@ -1073,7 +1085,7 @@ func (d *decider) evict(want int) {
 	}
 	var unload []*Model
 	for _, v := range slices.Concat(asleep, others, sleepers) {
-		if v.Phase == Ready && v.CanSleep() {
+		if v.Phase == Ready && d.sleepable(v) {
 			freed += v.StandbyMiB // the rest is counted above
 		} else {
 			freed += v.ReservedMiB
