@@ -22,13 +22,13 @@ The milestones are ordered, not dated.
 | **M6 Production polish** | Metrics, Prometheus, Grafana and alert rules, `doctor`, `models gc`, the runtime container-policy and egress-block tests, signed releases (SBOM, cosign, SLSA), threat model, runbooks, ADRs | ✅ |
 | **After M6** | Catalog prices for LiteLLM budgets, Alertmanager with a webhook receiver and a watchdog, Caddy and LiteLLM following a restarted sidecar, the prod acceptance test (`make e2e-prod-gpu`, dry-run on the dev GPU), a snapshot of the release chain on every change to it, a real Hugging Face pull through the `pull` service in CI | ✅ |
 | [**M7 Tracing**](#m7-tracing) | One OpenTelemetry trace per request, from queue wait through load or wake to the first byte, in Tempo behind mTLS; metrics for the phase on arrival, queue wait, exit reasons and error causes; 400 days of Prometheus | ✅ |
+| [**M9 Document OCR**](#m9-document-ocr) | `/v1/ocr` in Mistral's OCR format: a PDF or image in, pages with Markdown, tables and layout blocks out, from a scheduled Docling runtime ([ADR 0010](adr/0010-docling-for-document-ocr.md)); priced per page | ✅ |
 
 ## Planned
 
 | Milestone | Scope | Status |
 |---|---|:-:|
 | [**M8 Prod hardware and v0.1.0**](#m8-prod-hardware-and-v010) | The prod profile verified on a ~96 GB GPU; the first signed release | ⬜ |
-| [**M9 Document OCR**](#m9-document-ocr) | A `/v1/ocr` endpoint for whole documents | ⬜ |
 | [**M10 Hardware profiles**](#m10-hardware-profiles) | GPU detection and `vramgate catalog check`: a catalog that cannot work on this host fails before deploy | ⬜ |
 | [**M11 Benchmark harness**](#m11-benchmark-harness) | One command that measures a deployment on its own hardware | ⬜ |
 
@@ -75,6 +75,8 @@ The milestones are ordered, not dated.
 **Out of scope.** Handwriting, document classification, a pipeline that stores documents. The endpoint is stateless like the rest of the API.
 
 **Done when.** `make e2e-gpu` and `make e2e-compose-gpu` OCR a multi-page test PDF with a table through the edge and check text that a model cannot guess (as the image OCR check already does), and the container-policy and egress tests cover the new runtime.
+
+**As built.** Docling (docling-serve 1.39, CUDA 12.8, one image for both GPUs) as the runtime `docling` of the modality `document`, its weights in the digest-pinned image; Mistral's OCR format, which LiteLLM routes (`mistral/<name>`) and prices per page; inline documents only (a URL is refused, never fetched); EasyOCR in German and English for scans, embedded text for born-digital PDFs. The test document (`test/docpdf`) has a born-digital page and a scanned table; both GPU tests read its token, figure, cells and umlaut word on the GTX 1660 SUPER, and `make compose-test` covers the route, limits, spend, policy and egress with a fake Docling. The prod catalog's entry is validated and rendered, not yet run on the prod GPU (M8).
 
 ### M10 Hardware profiles
 

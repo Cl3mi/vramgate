@@ -1,7 +1,7 @@
 # vramgate threat model
 
-- **Date:** 2026-12-28, updated 2026-12-30 for M7 (tracing: Tempo and its sidecar)
-- **Covers:** the Docker Compose deployment in [`deploy/compose`](../deploy/compose/README.md) as built at M7: the stack of M5 (mTLS, the CA, the sidecars), M6's metrics, Prometheus, Grafana, alert rules, `vramgate doctor`, `models gc`, the services' own uids and the runtime policy and egress tests, Alertmanager, and M7's traces in Tempo.
+- **Date:** 2026-12-28, updated 2026-12-30 for M7 (tracing: Tempo and its sidecar) and M9 (document OCR: the Docling runtime)
+- **Covers:** the Docker Compose deployment in [`deploy/compose`](../deploy/compose/README.md) as built at M9: the stack of M5 (mTLS, the CA, the sidecars), M6's metrics, Prometheus, Grafana, alert rules, `vramgate doctor`, `models gc`, the services' own uids and the runtime policy and egress tests, Alertmanager, M7's traces in Tempo, and M9's document OCR (`/v1/ocr`, the Docling runtime).
 - **Related:** the design ([§3.2 networks](design/2026-12-17-vramgate-design.md#32-networks), [§6 security](design/2026-12-17-vramgate-design.md#6-security), [§7 supply chain](design/2026-12-17-vramgate-design.md#7-supply-chain)), the [ADRs](adr/README.md), the deploy README's [residual risks](../deploy/compose/README.md#residual-risks), [`SECURITY.md`](../SECURITY.md) and the [runbooks](runbooks/README.md).
 
 This document says what vramgate protects, from whom, where the trust boundaries are, which control enforces each mitigation, and which risks remain. Each control names the file, flag or test that enforces it, so a reviewer can check it and a change that weakens it fails a test.
@@ -25,6 +25,8 @@ The model assumes:
 | Asset | Where it lives | Who can read it | Loss means |
 |---|---|---|---|
 | Prompts and responses in flight | Caddy, LiteLLM, the orchestrator and one runtime, in memory (LiteLLM spools uploads to its tmpfs `/tmp`); not stored: no spend-log bodies, no request bodies in logs | those processes | disclosure of the data the deployment exists to keep in-house |
+| Documents sent to OCR, and their text | the same, in memory; Docling writes its working files to its tmpfs (`/tmp`, scratch path), which goes with the container; not stored | those processes | disclosure of whole documents (contracts, invoices, letters) |
+| Docling's model weights | inside its digest-pinned image (EasyOCR, TableFormer and layout models; PyTorch pickles among them), not in the store | everyone who can pull the image | code execution in the Docling runtime if the image's publisher or registry is compromised; the digest pins what was reviewed |
 | Model weights and their integrity | `$VRAMGATE_DATA/models/<id>@<revision>/` with `manifest.json` | everyone on the host (`0755`, runtimes run as uid 65534); runtimes mount their model read-only | wrong or tampered answers; code execution in a runtime through a parser bug |
 | LiteLLM master key | `secrets/litellm_master_key`; LiteLLM's environment | the secrets' owner; LiteLLM's own uid (`VRAMGATE_LITELLM_UID`, 64181) | full control of keys, limits and usage records |
 | Virtual API keys | client apps; Postgres (as LiteLLM stores them) | key holders, LiteLLM, the database | API use in the key's name, within its allow-list and limits |
@@ -242,15 +244,17 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | I | — | `GET` only on container lists, inspect and logs, image inspect | `TestSocketProxyAllowlist` |
 | E | A create body with `Privileged`, host namespaces, devices or capabilities | **Not filtered.** The orchestrator builds every create body with fixed hardening; the risk is its compromise (section 6) | [ADR 0007](adr/0007-docker-socket-proxy-allowlist.md) |
 
-### Runtimes (llama.cpp, vLLM, TEI, speaches)
+### Runtimes (llama.cpp, vLLM, TEI, speaches, Docling)
 
 | | Threat | Mitigation | Enforced by |
 |---|---|---|---|
 | S | Something other than the orchestrator calls a runtime | No ports published; only on the internal `runtime` network. Other runtimes on that network can (section 6) | `--runtime-network` in `compose.yaml`; `TestStartOnNetworkUsesContainerName` |
-| T | A runtime changes its weights or fetches others | Model mounted read-only; offline flags (`--offline`, `HF_HUB_OFFLINE=1`); catalog `args` that fetch weights or override vramgate's flags are refused | `TestStartRejectsWritableMount`, `TestContainerSpecRejectsReservedArgs` |
+| T | A runtime changes its weights or fetches others | Model mounted read-only; offline flags (`--offline`, `HF_HUB_OFFLINE=1`); catalog `args` that fetch weights or override vramgate's flags are refused. Docling's weights are in its read-only image; its remote services, plugins and custom model configurations are off, and its catalog args are tuning settings only | `TestStartRejectsWritableMount`, `TestContainerSpecRejectsReservedArgs`, `internal/adapter/docling` `TestContainerSpec*`, `internal/catalog` `TestValidate` |
+| T | A request makes a runtime fetch a URL (SSRF), or sets Docling's options | `/v1/ocr` takes only an inline `data:` document; LiteLLM passes URLs on, the adapter refuses them (400) before any model loads. vramgate builds the Docling request with fixed options and routes no other Docling path (`/v1/convert/source` fetches URLs) | `internal/adapter/docling` `TestRewriteRefuses`; `test/integration` `TestDocumentOCR`; run.sh "document OCR (/v1/ocr) …" |
 | R | A crash leaves no trace | The last 30 log lines go into the orchestrator's log (`runtime_logs`) on a failed load or a crash | [`internal/scheduler/runtime.go`](../internal/scheduler/runtime.go), [`reconcile.go`](../internal/scheduler/reconcile.go) |
 | I | A runtime sends prompts out | No internet from `runtime` | run.sh "egress: nothing but pull and Alertmanager reaches the internet …" |
 | D | A runtime eats host memory or crash-loops | `memory_mib` (default 16 GiB) and pids limits; restarts with backoff, then the circuit breaker | `TestStartMemoryLimit`; scheduler breaker (`internal/scheduler/core.go`) |
+| D | A document ties up the GPU or memory | size (`--max-document-mib`, 50), pages (`--max-document-pages`, 1000) and the request timeout are enforced by vramgate and by docling-serve itself, which stops the conversion | `TestDocumentBodyLimit`, `internal/adapter/docling` `TestContainerSpec`, `TestRewriteRefuses` |
 | E | Container escape | uid 65534, read-only root, no capabilities, `no-new-privileges`, never privileged; the GPU through CDI exposes the NVIDIA kernel driver (section 6) | `TestStartPullsImageAndAppliesHardening` |
 
 ### Prometheus
@@ -344,6 +348,7 @@ These remain by design or for now. Each is also where an attacker would look fir
 18. **Grafana's login can be locked.** Grafana is on its own network (`grafana`: Grafana, Prometheus, Caddy's namespace), so of the containers only Caddy and Prometheus reach port 3000, and from the host only its loopback listener does. Its brute-force protection locks a user after repeated failed logins, so anyone with a shell on the host can keep `admin` locked out; `grafana cli admin reset-admin-password` inside the container (deploy README, Observability) still works.
 
 19. **Tempo's API is unauthenticated on `tracing`.** Grafana and the Tempo sidecar can query every trace and, through the OTLP receiver, write spans; every Grafana user can read the traces through the data source. They hold request metadata (routes, statuses, catalog model ids, phases, timings, error codes), not content. A compromised orchestrator could put anything into spans it exports, as it could into its logs.
+20. **Docling's answer about a failed document is vague.** docling-serve answers a document with too many pages, a damaged file and its own failures alike with HTTP 500; vramgate passes it on as `422 document_unprocessable`. A failure of Docling itself (for example out of GPU memory) looks like a bad document to the client; the runtime's log (`docker logs`) has the reason. Docling's parsers (pdfium, image decoders) are the attack surface of a malicious document, inside the hardened runtime.
 
 ## 7. Out of scope
 

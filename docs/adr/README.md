@@ -17,5 +17,6 @@ A record is not edited once accepted. A decision that changes gets a new record 
 | [0007](0007-docker-socket-proxy-allowlist.md) | Docker access only through a socket proxy with an exact allowlist | Accepted |
 | [0008](0008-alertmanager-with-a-webhook-and-its-own-egress.md) | Alertmanager delivers the alerts, through a webhook and a network of its own | Accepted |
 | [0009](0009-hand-written-tracing-to-tempo.md) | Traces written by hand in OTLP/JSON, stored in Tempo behind a sidecar | Accepted |
+| [0010](0010-docling-for-document-ocr.md) | Document OCR with Docling behind a Mistral-compatible /v1/ocr | Accepted |
 
 New records use the next number, the file name `NNNN-short-title.md`, and the same sections: Context, Decision, Consequences, Alternatives considered.

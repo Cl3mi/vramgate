@@ -37,9 +37,12 @@ The project is also a portfolio piece. Its novel engineering is a **Go VRAM orch
 | Embeddings + rerank | TEI (Turing image) | TEI |
 | ASR | speaches (faster-whisper, small model) | speaches (large model) |
 | OCR | llama.cpp multimodal, small VL model | vLLM with VL model (e.g. Qwen2.5-VL / olmOCR class) |
+| Document OCR | Docling (docling-serve, CUDA 12.8) | the same image |
 | Typical behaviour | frequent swapping, few models resident | VRAM-budget packing, ~3+ models resident |
 
-OCR deliberately has **no dedicated endpoint**: it is a VL model behind `/v1/chat/completions` with image input. No extra runtime type is needed.
+OCR deliberately has **no dedicated endpoint**: it is a VL model behind `/v1/chat/completions` with image input. No extra runtime type is needed. *Superseded in M9 for documents* ([ADR 0010](../adr/0010-docling-for-document-ocr.md)): a VL model has no notion of a multi-page PDF, reading order or tables.
+
+- **As built (M9).** `POST /v1/ocr` in Mistral's OCR format, for whole documents (PDF or image), served by the `docling` runtime (modality `document`; the VL `ocr` modality behind chat stays). LiteLLM routes it as `mistral/<name>` with `mode: ocr` and prices it per page (`price.per_page` → `ocr_cost_per_page`); Caddy has a matcher of its own with a 70 MiB body limit. The weights are in the digest-pinned image, so a `docling` entry has no `source` and its image digest is its revision. The adapter accepts only an inline `data:` document, refuses URLs, annotations and page images, checks the size (`--max-document-mib`, default 50) and sends `/v1/convert/file` fixed options: embedded text where a PDF has it, EasyOCR in German and English, accurate tables, Markdown and Docling's JSON with a page-break marker. docling-serve runs offline with remote services, plugins, custom model configurations, UI, API docs, management endpoints and artifact storage off, one worker, the page cap (`--max-document-pages`, default 1000), the size cap and the request timeout. The answer is Mistral's `pages[]` and `usage_info`, plus per page `tables` (Markdown and cells) and `blocks` (label, text, top-left box in points); a partial result is an error (504 for a timeout, 422 otherwise), and Docling's reasonless 500 (too many pages, a damaged file) is 422 `document_unprocessable`. `vramgate_document_pages_total{model}` and the span attribute `vramgate.pages` count pages. On the GTX 1660 SUPER it loads in about 22 s and converts the two-page test document (a born-digital page, a scanned table) in about 3 s. Its models reach the GPU on first use: the orchestrator measures about 660 MiB at load and learns that, while a conversion takes about 1.7 GB; a load reserves the larger of estimate and learned figure, so the catalog's `vram_estimate_mib` (2560) must cover the use under load. `make e2e-gpu` and `make e2e-compose-gpu` check that document's text and table cells; `make compose-test` the route through the edge with a fake Docling.
 
 ## 3. Architecture
 
@@ -447,4 +450,4 @@ These are external behaviours the design relies on. Each must be confirmed (and 
 - OpenTelemetry tracing. *Done in M7* (§9); spans from Caddy and LiteLLM remain.
 - Runtime metrics passed through the orchestrator (vLLM's and llama.cpp's own `/metrics`: tokens per second, KV-cache use, the runtime's queue), labelled by model: the capacity signal the gateway's metrics cannot give.
 - Admin web UI.
-- A dedicated `/v1/ocr` document endpoint (Docling/PaddleOCR).
+- A dedicated `/v1/ocr` document endpoint (Docling/PaddleOCR). *Done in M9* (§2, [ADR 0010](../adr/0010-docling-for-document-ocr.md)).
