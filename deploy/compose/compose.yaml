@@ -155,8 +155,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     pids_limit: 512
     mem_limit: 2g
-    # Starlette spools uploads here: at least twice Caddy's 26 MB limit.
-    tmpfs: ["/tmp:size=256m"]
+    # Starlette spools uploads here: at least twice Caddy's largest limit,
+    # 70 MiB for a document to OCR.
+    tmpfs: ["/tmp:size=512m"]
     # LiteLLM reads its secrets only from the environment; the shim exports
     # them from the secret files. follow-sidecar.sh stops LiteLLM once its
     # sidecar's namespace is gone, for the restart policy to start it in
@@ -266,7 +267,10 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     pids_limit: 256
-    mem_limit: 1g
+    # A document to OCR holds about four times its size while it is
+    # rewritten (body, decoded file, upload to Docling, answer): 2g leaves
+    # room for several at vramgate's limit of 50 MiB.
+    mem_limit: 2g
     tmpfs: [/tmp]
     # nvidia-smi lists the processes on the GPU only in the host's PID
     # namespace; the CDI device injects nvidia-smi and NVML.

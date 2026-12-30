@@ -441,9 +441,31 @@ func caddyUpstreams(caddyfile string) map[string][]string {
 // to LiteLLM), the Grafana site only Grafana; a changed upstream would
 // expose another service on the host's loopback or the edge.
 var wantUpstreams = map[string][]string{
-	":8443":  {"127.0.0.1:14000", "127.0.0.1:14000", "127.0.0.1:14000"},
+	":8443":  {"127.0.0.1:14000", "127.0.0.1:14000", "127.0.0.1:14000", "127.0.0.1:14000"},
 	":4001":  {"127.0.0.1:14000"},
 	":13000": {"grafana:3000"},
+}
+
+// TestCaddyDocumentRoute: /v1/ocr has a matcher of its own on the raw path
+// and a body limit that fits a document at vramgate's default limit (50
+// MiB) as base64 in JSON: about 66.7 MiB.
+func TestCaddyDocumentRoute(t *testing.T) {
+	data, err := os.ReadFile("caddy/Caddyfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(data)
+	for _, want := range []string{
+		"\t@ocr {\n\t\tmethod POST\n\t\texpression `{http.request.uri.path} == \"/v1/ocr\"`\n\t}",
+		"\thandle @ocr {\n\t\trequest_body {\n\t\t\tmax_size 70MiB\n\t\t}\n\t\treverse_proxy 127.0.0.1:14000 {",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("Caddyfile lacks %q", want)
+		}
+	}
+	if strings.Contains(s, `"/ocr"`) {
+		t.Error("Caddyfile routes /ocr (LiteLLM's alias of /v1/ocr)")
+	}
 }
 
 func TestCaddyUpstreams(t *testing.T) {

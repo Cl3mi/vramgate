@@ -129,6 +129,13 @@
 		method POST
 		expression `{http.request.uri.path} == "/v1/audio/transcriptions"`
 	}
+	# Document OCR (Mistral's format): a PDF or image inline as base64 in
+	# JSON, or a multipart upload LiteLLM encodes so. Not LiteLLM's /ocr
+	# alias: one path per endpoint.
+	@ocr {
+		method POST
+		expression `{http.request.uri.path} == "/v1/ocr"`
+	}
 	# The model list, and LiteLLM's model metadata (context sizes, provider),
 	# which clients read to size their prompts or for a model picker; LiteLLM
 	# lists the key's models only and drops their credentials.
@@ -155,6 +162,15 @@
 	handle @transcribe {
 		request_body {
 			max_size 26MB
+		}
+		reverse_proxy 127.0.0.1:14000 {
+			import upstream
+		}
+	}
+	# vramgate's document limit (50 MiB) as base64 is about 66.7 MiB.
+	handle @ocr {
+		request_body {
+			max_size 70MiB
 		}
 		reverse_proxy 127.0.0.1:14000 {
 			import upstream

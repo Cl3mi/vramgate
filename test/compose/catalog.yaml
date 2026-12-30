@@ -9,13 +9,15 @@
 # The prices make each request cost a round sum with the fake's fixed usage
 # (10 prompt tokens and 1 completion token, 4 embedding tokens): a chat
 # completion 0.002, an embedding 0.001, a rerank 0.003, a second of audio
-# 0.004. run.sh checks a key's spend and budget against them.
+# 0.004, a page 0.005 (the fake Docling converts every document into two
+# pages). run.sh checks a key's spend and budget against them.
 version: 1
 aliases:
   chat: fake-chat
   embed: fake-embed
   rerank: fake-rerank
   asr: fake-asr
+  document: fake-document
 models:
   - id: fake-chat
     modality: chat
@@ -68,3 +70,12 @@ models:
     vram_estimate_mib: 512
     load_timeout: 1m
     price: {per_audio_second: 0.004}
+
+  # docling keeps its weights in its image: no source, nothing seeded.
+  - id: fake-document
+    modality: document
+    runtime: docling
+    image: 127.0.0.1:5000/vramgate-fakeruntime@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    vram_estimate_mib: 512
+    load_timeout: 1m
+    price: {per_page: 0.005}

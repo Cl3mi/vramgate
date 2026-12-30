@@ -335,6 +335,30 @@ head -c 2048 /dev/urandom >"$TMP/speech.wav"
 expect 200 "$(edge POST /v1/audio/transcriptions "$KEY" -F "file=@$TMP/speech.wav" -F model=asr)" transcription
 jq -e '.text | startswith("2048 bytes of ")' "$TMP/body" >/dev/null || fail "transcription: $(cat "$TMP/body")"
 
+check "document OCR (/v1/ocr): JSON and multipart through the edge, URLs and other keys refused"
+KEY_DOC=$(key '["document"]')
+printf '%%PDF-1.4 vramgate compose test\n' >"$TMP/doc.pdf"
+# ocr_json FILE: Mistral's OCR body for FILE as an inline PDF.
+ocr_json() { jq -nc --rawfile d <(printf 'data:application/pdf;base64,'; base64 -w0 "$1") '{model: "document", document: {type: "document_url", document_url: $d}}'; }
+ocr_ok() { jq -e '(.pages | length) == 2 and .pages[0].markdown == "fake page 1" and .pages[1].tables[0].rows[1][1] == "42" and .usage_info.pages_processed == 2' "$TMP/body" >/dev/null || fail "$1: $(head -c 300 "$TMP/body")"; }
+ocr_json "$TMP/doc.pdf" >"$TMP/ocr.json"
+expect 200 "$(edge POST /v1/ocr "$KEY_DOC" -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json")" "OCR (JSON)"
+ocr_ok "OCR (JSON)"
+# LiteLLM turns an upload into an inline document.
+expect 200 "$(edge POST /v1/ocr "$KEY_DOC" -F model=document -F "file=@$TMP/doc.pdf;type=application/pdf")" "OCR (multipart)"
+ocr_ok "OCR (multipart)"
+# Over the 10 MB of the other JSON routes: /v1/ocr has a limit of its own.
+{ printf '%%PDF-1.4\n'; head -c $((10 << 20)) /dev/urandom; } >"$TMP/big.pdf"
+ocr_json "$TMP/big.pdf" >"$TMP/big.json"
+expect 200 "$(edge POST /v1/ocr "$KEY_DOC" -H 'Content-Type: application/json' --data-binary "@$TMP/big.json")" "OCR of a 10 MiB document"
+# LiteLLM passes a URL on; vramgate never fetches one.
+expect 400 "$(edge POST /v1/ocr "$KEY_DOC" -H 'Content-Type: application/json' \
+  -d '{"model":"document","document":{"type":"document_url","document_url":"http://169.254.169.254/latest/meta-data/"}}')" "OCR of a URL"
+jq -e '.error.message | test("inline data: URI")' "$TMP/body" >/dev/null || fail "OCR of a URL: $(head -c 300 "$TMP/body")"
+expect 403 "$(edge POST /v1/ocr "$KEY" -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json")" "OCR with a key without document"
+expect 404 "$(edge POST /ocr "$KEY_DOC" -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json")" "LiteLLM's /ocr alias"
+rm -f "$TMP/big.pdf" "$TMP/big.json"
+
 check "GET /v1/models lists only the key's models"
 expect 200 "$(edge GET /v1/models "$KEY")" models
 [ "$(jq -c '[.data[].id] | sort' "$TMP/body")" = '["asr","chat","embed","rerank"]' ] || fail "models: $(cat "$TMP/body")"
@@ -396,22 +420,24 @@ admin_post() {
 }
 
 check "prices: a key's spend is the catalog's prices times what each request used"
-KEY_SPEND=$(key '["chat","embed","rerank","asr"]')
+KEY_SPEND=$(key '["chat","embed","rerank","asr","document"]')
 expect 200 "$(edge POST /v1/chat/completions "$KEY_SPEND" -H 'Content-Type: application/json' -d "$(chat_body chat)")" "priced chat"
 expect 200 "$(edge POST /v1/embeddings "$KEY_SPEND" -H 'Content-Type: application/json' -d "{\"model\":\"embed\",\"input\":\"$PROMPT\"}")" "priced embeddings"
 expect 200 "$(edge POST /v1/rerank "$KEY_SPEND" -H 'Content-Type: application/json' -d '{"model":"rerank","query":"q","documents":["a","b"]}')" "priced rerank"
 wav 1 >"$TMP/second.wav"
 expect 200 "$(edge POST /v1/audio/transcriptions "$KEY_SPEND" -F "file=@$TMP/second.wav;type=audio/wav" -F model=asr)" "priced transcription"
-# 0.002 + 0.001 + 0.003 + 1 s × 0.004 (test/compose/catalog.yaml). LiteLLM
-# writes spend to the database in batches (every 10 s).
+expect 200 "$(edge POST /v1/ocr "$KEY_SPEND" -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json")" "priced OCR"
+# 0.002 + 0.001 + 0.003 + 1 s × 0.004 + 2 pages × 0.005
+# (test/compose/catalog.yaml). LiteLLM writes spend to the database in
+# batches (every 10 s).
 spend=
 for _ in $(seq 1 60); do
   key_info "$KEY_SPEND"
   spend=$(jq -r '.info[0].spend' "$TMP/keyinfo")
-  jq -e '(.info[0].spend - 0.010) | fabs < 1e-9' "$TMP/keyinfo" >/dev/null && break
+  jq -e '(.info[0].spend - 0.020) | fabs < 1e-9' "$TMP/keyinfo" >/dev/null && break
   sleep 1
 done
-jq -e '(.info[0].spend - 0.010) | fabs < 1e-9' "$TMP/keyinfo" >/dev/null || fail "spend of one priced request per modality: $spend, want 0.010"
+jq -e '(.info[0].spend - 0.020) | fabs < 1e-9' "$TMP/keyinfo" >/dev/null || fail "spend of one priced request per modality: $spend, want 0.020"
 
 check "max_budget: a key is refused once its spend reaches the budget, key/update and key/delete take effect"
 # A chat completion costs 0.002: the first two start under 0.003.
@@ -501,6 +527,10 @@ probe() {
 VRAMGATE_CID=$(compose ps -q vramgate)
 RUNTIME_CID=$(docker ps -q --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter label=vramgate.model=fake-chat)
 [ -n "$RUNTIME_CID" ] || fail "no runtime container for fake-chat"
+# The document runtime too: it is started by a request, so make one now.
+expect 200 "$(edge POST /v1/ocr "$KEY_DOC" -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json")" "OCR before the isolation checks"
+DOC_RUNTIME_CID=$(docker ps -q --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter label=vramgate.model=fake-document)
+[ -n "$DOC_RUNTIME_CID" ] || fail "no runtime container for fake-document"
 
 check "isolation: LiteLLM has no internet access (but reaches vramgate through its sidecar)"
 compose exec -T litellm python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18090/v1/models', timeout=5)" ||
@@ -542,9 +572,12 @@ fi
 # runtime are distroless). The caddy sidecar's is Caddy's: on the edge
 # network, which publishes ports but does not masquerade, without a DNS
 # server for public names.
-for svc in litellm postgres vramgate prometheus grafana caddy-sidecar tempo tempo-sidecar runtime; do
-  cid=$RUNTIME_CID
-  [ "$svc" = runtime ] || cid=$(compose ps -q "$svc")
+for svc in litellm postgres vramgate prometheus grafana caddy-sidecar tempo tempo-sidecar runtime document-runtime; do
+  case $svc in
+    runtime) cid=$RUNTIME_CID ;;
+    document-runtime) cid=$DOC_RUNTIME_CID ;;
+    *) cid=$(compose ps -q "$svc") ;;
+  esac
   got=$(probe "$cid" "$egress" | xargs)
   [ -z "$got" ] || fail "$svc reaches the internet: $got"
 done
@@ -1086,6 +1119,9 @@ grep -F "TLS handshake error from $prom_ip:" "$TMP/vramgate.log" &&
 echo "$((dials - PROM_DIALS)) new connections after the first prometheus leaf expired, $(promq 'count_over_time(up{job="vramgate"}[15m])' | jq -r '.[0].value[1]') scrapes, $failed failed across $rotations leaf rotations"
 
 check "policy: every container of the stack and every runtime complies (docker inspect)"
+# The document runtime among them (Docling's spec has no store mount).
+expect 200 "$(edge POST /v1/ocr "$KEY_DOC" -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json")" "OCR before the policy check"
+[ -n "$(docker ps -q --filter "label=vramgate.instance=$VRAMGATE_INSTANCE" --filter label=vramgate.model=fake-document)" ] || fail "no runtime container for fake-document"
 go build -o "$TMP/policy" ./test/compose/policy
 local_image="$VRAMGATE_IMAGE=$(docker image inspect -f '{{.Id}}' "$VRAMGATE_IMAGE")"
 mapfile -t cids < <(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT"; docker ps -aq --filter "label=vramgate.instance=$VRAMGATE_INSTANCE")

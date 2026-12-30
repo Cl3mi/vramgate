@@ -28,7 +28,12 @@ func TestSeedWritesVerifiedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := store.New(dir)
+	seeded := 0
 	for _, m := range cat.Models {
+		if m.InImage() {
+			continue
+		}
+		seeded++
 		man, err := st.Manifest(m)
 		if err != nil {
 			t.Fatalf("%s: %v", m.ID, err)
@@ -42,6 +47,9 @@ func TestSeedWritesVerifiedEntries(t *testing.T) {
 				t.Errorf("%s: %v", m.ID, err)
 			}
 		}
+	}
+	if seeded == len(cat.Models) {
+		t.Error("the catalog has no model whose weights are in its image: skipping them is untested")
 	}
 }
 

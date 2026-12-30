@@ -44,14 +44,21 @@ func main() {
 }
 
 // seed pulls every model of the catalog at catalogPath into the store at
-// storeDir. Models already in the store are left as they are.
+// storeDir, except those whose weights are in their image. Models already
+// in the store are left as they are.
 func seed(catalogPath, storeDir string) error {
 	cat, err := catalog.Load(catalogPath)
 	if err != nil {
 		return err
 	}
 	hub := memHub{}
+	var models []catalog.Model
 	for _, m := range cat.Models {
+		if !m.InImage() {
+			models = append(models, m)
+		}
+	}
+	for _, m := range models {
 		files, err := fakeFiles(m)
 		if err != nil {
 			return fmt.Errorf("model %s: %w", m.ID, err)
@@ -59,7 +66,7 @@ func seed(catalogPath, storeDir string) error {
 		hub[m.Source.Repo] = files
 	}
 	st := store.New(storeDir)
-	for _, m := range cat.Models {
+	for _, m := range models {
 		man, err := st.Pull(context.Background(), hub, m, slog.New(slog.DiscardHandler))
 		if err != nil {
 			return fmt.Errorf("model %s: %w", m.ID, err)
