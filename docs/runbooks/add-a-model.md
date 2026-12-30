@@ -10,7 +10,7 @@ Adding a catalog entry needs a re-rendered LiteLLM config and a restart of LiteL
 - **An image by digest.** `image` must be `<name>@sha256:<64 hex>`: `docker buildx imagetools inspect <image>:<tag> --format '{{.Manifest.Digest}}'`.
 - **A VRAM estimate.** `vram_estimate_mib`. The scheduler reserves the larger of the estimate and the measured figure; for vLLM the estimate also sets `--gpu-memory-utilization`. `catalog/dev.yaml` and `catalog/prod.yaml` show complete entries for every runtime.
 - **A price, if keys have budgets.** `price` ([reference, The catalog](../reference.md#the-catalog)): without one the model costs 0 and no `max_budget` limits it. An alias costs the most of any model of its modality, so a dearer new model raises the price of its modality's aliases.
-- **The files.** `source.include` lists the files to fetch (globs allowed). Weights must be `.gguf`, `.safetensors`, CTranslate2 `.bin`, SentencePiece `.model` or UTF-8 text; pickle formats are refused unless `allow_pickle: true`.
+- **The files.** `source.include` lists the files to fetch (globs allowed). Weights must be `.gguf`, `.safetensors`, CTranslate2 `.bin`, SentencePiece `.model` or UTF-8 text; pickle formats are refused unless `allow_pickle: true`. A `docling` entry has no `source`: its weights are in its image, and its digest is the revision ([reference, The catalog](../reference.md#the-catalog)).
 
 ## Fix
 
