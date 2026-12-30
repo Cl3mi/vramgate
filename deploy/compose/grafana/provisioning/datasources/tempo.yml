@@ -1,0 +1,13 @@
+# The stack's Tempo: traces of the orchestrator (README.md, Observability),
+# plain HTTP on the internal tracing network, which only Tempo, its sidecar
+# and Grafana share. Tempo's query API has no authentication.
+apiVersion: 1
+
+datasources:
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://tempo:3200
+    isDefault: false
+    editable: false

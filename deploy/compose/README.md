@@ -12,25 +12,28 @@ This directory deploys vramgate as one Compose stack on the GPU host. Clients re
 | `vramgate` | `vramgate:local` (`make image`) | The orchestrator: scheduling, runtimes, the OpenAI API for LiteLLM (mTLS, identity `litellm` only). Issues and renews the sidecars' certificates. Has the GPU (`nvidia.com/gpu=all`) and the host PID namespace, so `nvidia-smi` sees which process holds VRAM. |
 | `prometheus` | `prom/prometheus:v3.17.0` | Scrapes the orchestrator's `/metrics` over mTLS as the identity `prometheus` and evaluates the alert rules (see [Observability](#observability)). Runs as the `vramgate` uid, so it reads its own certificate's key; stores its TSDB in `VRAMGATE_PROMETHEUS_DATA`. No lifecycle or admin API. |
 | `alertmanager` | `prom/alertmanager:v0.35.1` | Delivers the alerts: posts them as JSON to the URL in `secrets/alertmanager_webhook_url`, or as its own configuration says (see [Alerting](#alerting)). As an account of its own; silences and the notification log in a tmpfs. Its only way out is the `alert-egress` network; no cluster listener. |
-| `grafana` | `grafana/grafana:13.4.0` | The provisioned dashboard, on the Prometheus datasource. Reached only through Caddy's listener on `127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}` (host loopback only); its own port is not published. Every phone-home feature is off. |
+| `tempo` | `grafana/tempo:3.1.2` | Stores the orchestrator's traces for 24 hours in a tmpfs (see [Observability](#observability)). As an account of its own, on the internal `tracing` network only: OTLP over HTTP on `:4318` (from its sidecar), the query API on `:3200` (for Grafana). No usage reporting, no gossip listener. |
+| `tempo-sidecar` | `vramgate:local` | `vramgate sidecar` in front of Tempo (`traces` on the control network): accepts mTLS from the orchestrator's identity `vramgate` only on `:4318` and forwards to `tempo:4318`. |
+| `grafana` | `grafana/grafana:13.4.0` | The provisioned dashboard, on the Prometheus datasource, and the Tempo datasource for traces. Reached only through Caddy's listener on `127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}` (host loopback only); its own port is not published. Every phone-home feature is off. |
 | `docker-proxy` | `wollomatic/socket-proxy:1.14.0` | The orchestrator's only way to Docker. Allows exactly the nine API calls vramgate makes, only from `vramgate`, and only bind mounts from the model store. |
 | `pull` | `vramgate:local` | One-shot model download (profile `tools`). The only service with internet access; it mounts only the model store. |
 | `ca` | `vramgate:local` | One-shot `vramgate ca` (profile `tools`, no network), as the `vramgate-ca` account: creates the CA, shows its status, renews the intermediate. The only service that mounts the root key directory (`VRAMGATE_CA_ROOT`) or gets the root passphrase. |
 
-Every service runs as a non-root user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and pids and memory limits. Caddy, LiteLLM and the socket proxy run as accounts of their own (uid and gid 64180, 64181 and 64182 by default), not as uid 1000 or `nobody`, so that no host process of the same uid can read their environment or files through `/proc` (see [Residual risks](#residual-risks)). `compose_test.go` checks this, the networks, and the mTLS wiring (each security flag exactly once, the sidecar routes, who gets which secret and mounts which directory), with a table of weakened variants that must each fail:
+Every service runs as a non-root user with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and pids and memory limits. Caddy, LiteLLM, the socket proxy, Alertmanager and Tempo run as accounts of their own (uid and gid 64180 to 64184 by default), not as uid 1000 or `nobody`, so that no host process of the same uid can read their environment or files through `/proc` (see [Residual risks](#residual-risks)). `compose_test.go` checks this, the networks, and the mTLS wiring (each security flag exactly once, the sidecar routes, who gets which secret and mounts which directory), with a table of weakened variants that must each fail:
 
 | Network | Name | Internal | Members |
 |---|---|:-:|---|
 | `edge` | `vramgate-edge` (subnet `VRAMGATE_EDGE_SUBNET`, `10.231.88.0/24`; no IP masquerading) | no | caddy-sidecar at `VRAMGATE_EDGE_IP` (`10.231.88.10`), with Caddy in its namespace |
-| `control` | `vramgate-control` | yes | caddy-sidecar, litellm-sidecar (as `litellm`), postgres, vramgate, prometheus; Caddy and LiteLLM share their sidecars' namespaces |
+| `control` | `vramgate-control` | yes | caddy-sidecar, litellm-sidecar (as `litellm`), tempo-sidecar (as `traces`), postgres, vramgate, prometheus; Caddy and LiteLLM share their sidecars' namespaces |
 | `grafana` | `vramgate-grafana` | yes | grafana, prometheus, caddy-sidecar (Caddy's Grafana site) |
 | `runtime` | `vramgate-runtime` (`VRAMGATE_RUNTIME_NETWORK`) | yes | vramgate, the runtime containers |
 | `docker-api` | `vramgate-docker-api` | yes | vramgate, docker-proxy |
 | `egress` | `vramgate-egress` | no | pull |
 | `alerting` | `vramgate-alerting` | yes | prometheus, alertmanager |
 | `alert-egress` | `vramgate-alert-egress` | no | alertmanager (to the receiver of its notifications) |
+| `tracing` | `vramgate-tracing` | yes | tempo, tempo-sidecar, grafana |
 
-Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus, Grafana and Caddy have no path to the internet (Alertmanager has, through `alert-egress`, to deliver its notifications): from each of their network namespaces, a TCP connection to `1.1.1.1:443` and a DNS lookup of a public name fail (`make compose-test`). Caddy's namespace is on the edge network, which cannot be internal (Docker publishes no ports from internal networks); it does not masquerade, so connections out get no answer while the published ports work, and its DNS server is its own loopback, so public names do not resolve (see [Residual risks](#residual-risks)). The Docker daemon pulls runtime images on the host's network.
+Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus, Grafana, Tempo and Caddy have no path to the internet (Alertmanager has, through `alert-egress`, to deliver its notifications): from each of their network namespaces, a TCP connection to `1.1.1.1:443` and a DNS lookup of a public name fail (`make compose-test`). Caddy's namespace is on the edge network, which cannot be internal (Docker publishes no ports from internal networks); it does not masquerade, so connections out get no answer while the published ports work, and its DNS server is its own loopback, so public names do not resolve (see [Residual risks](#residual-risks)). The Docker daemon pulls runtime images on the host's network.
 
 ## Requirements
 
@@ -38,7 +41,7 @@ Runtimes, LiteLLM, Postgres, the orchestrator, Prometheus, Grafana and Caddy hav
 - `openssl`, and Go 1.27 for `make image` and the host CLI (`make build`).
 - A dedicated system account (`vramgate` below) that owns the data directory. Its uid and gid run the `vramgate`, `pull`, sidecar and `prometheus` containers. Do not use a personal login: the orchestrator shares the host's PID namespace, so it can read the files and environment of every process of its uid (see [Residual risks](#residual-risks)).
 - A second system account (`vramgate-ca`) for the `ca` tool, which owns the root key directory and `pki/`. Its own uid keeps the root key and the `ca` container's secrets out of the orchestrator's reach, `/proc` included.
-- Four uids and gids that no other account or daemon of the host uses, for Caddy, LiteLLM, the socket proxy and Alertmanager (`VRAMGATE_CADDY_UID`, `VRAMGATE_LITELLM_UID`, `VRAMGATE_DOCKER_PROXY_UID`, `VRAMGATE_ALERTMANAGER_UID` and their `_GID`s; 64180 to 64183 by default). They own no files; reserve them with system accounts (Setup step 1), or keep the defaults if `getent passwd 64180 64181 64182 64183` and `getent group 64180 64181 64182 64183` print nothing.
+- Five uids and gids that no other account or daemon of the host uses, for Caddy, LiteLLM, the socket proxy, Alertmanager and Tempo (`VRAMGATE_CADDY_UID`, `VRAMGATE_LITELLM_UID`, `VRAMGATE_DOCKER_PROXY_UID`, `VRAMGATE_ALERTMANAGER_UID`, `VRAMGATE_TEMPO_UID` and their `_GID`s; 64180 to 64184 by default). They own no files; reserve them with system accounts (Setup step 1), or keep the defaults if `getent passwd 64180 64181 64182 64183 64184` and `getent group 64180 64181 64182 64183 64184` print nothing.
 
 ## Setup
 
@@ -49,8 +52,8 @@ All commands run in `deploy/compose/` unless noted.
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca
-# Reserve the uids of Caddy, LiteLLM, the socket proxy and Alertmanager (compose.yaml's defaults):
-for a in caddy:64180 litellm:64181 docker-proxy:64182 alertmanager:64183; do
+# Reserve the uids of Caddy, LiteLLM, the socket proxy, Alertmanager and Tempo (compose.yaml's defaults):
+for a in caddy:64180 litellm:64181 docker-proxy:64182 alertmanager:64183 tempo:64184; do
   sudo groupadd --system --gid "${a#*:}" "vramgate-${a%%:*}"
   sudo useradd --system --uid "${a#*:}" --gid "${a#*:}" --no-create-home --shell /usr/sbin/nologin "vramgate-${a%%:*}"
 done
@@ -59,7 +62,7 @@ sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/mode
 sudo install -d -o vramgate-ca -g vramgate -m 0750 /srv/vramgate/pki
 sudo install -d -o vramgate-ca -g vramgate-ca -m 0700 /srv/vramgate-ca-root
 sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm \
-  /srv/vramgate/certs/prometheus /srv/vramgate-prometheus
+  /srv/vramgate/certs/prometheus /srv/vramgate/certs/tempo /srv/vramgate-prometheus
 sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 # /run is a tmpfs: recreate the run directory at boot.
 echo "d /run/vramgate 0750 vramgate vramgate -" | sudo tee /etc/tmpfiles.d/vramgate.conf
@@ -101,7 +104,7 @@ cp .env.example .env
 # VRAMGATE_UID / VRAMGATE_GID:   id -u vramgate; id -g vramgate
 # VRAMGATE_CA_UID / VRAMGATE_CA_GID: id -u vramgate-ca; id -g vramgate-ca
 # VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID,
-# VRAMGATE_ALERTMANAGER_UID/GID: only if the defaults 64180-64183 are taken on this host
+# VRAMGATE_ALERTMANAGER_UID/GID, VRAMGATE_TEMPO_UID/GID: only if the defaults 64180-64184 are taken on this host
 # DOCKER_GID:                    stat -c %g /var/run/docker.sock
 # VRAMGATE_CATALOG / LITELLM_CONFIG: the prod pair by default; on the dev GPU
 #   ../../catalog/dev.yaml and ./litellm/dev.yaml
@@ -247,7 +250,7 @@ sudo -u vramgate ./bin/vramgate models gc --catalog catalog/prod.yaml --store /s
 
 ## Observability
 
-Prometheus scrapes the orchestrator every 15 seconds; Grafana shows the provisioned dashboard; Prometheus evaluates the alert rules. Neither publishes a port: Grafana is reached through Caddy's listener on the host's loopback, like the admin listener, so from an admin machine through an SSH tunnel:
+Prometheus scrapes the orchestrator every 15 seconds; Grafana shows the provisioned dashboard and the traces in Tempo; Prometheus evaluates the alert rules. Neither publishes a port: Grafana is reached through Caddy's listener on the host's loopback, like the admin listener, so from an admin machine through an SSH tunnel:
 
 ```bash
 ssh -N -L 13000:127.0.0.1:13000 gpu-host
@@ -255,7 +258,7 @@ ssh gpu-host cat /path/to/vramgate/deploy/compose/secrets/grafana_admin_password
 # then http://localhost:13000, user admin
 ```
 
-**Grafana** (`grafana/`). The datasource (Prometheus on `http://prometheus:9090`) and the `vramgate` dashboard (`grafana/dashboards/vramgate.json`: health, GPU and VRAM, models, requests, latency and time to first token, queues, certificates) are provisioned from files and cannot be changed in the UI; edit the JSON in git instead (Grafana reads it again within a minute). Its settings are environment variables in `compose.yaml`, with the keys of Grafana v13.4.0's `conf/defaults.ini`:
+**Grafana** (`grafana/`). The datasources (Prometheus on `http://prometheus:9090`, the default; Tempo on `http://tempo:3200`) and the `vramgate` dashboard (`grafana/dashboards/vramgate.json`: health, GPU and VRAM, models, requests, latency and time to first token, queues, the phase requests found on arrival, unloads and sleeps by reason, error reasons, certificates) are provisioned from files and cannot be changed in the UI; edit the JSON in git instead (Grafana reads it again within a minute). Its settings are environment variables in `compose.yaml`, with the keys of Grafana v13.4.0's `conf/defaults.ini`:
 
 | Variable | Value | Why |
 |---|---|---|
@@ -284,7 +287,9 @@ printf '%s\n' "$NEW" | docker compose exec -T grafana grafana cli admin reset-ad
 (umask 077; printf '%s' "$NEW" > secrets/grafana_admin_password); chmod 0644 secrets/grafana_admin_password
 ```
 
-**Prometheus** (`prometheus/prometheus.yml`). One scrape job, `vramgate`: `https://vramgate:8090/metrics` with the leaf from `certs/prometheus/` (CA, certificate and key files, the server name `vramgate`, TLS 1.3). It reads the three files again on every scrape and opens a new connection when they changed (prometheus/common v0.74.0, `config/http_config.go`: `tlsRoundTripper`), so a renewed leaf needs no restart. Retention is in the file, not in flags (deprecated in 3.17): `storage.tsdb.retention`, 30 days or 10 GB, whichever comes first; change it there and `docker compose restart prometheus`. The lifecycle and admin APIs are off (`compose_test.go` pins the command), so a changed `prometheus.yml` or `rules.yml` also needs that restart. Prometheus' UI and API are not published; Grafana's Explore view queries it. The metrics are listed in the [README](../../README.md#metrics).
+**Prometheus** (`prometheus/prometheus.yml`). One scrape job, `vramgate`: `https://vramgate:8090/metrics` with the leaf from `certs/prometheus/` (CA, certificate and key files, the server name `vramgate`, TLS 1.3). It reads the three files again on every scrape and opens a new connection when they changed (prometheus/common v0.74.0, `config/http_config.go`: `tlsRoundTripper`), so a renewed leaf needs no restart. Retention is in the file, not in flags (deprecated in 3.17): `storage.tsdb.retention`, 400 days or 10 GB, whichever comes first (a year of trends: at today's few hundred series, a year takes a few GB); change it there and `docker compose restart prometheus`. The lifecycle and admin APIs are off (`compose_test.go` pins the command), so a changed `prometheus.yml` or `rules.yml` also needs that restart. Prometheus' UI and API are not published; Grafana's Explore view queries it. The metrics are listed in the [README](../../README.md#metrics).
+
+**Tempo** (`tempo/tempo.yaml`). The orchestrator exports a trace per API request to `https://traces:4318` (`--otlp-endpoint`), through `tempo-sidecar`, which admits the orchestrator's identity only, to Tempo's OTLP HTTP receiver on the `tracing` network. The spans are listed in the [README](../../README.md#observability); they hold request metadata only, never a prompt, response or key. Tempo runs as a single binary (target `all`) with its rings in memory (no gossip listener) and gRPC on its loopback, and keeps 24 hours of traces in a 512 MiB tmpfs owned by its account, so a restart of Tempo loses them. In Grafana, *Explore* → *Tempo* searches them, for example `{resource.service.name="vramgate" && name="vramgate.load"}` for the requests that waited for a load. When Tempo or its sidecar is down, requests are served as before and the spans are dropped (`vramgate_trace_spans_dropped_total`). To turn tracing off, set `VRAMGATE_OTLP_ENDPOINT=` (empty) in `.env` and `docker compose up -d vramgate`.
 
 **Alerts** (`prometheus/rules.yml`). Prometheus evaluates the rules and sends the firing ones to Alertmanager ([Alerting](#alerting)). They also show in Grafana (Alerting → Alert rules, the data-source-managed rules, and the dashboard's *Firing alerts* tile, which leaves out the watchdog).
 
@@ -336,7 +341,7 @@ client ─TLS─▶ caddy ─▶ caddy-sidecar ══mTLS══▶ litellm-sidec
 docker compose exec litellm-sidecar /vramgate healthcheck --url http://127.0.0.1:9901/readyz
 ```
 
-**Certificates.** The orchestrator holds the intermediate CA. At start and then at two thirds of each leaf's lifetime (7 days, so every 4.7 days), it issues a new key and certificate for itself (in memory) and for each sidecar and Prometheus into `$VRAMGATE_DATA/certs/<service>/`:
+**Certificates.** The orchestrator holds the intermediate CA. At start and then at two thirds of each leaf's lifetime (7 days, so every 4.7 days), it issues a new key and certificate for itself (in memory) and for each sidecar (Caddy's, LiteLLM's, Tempo's) and Prometheus into `$VRAMGATE_DATA/certs/<service>/`:
 
 | Path | Mode | |
 |---|---|---|
@@ -410,11 +415,22 @@ docker compose up -d --wait
 - **Admin listener.** Plain HTTP on the host's loopback. Anyone with a shell on the GPU host can reach it; the master key is what protects it.
 - **Grafana listener.** The same: plain HTTP on the host's loopback, protected by Grafana's login (see Grafana's login below).
 - **Prometheus on the control network.** Prometheus' API has no authentication, and it is on the control network for the scrape: every member (LiteLLM, Postgres, the sidecars, the orchestrator) can read the metrics, which hold model names, request counts and certificate expiry, nothing secret, and also its `/debug/pprof` and `/api/v1/status/*` pages (its flags, configuration, build), and can send it expensive queries that push it to its 1 GB memory limit (an OOM kill restarts it). Grafana → Prometheus is plain HTTP on the grafana network. Prometheus runs as the `vramgate` uid (to read its key), so a compromised orchestrator can reach it through `/proc` as it can the sidecars.
+- **Tempo's query API.** Tempo's `:3200` has no authentication. Only Grafana and Tempo's sidecar share its network; through Grafana, every Grafana user can read the traces (request metadata: routes, statuses, catalog model ids, phases, timings, error codes; no prompts, responses or keys). A compromised Tempo sidecar could also write spans, which only pollutes the traces.
 - **Grafana's login.** Grafana is on its own network with Prometheus and Caddy's namespace only, so of the containers only Caddy reaches its port; through Caddy's listener, anyone with a shell on the host does. Grafana's brute-force protection locks a user out after repeated failed logins, so such a user can lock `admin` out for a while; `grafana cli admin reset-admin-password` (Observability) works regardless.
 - **Caddy's way out.** The edge network cannot be internal and so is not cut off like the others: it only does not masquerade, and Caddy's namespace has no DNS server for public names. Connections out get no answer, but a packet with the private source address still leaves through the host's uplink, which a compromised Caddy could use to send data one way (to a router that translates any source, or a peer on the LAN that routes back), and it reaches the host's own addresses. Host firewall rules for the edge subnet (`VRAMGATE_EDGE_SUBNET`) close that.
 - **Certificates on the host.** The intermediate key is encrypted at rest, but the orchestrator holds it decrypted in memory, and the passphrase is a file next to the stack: a compromised orchestrator (or a host user who can read `secrets/`) can issue any identity until the intermediate is renewed. The root key and its passphrase are never given to the orchestrator and belong off the machine; while they are on it, a host user who can read both (root, or the `vramgate-ca` uid for the key plus the operator for `secrets/`) holds the root. There is no revocation list: a leaked leaf is valid until it expires (at most 7 days), so restart the orchestrator to replace them all.
 - **Alertmanager's way out.** Alertmanager has internet access (`alert-egress`), which its receiver needs. It gets the alerts' labels and annotations (model ids, services, instance names; no prompts, no keys) and holds the webhook URL, which may carry a token; a compromised Alertmanager could send those anywhere. It shares a network only with Prometheus, so it reaches no other component; its API, without authentication, is reached only from Prometheus' namespace, where anyone could add or silence alerts.
 - **A sidecar restarted alone** (its crash, outside Compose) leaves Caddy or LiteLLM in the old network namespace, without networks, until `follow-sidecar.sh` stops it and the restart policy starts it in the new one: the edge answers `502` for about 30 seconds plus the component's start (see [Network namespaces](#mtls)). A crash of Caddy or LiteLLM itself recovers at once.
+
+## Upgrading to tracing (M7)
+
+Tempo and its sidecar are new services, with a new network (`tracing`) and an account of its own; the orchestrator issues a leaf for `tempo` and exports spans to it; Prometheus keeps 400 days instead of 30. Before `docker compose up -d --wait`:
+
+1. The uid 64184 free on the host, or reserved with a system account (Setup step 1: `vramgate-tempo`), or `VRAMGATE_TEMPO_UID`/`_GID` in `.env`. `./check-ca-settings.sh` checks it.
+2. The certificate directory: `sudo install -d -o vramgate -g vramgate -m 0700 "$VRAMGATE_DATA/certs/tempo"`.
+3. Room for 400 days of metrics in `VRAMGATE_PROMETHEUS_DATA`: the 10 GB cap still applies, and Prometheus drops the oldest blocks first once it is reached.
+
+`up` creates the network, Tempo and its sidecar, and recreates the orchestrator (its command changed), Grafana (its network) and Prometheus (its configuration, after `docker compose restart prometheus` if it is not recreated). Spans exported before the sidecar is up are dropped. Without tracing, set `VRAMGATE_OTLP_ENDPOINT=` (empty) in `.env`; Tempo and its sidecar still start, idle.
 
 ## Upgrading from M6
 

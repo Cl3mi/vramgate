@@ -23,7 +23,7 @@ rule_files:
 storage:
   tsdb:
     retention:
-      time: 30d
+      time: 400d
       size: 10GB
 
 # On the internal alerting network, which only Prometheus and Alertmanager

@@ -11,10 +11,10 @@
 #     root-key scan;
 #   - VRAMGATE_CA_UID and VRAMGATE_CA_GID differ from VRAMGATE_UID and
 #     VRAMGATE_GID: the root key directory is the ca tool's alone;
-#   - the accounts of Caddy, LiteLLM, the socket proxy and Alertmanager
-#     (VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID,
-#     VRAMGATE_DOCKER_PROXY_UID/GID, VRAMGATE_ALERTMANAGER_UID/GID, defaults
-#     64180-64183) are their own:
+#   - the accounts of Caddy, LiteLLM, the socket proxy, Alertmanager and
+#     Tempo (VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID,
+#     VRAMGATE_DOCKER_PROXY_UID/GID, VRAMGATE_ALERTMANAGER_UID/GID,
+#     VRAMGATE_TEMPO_UID/GID, defaults 64180-64184) are their own:
 #     their uids differ from each other, from the orchestrator's, the ca
 #     tool's, root, Postgres' 70, Grafana's 472 and nobody (65534, also the
 #     runtimes'); their gids from each other, the orchestrator's, the ca
@@ -93,7 +93,7 @@ declare -A uids=([VRAMGATE_UID]=$uid [VRAMGATE_CA_UID]=$ca_uid [root]=0 [postgre
 declare -A gids=([VRAMGATE_GID]=$gid [VRAMGATE_CA_GID]=$ca_gid [root]=0 [postgres]=70 [grafana]=472 [nobody]=65534)
 docker_gid=$(setting DOCKER_GID -)
 [ "$docker_gid" = - ] || gids[DOCKER_GID]=$(number DOCKER_GID)
-for svc in CADDY:64180 LITELLM:64181 DOCKER_PROXY:64182 ALERTMANAGER:64183; do
+for svc in CADDY:64180 LITELLM:64181 DOCKER_PROXY:64182 ALERTMANAGER:64183 TEMPO:64184; do
   name=${svc%%:*} default=${svc#*:}
   for kind in UID GID; do
     var=VRAMGATE_${name}_$kind

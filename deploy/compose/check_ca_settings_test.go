@@ -110,8 +110,9 @@ func TestCheckCASettingsAccounts(t *testing.T) {
 		{
 			name: "vramgate's own accounts and groups",
 			passwd: "vramgate-caddy:x:64180:64180::/:/usr/sbin/nologin\nvramgate-litellm:x:64181:64181::/:/usr/sbin/nologin\n" +
-				"vramgate-docker-proxy:x:64182:64182::/:/usr/sbin/nologin\nvramgate-alertmanager:x:64183:64183::/:/usr/sbin/nologin\n",
-			group: "vramgate-caddy:x:64180:\nvramgate-litellm:x:64181:\nvramgate-docker-proxy:x:64182:\nvramgate-alertmanager:x:64183:\n",
+				"vramgate-docker-proxy:x:64182:64182::/:/usr/sbin/nologin\nvramgate-alertmanager:x:64183:64183::/:/usr/sbin/nologin\n" +
+				"vramgate-tempo:x:64184:64184::/:/usr/sbin/nologin\n",
+			group: "vramgate-caddy:x:64180:\nvramgate-litellm:x:64181:\nvramgate-docker-proxy:x:64182:\nvramgate-alertmanager:x:64183:\nvramgate-tempo:x:64184:\n",
 		},
 		{name: "settings with leading zeros", env: map[string]string{"VRAMGATE_UID": "01000", "VRAMGATE_LITELLM_UID": "064181"}},
 		{
@@ -149,6 +150,12 @@ func TestCheckCASettingsAccounts(t *testing.T) {
 			refuse: "VRAMGATE_ALERTMANAGER_UID (64183) is the account ntfy",
 		},
 		{name: "Alertmanager as the orchestrator", env: map[string]string{"VRAMGATE_ALERTMANAGER_UID": "1000"}, refuse: "is also VRAMGATE_UID's uid"},
+		{name: "Tempo as Alertmanager", env: map[string]string{"VRAMGATE_TEMPO_GID": "64183"}, refuse: "VRAMGATE_TEMPO_GID (64183) is also"},
+		{
+			name:   "Tempo's default uid taken",
+			passwd: "tempo:x:64184:64184::/:/usr/sbin/nologin\n",
+			refuse: "VRAMGATE_TEMPO_UID (64184) is the account tempo",
+		},
 		{name: "Alertmanager as nobody, the image's user", env: map[string]string{"VRAMGATE_ALERTMANAGER_GID": "65534"}, refuse: "is also nobody's gid"},
 		{name: "the Docker socket's gid", env: map[string]string{"VRAMGATE_CADDY_GID": "0967"}, refuse: "is also DOCKER_GID's gid"},
 		{name: "the ca tool's uid as the orchestrator's, with a leading zero", env: map[string]string{"VRAMGATE_CA_UID": "01000"}, refuse: "must differ from VRAMGATE_UID/GID"},

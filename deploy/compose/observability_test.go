@@ -73,8 +73,9 @@ func prometheusViolations(t *testing.T, data []byte) []string {
 	if !slices.Equal(c.RuleFiles, []string{"rules.yml"}) {
 		bad("prometheus.yml: rule_files %v, want [rules.yml]", c.RuleFiles)
 	}
-	if r := c.Storage.TSDB.Retention; r.Time == "" || r.Size == "" {
-		bad("prometheus.yml: storage.tsdb.retention %+v, want a time and a size", r)
+	// A year and more of trends, bounded by size (README.md, Observability).
+	if r := c.Storage.TSDB.Retention; r.Time != "400d" || r.Size != "10GB" {
+		bad("prometheus.yml: storage.tsdb.retention %+v, want 400d and 10GB", r)
 	}
 	if len(c.ScrapeConfigs) != 2 {
 		bad("prometheus.yml: %d scrape configs, want 2 (vramgate, alertmanager)", len(c.ScrapeConfigs))
@@ -275,7 +276,32 @@ func TestObservabilityMetricNames(t *testing.T) {
 	}
 }
 
-// TestGrafanaProvisioning: one datasource, the stack's Prometheus; the
+// TestGrafanaTempoDatasource: the stack's Tempo, queried over the tracing
+// network, not the default.
+func TestGrafanaTempoDatasource(t *testing.T) {
+	data, err := os.ReadFile("grafana/provisioning/datasources/tempo.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ds struct {
+		Datasources []struct {
+			UID, Type, Access, URL string
+			IsDefault              bool `yaml:"isDefault"`
+			Editable               bool `yaml:"editable"`
+		} `yaml:"datasources"`
+	}
+	if err := yaml.Unmarshal(data, &ds); err != nil {
+		t.Fatal(err)
+	}
+	if len(ds.Datasources) != 1 {
+		t.Fatalf("%d datasources, want 1", len(ds.Datasources))
+	}
+	if d := ds.Datasources[0]; d.UID != "tempo" || d.Type != "tempo" || d.Access != "proxy" || d.URL != "http://tempo:3200" || d.IsDefault || d.Editable {
+		t.Errorf("datasource %+v, want uid and type tempo, access proxy, url http://tempo:3200, not default, not editable", d)
+	}
+}
+
+// TestGrafanaProvisioning: the Prometheus datasource, the default; the
 // dashboard queries only it and covers the areas of design §9.
 func TestGrafanaProvisioning(t *testing.T) {
 	data, err := os.ReadFile("grafana/provisioning/datasources/prometheus.yml")

@@ -13,10 +13,14 @@ control network (the LiteLLM image: the stack's only image with Python).
         GET PATH as in http; the status line, then the body (for /metrics:
         the scrape that promtool checks).
 
+TLSPROBE_NAME, if set, is the DNS name to verify instead of HOST (Tempo's
+sidecar is traces on the control network; its leaf names tempo).
+
 Always exits 0: the caller compares the output.
 """
 
 import http.client
+import os
 import socket
 import ssl
 import sys
@@ -53,7 +57,8 @@ def main():
         with socket.create_connection((host, port), timeout=5) as sock:
             if mode == "tcp":
                 return "open"
-            with context(certdir).wrap_socket(sock, server_hostname=host) as tls:
+            name = os.environ.get("TLSPROBE_NAME") or host
+            with context(certdir).wrap_socket(sock, server_hostname=name) as tls:
                 if mode == "serial":
                     return tls.getpeercert()["serialNumber"]
                 tls.sendall(b"GET /v1/models HTTP/1.1\r\nHost: " + host.encode() + b"\r\nConnection: close\r\n\r\n")

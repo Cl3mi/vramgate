@@ -28,3 +28,5 @@ networks:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-alerting
   alert-egress:
     name: vramgate-test-${VRAMGATE_TEST_ID:?}-alert-egress
+  tracing:
+    name: vramgate-test-${VRAMGATE_TEST_ID:?}-tracing

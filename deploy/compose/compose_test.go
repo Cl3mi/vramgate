@@ -307,6 +307,8 @@ func TestNetworks(t *testing.T) {
 		"alerting":   {Name: "vramgate-alerting", Internal: true},
 		// Alertmanager's way to the receiver of its notifications.
 		"alert-egress": {Name: "vramgate-alert-egress"},
+		// Tempo, its sidecar and Grafana.
+		"tracing": {Name: "vramgate-tracing", Internal: true},
 	}
 	if got := slices.Sorted(maps.Keys(f.Networks)); !slices.Equal(got, slices.Sorted(maps.Keys(want))) {
 		t.Errorf("networks %v, want %v", got, slices.Sorted(maps.Keys(want)))
@@ -345,7 +347,11 @@ func TestNetworks(t *testing.T) {
 		// and the control network does not reach it: its network has only
 		// Prometheus and Caddy's namespace.
 		"prometheus": {"alerting", "control", "grafana"},
-		"grafana":    {"grafana"},
+		"grafana":    {"grafana", "tracing"},
+		// Tempo only on its own network: the orchestrator's spans come in
+		// over mTLS through its sidecar, Grafana's queries on it directly.
+		"tempo":         {"tracing"},
+		"tempo-sidecar": {"control", "tracing"},
 		// Prometheus' alerts in, notifications out; no other service is
 		// on either network.
 		"alertmanager": {"alert-egress", "alerting"},
@@ -535,8 +541,10 @@ var wantWiring = map[string]wiring{
 	"vramgate": {
 		first: "serve",
 		flags: map[string]string{
-			"listen": "0.0.0.0:8090", "mtls": "required", "mtls-allow": "litellm,prometheus", "mtls-issue": "caddy,litellm,prometheus",
-			"pki-dir": dataDir + "/pki", "mtls-certs-dir": dataDir + "/certs",
+			"listen": "0.0.0.0:8090", "mtls": "required", "mtls-allow": "litellm,prometheus", "mtls-issue": "caddy,litellm,prometheus,tempo",
+			// On unless set to empty (no colon: an empty value turns it off).
+			"otlp-endpoint": "${VRAMGATE_OTLP_ENDPOINT-https://traces:4318}",
+			"pki-dir":       dataDir + "/pki", "mtls-certs-dir": dataDir + "/certs",
 			"runtime-network": "${VRAMGATE_RUNTIME_NETWORK:-vramgate-runtime}",
 			"gpu":             "${VRAMGATE_GPU:-nvidia-smi}", "vram-budget-mib": "${VRAMGATE_VRAM_BUDGET_MIB:-0}",
 			"runtime-gpu": "${VRAMGATE_RUNTIME_GPU:-true}", "mtls-leaf-ttl": "${VRAMGATE_LEAF_TTL:-168h}",
@@ -552,6 +560,12 @@ var wantWiring = map[string]wiring{
 		first:  "sidecar",
 		flags:  map[string]string{"certs": "/certs"},
 		routes: []string{"--server=0.0.0.0:4443=127.0.0.1:4000:caddy", "--client=127.0.0.1:18090=vramgate:8090:vramgate"},
+	},
+	// Tempo's way in: only the orchestrator's spans.
+	"tempo-sidecar": {
+		first:  "sidecar",
+		flags:  map[string]string{"certs": "/certs"},
+		routes: []string{"--server=0.0.0.0:4318=tempo:4318:vramgate"},
 	},
 	"ca": {
 		first: "init",
@@ -580,6 +594,7 @@ var wantMounts = map[string]map[string]bool{
 	"vramgate":        {dataDir: false},
 	"caddy-sidecar":   {dataDir + "/certs/caddy": true},
 	"litellm-sidecar": {dataDir + "/certs/litellm": true},
+	"tempo-sidecar":   {dataDir + "/certs/tempo": true},
 	"pull":            {dataDir + "/models": false},
 	"ca":              {dataDir + "/pki": false, caRoot: false},
 	"prometheus":      {dataDir + "/certs/prometheus": true, promData: false},
@@ -621,6 +636,8 @@ var wantVolumes = map[string][]string{
 		"./grafana/dashboards>/etc/grafana/dashboards:ro",
 		"grafana-data>/var/lib/grafana",
 	},
+	// Tempo its configuration only (its storage is a tmpfs).
+	"tempo": {"./tempo/tempo.yaml>/etc/tempo/tempo.yaml:ro"},
 	// Alertmanager its configuration only (its storage is a tmpfs).
 	"alertmanager": {
 		"${VRAMGATE_ALERTMANAGER_CONFIG:-./alertmanager/alertmanager.yml}>/etc/alertmanager/alertmanager.yml:ro",
@@ -640,6 +657,7 @@ var wantCommands = map[string][]string{
 		"--web.listen-address=0.0.0.0:9093",
 		"--cluster.listen-address=",
 	},
+	"tempo": {"-config.file=/etc/tempo/tempo.yaml"},
 	"prometheus": {
 		"--config.file=/etc/prometheus/prometheus.yml",
 		"--storage.tsdb.path=/prometheus",
@@ -657,6 +675,7 @@ var serviceUsers = map[string]string{
 	"litellm":      "${VRAMGATE_LITELLM_UID:-64181}:${VRAMGATE_LITELLM_GID:-64181}",
 	"docker-proxy": "${VRAMGATE_DOCKER_PROXY_UID:-64182}:${VRAMGATE_DOCKER_PROXY_GID:-64182}",
 	"alertmanager": "${VRAMGATE_ALERTMANAGER_UID:-64183}:${VRAMGATE_ALERTMANAGER_GID:-64183}",
+	"tempo":        "${VRAMGATE_TEMPO_UID:-64184}:${VRAMGATE_TEMPO_GID:-64184}",
 }
 
 // grafanaUser is the Grafana image's own uid, with a group of the same
@@ -841,10 +860,18 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 	if got := f.Services["litellm-sidecar"].Networks.attached["control"].Aliases; !slices.Equal(got, []string{"litellm"}) {
 		bad("litellm-sidecar: control aliases %v, want [litellm]", got)
 	}
+	// The orchestrator's --otlp-endpoint host, which the tempo leaf does
+	// not need as a DNS SAN (the identity is checked, not the name).
+	if got := f.Services["tempo-sidecar"].Networks.attached["control"].Aliases; !slices.Equal(got, []string{"traces"}) {
+		bad("tempo-sidecar: control aliases %v, want [traces]", got)
+	}
+	if a := f.Services["tempo-sidecar"].Networks.attached["tracing"].Aliases; len(a) > 0 {
+		bad("tempo-sidecar: tracing aliases %v, want none", a)
+	}
 	// The sidecars read the key files as their owner, the orchestrator's
 	// uid; the ca tool has a uid and gid of its own, so the root key
 	// directory (0700) and key (0600) are its alone.
-	for _, name := range []string{"vramgate", "caddy-sidecar", "litellm-sidecar"} {
+	for _, name := range []string{"vramgate", "caddy-sidecar", "litellm-sidecar", "tempo-sidecar"} {
 		if s := f.Services[name]; s.Image != localImage || s.User != vramgateUser {
 			bad("%s: image %q user %q, want %q", name, s.Image, s.User, vramgateUser)
 		}
@@ -890,6 +917,13 @@ func wiringViolations(t *testing.T, raw []byte) []string {
 		"/alertmanager:uid=${VRAMGATE_ALERTMANAGER_UID:-64183},gid=${VRAMGATE_ALERTMANAGER_GID:-64183},mode=0700",
 	}; !slices.Equal(got, want) {
 		bad("alertmanager: tmpfs %v, want %v", got, want)
+	}
+	// Tempo's traces live on a bounded tmpfs of its own account: lost on a
+	// restart, never on the host's disk.
+	if got, want := f.Services["tempo"].Tmpfs, []string{
+		"/var/tempo:uid=${VRAMGATE_TEMPO_UID:-64184},gid=${VRAMGATE_TEMPO_GID:-64184},mode=0700,size=512m",
+	}; !slices.Equal(got, want) {
+		bad("tempo: tmpfs %v, want %v", got, want)
 	}
 	// The ca tool sees the pki dir and the root key directory at their host
 	// paths, so --data-dir checks the host's layout.

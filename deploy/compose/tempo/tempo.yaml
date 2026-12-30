@@ -1,0 +1,47 @@
+# Grafana Tempo 3.1 in single-binary mode (target all) for the Compose
+# stack: traces from the orchestrator only, kept for 24 hours on a tmpfs
+# (README.md, Observability). Keys from Tempo v3.1.2's /status/config.
+server:
+  # The query API, for Grafana on the tracing network.
+  http_listen_port: 3200
+  # Tempo's components talk gRPC to each other inside the process.
+  grpc_listen_address: 127.0.0.1
+  grpc_listen_port: 9095
+
+distributor:
+  # One instance: rings in memory, no memberlist (gossip) listener.
+  ring:
+    kvstore:
+      store: inmemory
+  # OTLP over HTTP only (no gRPC, Jaeger or Zipkin receiver). Only
+  # tempo-sidecar reaches it, over the tracing network.
+  receivers:
+    otlp:
+      protocols:
+        http:
+          endpoint: 0.0.0.0:4318
+
+backend_scheduler:
+  provider:
+    compaction:
+      compaction:
+        block_retention: 24h
+
+backend_worker:
+  ring:
+    kvstore:
+      store: inmemory
+  compaction:
+    block_retention: 24h
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
+
+# No anonymous usage reports to stats.grafana.org.
+usage_report:
+  reporting_enabled: false

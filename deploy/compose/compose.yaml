@@ -291,9 +291,12 @@ services:
       - --mtls=required
       - --pki-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/pki
       - --mtls-certs-dir=${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs
-      - --mtls-issue=caddy,litellm,prometheus
+      - --mtls-issue=caddy,litellm,prometheus,tempo
       - --mtls-allow=litellm,prometheus
       - --mtls-leaf-ttl=${VRAMGATE_LEAF_TTL:-168h}
+      # Spans to Tempo through its sidecar (traces on the control network),
+      # over mTLS. Set VRAMGATE_OTLP_ENDPOINT to empty to turn tracing off.
+      - --otlp-endpoint=${VRAMGATE_OTLP_ENDPOINT-https://traces:4318}
     volumes:
       # The same path inside and outside: the Docker daemon resolves the
       # model mounts of runtime containers on the host. Never the root key
@@ -419,7 +422,8 @@ services:
       # A new named volume takes the image's ownership (uid 472).
       - grafana-data:/var/lib/grafana
     secrets: [grafana_admin_password]
-    networks: [grafana]
+    # grafana for Prometheus, tracing for Tempo's query API.
+    networks: [grafana, tracing]
     healthcheck:
       test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 10s
@@ -430,6 +434,63 @@ services:
     depends_on:
       prometheus:
         condition: service_healthy
+
+  # Traces (tempo/tempo.yaml): the orchestrator's spans, kept for 24 hours
+  # on a tmpfs, so a restart loses them. Only on the internal tracing
+  # network: spans come in through tempo-sidecar (mTLS, the orchestrator's
+  # identity only), Grafana queries :3200. No usage reporting, no gossip
+  # listener, gRPC on its loopback only.
+  tempo:
+    image: grafana/tempo:3.1.2@sha256:9864b014568ad47fb5e8aab0a7b177c93fd4c0de73d80b2d7375a17cf0b0a731
+    restart: unless-stopped
+    # An account of its own, which owns the tmpfs.
+    user: "${VRAMGATE_TEMPO_UID:-64184}:${VRAMGATE_TEMPO_GID:-64184}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 1g
+    tmpfs:
+      - /var/tempo:uid=${VRAMGATE_TEMPO_UID:-64184},gid=${VRAMGATE_TEMPO_GID:-64184},mode=0700,size=512m
+    command: [-config.file=/etc/tempo/tempo.yaml]
+    volumes:
+      - {type: bind, source: ./tempo/tempo.yaml, target: /etc/tempo/tempo.yaml, read_only: true, bind: {create_host_path: false}}
+    networks: [tracing]
+
+  # Tempo's mTLS front: accepts the orchestrator's leaf only and forwards
+  # to tempo:4318 on the tracing network. Its name on the control network
+  # is traces (vramgate's --otlp-endpoint).
+  tempo-sidecar:
+    image: ${VRAMGATE_IMAGE:-vramgate:local}
+    restart: unless-stopped
+    user: "${VRAMGATE_UID:?set VRAMGATE_UID in .env}:${VRAMGATE_GID:?set VRAMGATE_GID in .env}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 64
+    mem_limit: 128m
+    stop_grace_period: 35s
+    command:
+      - sidecar
+      - --certs=/certs
+      - --server=0.0.0.0:4318=tempo:4318:vramgate
+    networks:
+      control:
+        aliases: [traces]
+      tracing: {}
+    volumes:
+      - {type: bind, source: "${VRAMGATE_DATA:?set VRAMGATE_DATA in .env}/certs/tempo", target: /certs, read_only: true, bind: {create_host_path: false}}
+    healthcheck:
+      test: ["CMD", "/vramgate", "healthcheck", "--url", "http://127.0.0.1:9901/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      vramgate:
+        condition: service_healthy
+      tempo:
+        condition: service_started
 
   # Delivers Prometheus' alerts (alertmanager/alertmanager.yml): a webhook
   # to the URL in secrets/alertmanager_webhook_url, or what the operator's
@@ -595,6 +656,10 @@ networks:
   # Alertmanager -> the receiver of its notifications.
   alert-egress:
     name: vramgate-alert-egress
+  # tempo-sidecar -> Tempo, Grafana -> Tempo's query API.
+  tracing:
+    name: vramgate-tracing
+    internal: true
 
 secrets:
   litellm_master_key:

@@ -165,7 +165,7 @@ fi
 # The bind-mount sources of the ca service and the sidecars (README.md, Setup).
 ca_dirs_create
 install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm" "$VRAMGATE_DATA/certs/prometheus" \
-  "$VRAMGATE_PROMETHEUS_DATA"
+  "$VRAMGATE_DATA/certs/tempo" "$VRAMGATE_PROMETHEUS_DATA"
 sed -e "s|127\.0\.0\.1:5000/|$REGISTRY_ADDR/|" -e "s/@sha256:0\{64\}/@${digest}/" test/compose/catalog.yaml >"$VRAMGATE_CATALOG"
 go run ./test/compose/seed --catalog "$VRAMGATE_CATALOG" --store "$VRAMGATE_DATA/models"
 go build -o "$TMP/vramgate" ./cmd/vramgate
@@ -237,7 +237,7 @@ tlsprobe() {
     esac
   done
   docker run --rm --network "vramgate-test-$RUN_ID-${TLSPROBE_NET:-control}" --user "$VRAMGATE_UID:$VRAMGATE_GID" --read-only --cap-drop ALL \
-    --security-opt no-new-privileges "${mounts[@]}" --entrypoint python3 "$LITELLM_IMAGE" /tlsprobe.py "$@"
+    --security-opt no-new-privileges -e TLSPROBE_NAME="${TLSPROBE_NAME:-}" "${mounts[@]}" --entrypoint python3 "$LITELLM_IMAGE" /tlsprobe.py "$@"
 }
 
 check "alerting: with no receiver URL a notification fails; then the receiver gets one"
@@ -542,7 +542,7 @@ fi
 # runtime are distroless). The caddy sidecar's is Caddy's: on the edge
 # network, which publishes ports but does not masquerade, without a DNS
 # server for public names.
-for svc in litellm postgres vramgate prometheus grafana caddy-sidecar runtime; do
+for svc in litellm postgres vramgate prometheus grafana caddy-sidecar tempo tempo-sidecar runtime; do
   cid=$RUNTIME_CID
   [ "$svc" = runtime ] || cid=$(compose ps -q "$svc")
   got=$(probe "$cid" "$egress" | xargs)
@@ -902,6 +902,64 @@ stored=$(psql "SELECT count(*) FROM \"LiteLLM_SpendLogs\" WHERE $(
 compose exec -T postgres pg_dump -U litellm -d litellm --data-only >"$TMP/dump.sql"
 grep -q "$PROMPT" "$TMP/dump.sql" && fail "the prompt text is stored in the database"
 echo "$rows spend log rows, no prompt or response stored"
+
+check "tracing: a chat request's trace in Tempo (request, admit, load, runtime), no prompt or key in any trace"
+# tempo_get PATH: a GET of Tempo's query API from the tracing network, which
+# only Tempo, its sidecar and Grafana share.
+tempo_get() {
+  docker run --rm --network "vramgate-test-$RUN_ID-tracing" --user 65534:65534 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint /bin/sh "$PROBE_IMAGE" -c "wget -q -T 10 -O - 'http://tempo:3200$1'"
+}
+# A chat request that loaded its model (a pinned model's load at startup
+# is a trace of its own). Spans leave the orchestrator at least every 5 s.
+q=$(jq -rn --arg q '{resource.service.name="vramgate" && name="POST /v1/chat/completions"} >> {name="vramgate.load"}' '$q | @uri')
+q_any=$(jq -rn --arg q '{resource.service.name="vramgate"}' '$q | @uri')
+trace_id=
+for _ in $(seq 1 30); do
+  trace_id=$(tempo_get "/api/search?q=$q&limit=1&start=$(($(date +%s) - 3600))&end=$(($(date +%s) + 60))" 2>/dev/null | jq -r '.traces[0].traceID // empty')
+  [ -n "$trace_id" ] && break
+  sleep 1
+done
+[ -n "$trace_id" ] || fail "no trace of a chat request that loaded its model in Tempo after 30 s: $(compose logs --no-color tempo-sidecar vramgate 2>&1 | grep -iE 'span|otlp|tempo' | tail -n 5)"
+tempo_get "/api/traces/$trace_id" >"$TMP/trace.json" || fail "could not fetch trace $trace_id"
+names=$(jq -r '[.batches[].scopeSpans[].spans[].name] | unique | join(",")' "$TMP/trace.json")
+for want in "POST /v1/chat/completions" vramgate.admit vramgate.load vramgate.runtime; do
+  [[ ",$names," == *",$want,"* ]] || fail "trace $trace_id has the spans $names, not $want"
+done
+# The load is a child of the admit span of the request that caused it.
+jq -e '[.batches[].scopeSpans[].spans[]] as $s | ($s[] | select(.name == "vramgate.admit") | .spanId) as $a |
+  any($s[]; .name == "vramgate.load" and .parentSpanId == $a)' "$TMP/trace.json" >/dev/null ||
+  fail "trace $trace_id: the load span is not a child of the admit span"
+# Every trace of the run, not just this one: no prompt, no key.
+ids=$(tempo_get "/api/search?q=$q_any&limit=100&start=$(($(date +%s) - 3600))&end=$(($(date +%s) + 60))" | jq -r '.traces[].traceID')
+n=0
+for id in $ids; do
+  tempo_get "/api/traces/$id" >"$TMP/trace.json"
+  for secret in "$PROMPT" "$KEY" "$MASTER" pong; do
+    grep -qF "$secret" "$TMP/trace.json" && fail "trace $id holds request or response content ($secret)"
+  done
+  n=$((n + 1))
+done
+[ "$n" -ge 5 ] || fail "only $n traces in Tempo"
+echo "trace $trace_id: $names; $n traces, none with a prompt, response or key"
+
+check "tracing: Tempo is reachable only through its sidecar, which admits the orchestrator only"
+got=$(tlsprobe tcp tempo 4318)
+[[ $got == error:* ]] || fail "tempo:4318 is reachable from the control network: $got"
+# Its leaf names tempo; the orchestrator checks the identity, not the name.
+refused "traces:4318 without a client certificate" CERTIFICATE_REQUIRED "$(TLSPROBE_NAME=tempo tlsprobe http traces 4318)"
+refused "traces:4318 with the litellm certificate" BAD_CERTIFICATE "$(TLSPROBE_NAME=tempo TLSPROBE_CERTS=litellm tlsprobe http traces 4318 /certs/litellm)"
+[ "$(TLSPROBE_NET=tracing tlsprobe tcp tempo 3200)" = open ] || fail "tempo:3200 is not reachable on the tracing network (the positive control)"
+
+check "tracing: requests go on while Tempo is down; Grafana queries it once it is back"
+compose stop tempo >/dev/null 2>&1
+expect 200 "$(edge POST /v1/chat/completions "$KEY" -H 'Content-Type: application/json' -d "$(chat_body chat)")" "chat with Tempo stopped"
+compose start tempo >/dev/null 2>&1
+for _ in $(seq 1 30); do
+  [ "$(gapi -u "admin:$GRAFANA_PW" "$GRAFANA/api/datasources/uid/tempo/health")" = 200 ] && jq -e '.status == "OK"' "$TMP/body" >/dev/null && break
+  sleep 1
+done
+jq -e '.status == "OK"' "$TMP/body" >/dev/null || fail "Grafana cannot query Tempo: $(head -c 300 "$TMP/body")"
 
 check "alerting: Prometheus reaches Alertmanager, which delivers to the receiver (but not the watchdog)"
 received() { docker logs "$RECEIVER" 2>/dev/null | jq -s --arg a "$1" '[.[].alerts[] | select(.labels.alertname == $a and .status == "firing")] | length'; }
