@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/adapter/docling"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/adapter/tei"
@@ -55,7 +56,7 @@ func TestParseUnderAdapters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg := adapter.Registry{"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}}
+	reg := adapter.Registry{"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}, "docling": docling.Adapter{}}
 	var runtimes []string
 	for _, m := range cat.Models {
 		modelDir := filepath.Join(t.TempDir(), m.ID)
@@ -83,7 +84,7 @@ func TestParseUnderAdapters(t *testing.T) {
 			runtimes = append(runtimes, m.Runtime)
 		}
 	}
-	if want := []string{"llamacpp", "tei", "speaches"}; !slices.Equal(runtimes, want) {
+	if want := []string{"llamacpp", "tei", "speaches", "docling"}; !slices.Equal(runtimes, want) {
 		t.Errorf("runtimes %v, want %v", runtimes, want)
 	}
 }
