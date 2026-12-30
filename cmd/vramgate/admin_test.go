@@ -128,6 +128,8 @@ func TestFlagValidation(t *testing.T) {
 		{[]string{"serve", "--catalog", cat, "--vram-margin-mib", "-1"}, "--vram-margin-mib"},
 		{[]string{"serve", "--catalog", cat, "--gpu-index", "-1"}, "--gpu-index"},
 		{[]string{"serve", "--catalog", cat, "--max-upload-mib", "0"}, "--max-upload-mib"},
+		{[]string{"serve", "--catalog", cat, "--max-document-mib", "0"}, "--max-document-mib"},
+		{[]string{"serve", "--catalog", cat, "--max-document-pages", "-1"}, "--max-document-pages"},
 		{[]string{"models", "activate", "--timeout", "0s", "a"}, "--timeout"},
 		{[]string{"models", "deactivate", "--timeout", "-1s", "--all"}, "--timeout"},
 		{[]string{"models", "swap", "--timeout", "0s", "c", "a", "b"}, "--timeout"},

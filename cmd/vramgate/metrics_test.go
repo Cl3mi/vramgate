@@ -25,7 +25,7 @@ func scrape(t *testing.T, m *serveMetrics) string {
 
 func TestServeMetrics(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
-	cat := &catalog.Catalog{Models: []catalog.Model{{ID: "a"}, {ID: "b"}, {ID: "c"}}}
+	cat := &catalog.Catalog{Models: []catalog.Model{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d", Modality: catalog.ModalityDocument}, {ID: "e", Modality: catalog.ModalityDocument}}}
 	m := newServeMetrics(cat)
 	rep := health.Report{Status: health.Degraded, Certificates: []health.Cert{
 		{Name: "vramgate", NotAfter: now.Add(48 * time.Hour), Warning: 48 * time.Hour},
@@ -44,6 +44,8 @@ func TestServeMetrics(t *testing.T) {
 	obs.Request("", 404, "model_not_found", time.Millisecond)
 	obs.Request("a", 503, "model_unavailable", time.Millisecond)
 	obs.FirstByte("a", 300*time.Millisecond)
+	obs.(proxy.PageObserver).Pages("d", 2)
+	obs.(proxy.PageObserver).Pages("d", 3)
 	var sched scheduler.Observer = m
 	sched.Loaded("a", 12*time.Second)
 	sched.Swapped("chat", 30*time.Second)
@@ -70,6 +72,8 @@ func TestServeMetrics(t *testing.T) {
 		`vramgate_vram_bytes{kind="used",model="a"} 943718400`, // learned 900 MiB of the ready model
 		`vramgate_vram_bytes{kind="used",model=""} 943718400`,
 		`vramgate_requests_total{model="a",code="200",reason=""} 1`,
+		`vramgate_document_pages_total{model="d"} 5`,
+		`vramgate_document_pages_total{model="e"} 0`, // there before the first page
 		`vramgate_requests_total{model="",code="404",reason="model_not_found"} 1`,
 		`vramgate_requests_total{model="a",code="503",reason="model_unavailable"} 1`,
 		`vramgate_admissions_total{model="a",phase="idle"} 1`,

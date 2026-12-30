@@ -45,10 +45,12 @@ type serveMetrics struct {
 	admissions, exits, evictions *metrics.Counter
 	wait                         *metrics.Histogram
 	dropped, exportFailures      *metrics.Counter
+	pages                        *metrics.Counter
 }
 
 var (
 	_ proxy.Observer     = (*serveMetrics)(nil)
+	_ proxy.PageObserver = (*serveMetrics)(nil)
 	_ scheduler.Observer = (*serveMetrics)(nil)
 )
 
@@ -82,6 +84,8 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 		evictions: reg.Counter("vramgate_evictions_total",
 			"Evictions (unloads and sleeps), by the model evicted and the model whose load or wake needed the room (by).",
 			"model", "by"),
+		pages: reg.Counter("vramgate_document_pages_total",
+			"Pages of documents converted by successful OCR requests (/v1/ocr), by model.", "model"),
 		dropped: reg.Counter("vramgate_trace_spans_dropped_total",
 			"Spans lost before they reached the OTLP endpoint: the export queue was full, an export failed, or the shutdown budget ran out."),
 		exportFailures: reg.Counter("vramgate_trace_export_failures_total",
@@ -94,6 +98,9 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 	// From 0, so that the first restart is an increase.
 	for _, mod := range cat.Models {
 		m.restarts.Add(0, mod.ID)
+		if mod.Modality == catalog.ModalityDocument {
+			m.pages.Add(0, mod.ID)
+		}
 	}
 	return m
 }
@@ -112,6 +119,9 @@ func (m *serveMetrics) Request(model string, status int, reason string, d time.D
 		m.duration.Observe(d.Seconds(), model)
 	}
 }
+
+// Pages implements proxy.PageObserver.
+func (m *serveMetrics) Pages(model string, n int) { m.pages.Add(float64(n), model) }
 
 // FirstByte implements proxy.Observer.
 func (m *serveMetrics) FirstByte(model string, d time.Duration) { m.ttft.Observe(d.Seconds(), model) }

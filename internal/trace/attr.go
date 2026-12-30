@@ -32,6 +32,8 @@ const (
 	By           Key = "vramgate.by"
 	Images       Key = "vramgate.images"
 	ImagesFailed Key = "vramgate.images.failed"
+	// Pages is the number of pages a document request processed.
+	Pages Key = "vramgate.pages"
 	// ErrorType is the OpenAI error code or a short error class.
 	ErrorType Key = "error.type"
 )
@@ -39,7 +41,7 @@ const (
 var allowed = map[Key]bool{
 	HTTPMethod: true, HTTPRoute: true, HTTPStatus: true, HTTPBodySize: true,
 	ModelRequested: true, Model: true, Phase: true, Runtime: true, MeasuredMiB: true,
-	Evicted: true, Reason: true, By: true, Images: true, ImagesFailed: true, ErrorType: true,
+	Evicted: true, Reason: true, By: true, Images: true, ImagesFailed: true, ErrorType: true, Pages: true,
 }
 
 var strict atomic.Bool

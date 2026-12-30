@@ -5,6 +5,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,10 +74,24 @@ type RewriterSource interface {
 const (
 	defaultMaxBodyBytes   = 16 << 20
 	defaultMaxUploadBytes = 25 << 20 // OpenAI's limit for audio uploads
+	// defaultMaxDocumentBytes is Mistral's limit for OCR documents.
+	defaultMaxDocumentBytes = 50 << 20
 	// maxRewrittenResponse bounds a response that an adapter rewrites, which
-	// is read whole.
+	// is read whole; maxDocumentResponse that of a document route, whose
+	// runtime answer (every page's layout) is larger.
 	maxRewrittenResponse = 64 << 20
+	maxDocumentResponse  = 256 << 20
+	// documentSlack is the room for the JSON around a document's base64.
+	documentSlack = 64 << 10
 )
+
+// responseLimit is the size limit of a runtime answer an adapter rewrites.
+func responseLimit(rt Route) int {
+	if rt.Document {
+		return maxDocumentResponse
+	}
+	return maxRewrittenResponse
+}
 
 // DirectTransport returns a transport for talking to runtimes. It ignores
 // HTTP(S)_PROXY: those settings are for downloads, and inference traffic
@@ -93,13 +108,14 @@ func DirectTransport() *http.Transport {
 // "POST <path>" of every route.
 //
 // Request bodies are read whole (the model must be known before the
-// request can go anywhere): up to 16 MiB of JSON, and uploads up to the
-// upload limit.
+// request can go anywhere): up to 16 MiB of JSON, uploads up to the
+// upload limit, and documents up to the document limit, base64 encoded.
 type Handler struct {
 	resolver  Resolver
 	log       *slog.Logger
 	maxBody   int64
 	maxUpload int64
+	maxDoc    int64 // decoded; the body may be its base64 plus documentSlack
 	transport http.RoundTripper
 	obs       Observer      // nil: none
 	tracer    *trace.Tracer // nil: no spans
@@ -107,13 +123,23 @@ type Handler struct {
 
 // New returns a proxy handler. See Handler for how to mount it.
 func New(r Resolver, log *slog.Logger) *Handler {
-	return &Handler{resolver: r, log: log, maxBody: defaultMaxBodyBytes, maxUpload: defaultMaxUploadBytes, transport: DirectTransport()}
+	return &Handler{resolver: r, log: log, maxBody: defaultMaxBodyBytes, maxUpload: defaultMaxUploadBytes, maxDoc: defaultMaxDocumentBytes, transport: DirectTransport()}
 }
 
 // WithUploadLimit sets the size limit of multipart uploads (default 25 MiB)
 // and returns h.
 func (h *Handler) WithUploadLimit(n int64) *Handler {
 	h.maxUpload = n
+	return h
+}
+
+// WithDocumentLimit sets the size limit of a document (default 50 MiB),
+// before its base64 encoding, and returns h. The adapter checks the
+// decoded size; the proxy bounds the request body to the encoded size
+// plus 64 KiB. A document request holds about three times the limit in
+// memory while it is rewritten.
+func (h *Handler) WithDocumentLimit(n int64) *Handler {
+	h.maxDoc = n
 	return h
 }
 
@@ -156,8 +182,11 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 	}
 	rec.span.SetAttr(trace.HTTPRoute, route.Path)
 	limit := h.maxBody
-	if route.Multipart {
+	switch {
+	case route.Multipart:
 		limit = h.maxUpload
+	case route.Document:
+		limit = int64(base64.StdEncoding.EncodedLen(int(h.maxDoc))) + documentSlack
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
@@ -191,7 +220,7 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 
 	up, err := h.rewrite(route, model, r, body)
 	if err != nil {
-		WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeRewriteError(w, err)
 		return
 	}
 
@@ -232,7 +261,7 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		model = target.Model
 		rec.model = model.ID
 		if up, err = h.rewrite(route, model, r, body); err != nil {
-			WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			writeRewriteError(w, err)
 			return
 		}
 	}
@@ -291,6 +320,10 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 			if up.Response == nil {
 				return nil
 			}
+			if se, ok := up.Errors[resp.StatusCode]; ok {
+				_ = resp.Body.Close()
+				return &se
+			}
 			if resp.StatusCode < 200 || resp.StatusCode > 299 {
 				openAIError(resp)
 				return nil
@@ -298,7 +331,11 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 			if resp.StatusCode != http.StatusOK {
 				return nil
 			}
-			return rewriteResponse(resp, up.Response)
+			out, err := rewriteResponse(resp, up.Response, responseLimit(route))
+			if err == nil && route.Document {
+				h.countPages(model.ID, out, rec.runtime)
+			}
+			return err
 		},
 		Transport:     h.transport,
 		ErrorLog:      slog.NewLogLogger(h.log.Handler(), slog.LevelWarn),
@@ -309,6 +346,10 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 				// The client went away; the upstream request is already cancelled.
 			case errors.Is(err, context.DeadlineExceeded):
 				WriteError(w, http.StatusGatewayTimeout, "timeout", "the model did not answer in time")
+			case errors.As(err, new(*adapter.StatusError)):
+				var se *adapter.StatusError
+				errors.As(err, &se)
+				WriteError(w, se.Status, se.Code, se.Message)
 			default:
 				h.log.Error("runtime request failed", "model", name, "err", err)
 				WriteError(w, http.StatusBadGateway, "upstream_error", "the model runtime failed to answer")
@@ -348,25 +389,57 @@ func (h *Handler) rewrite(route Route, model catalog.Model, r *http.Request, bod
 	return rw.Rewrite(route.Path, model, r, body)
 }
 
-// rewriteResponse replaces the body of resp with what rewrite makes of it.
-func rewriteResponse(resp *http.Response, rewrite func([]byte) ([]byte, error)) error {
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRewrittenResponse+1))
+// writeRewriteError answers a request whose rewrite failed: 413 for
+// content over a limit, the status of an adapter.StatusError, else 400.
+func writeRewriteError(w http.ResponseWriter, err error) {
+	var se *adapter.StatusError
+	switch {
+	case errors.Is(err, adapter.ErrTooLarge):
+		WriteError(w, http.StatusRequestEntityTooLarge, "request_too_large", err.Error())
+	case errors.As(err, &se):
+		WriteError(w, se.Status, se.Code, se.Message)
+	default:
+		WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
+	}
+}
+
+// countPages reports the pages a document response says it processed
+// (usage_info.pages_processed) to the observer and on the runtime span.
+func (h *Handler) countPages(model string, body []byte, span *trace.Span) {
+	var r struct {
+		UsageInfo struct {
+			PagesProcessed int `json:"pages_processed"`
+		} `json:"usage_info"`
+	}
+	if json.Unmarshal(body, &r) != nil || r.UsageInfo.PagesProcessed <= 0 {
+		return
+	}
+	span.SetAttr(trace.Pages, r.UsageInfo.PagesProcessed)
+	if po, ok := h.obs.(PageObserver); ok {
+		po.Pages(model, r.UsageInfo.PagesProcessed)
+	}
+}
+
+// rewriteResponse replaces the body of resp with what rewrite makes of it,
+// reading at most limit bytes, and returns the new body.
+func rewriteResponse(resp *http.Response, rewrite func([]byte) ([]byte, error), limit int) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	_ = resp.Body.Close()
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		return nil, fmt.Errorf("read response: %w", err)
 	}
-	if len(data) > maxRewrittenResponse {
-		return fmt.Errorf("response exceeds %d bytes", maxRewrittenResponse)
+	if len(data) > limit {
+		return nil, fmt.Errorf("response exceeds %d bytes", limit)
 	}
 	out, err := rewrite(data)
 	if err != nil {
-		return fmt.Errorf("rewrite response: %w", err)
+		return nil, fmt.Errorf("rewrite response: %w", err)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(out))
 	resp.ContentLength = int64(len(out))
 	resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
 	resp.TransferEncoding = nil
-	return nil
+	return out, nil
 }
 
 // maxErrorMessage bounds the runtime's error text that is passed on.

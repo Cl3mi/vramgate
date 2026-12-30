@@ -41,6 +41,8 @@ type serveFlags struct {
 	gpuIndex                    int
 	budgetMiB, marginMiB        int
 	maxUploadMiB                int
+	maxDocumentMiB              int
+	maxDocumentPages            int
 	drainTimeout, reconcile     time.Duration
 	runtimeGPU, prefetchImages  bool
 	admin                       adminFlags
@@ -59,6 +61,8 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.IntVar(&f.budgetMiB, "vram-budget-mib", 0, "VRAM the scheduler may reserve; 0 means GPU total minus --vram-margin-mib")
 	fs.IntVar(&f.marginMiB, "vram-margin-mib", 512, "VRAM kept free when the budget is derived from the GPU total")
 	fs.IntVar(&f.maxUploadMiB, "max-upload-mib", 25, "size limit of audio uploads (/v1/audio/transcriptions); a transcription holds about twice the limit in memory while it is rewritten")
+	fs.IntVar(&f.maxDocumentMiB, "max-document-mib", docling.DefaultMaxBytes>>20, "size limit of a document for OCR (/v1/ocr), before its base64 encoding; a request holds about three times the limit in memory while it is rewritten")
+	fs.IntVar(&f.maxDocumentPages, "max-document-pages", docling.DefaultMaxPages, "page limit of a document for OCR (/v1/ocr); a longer document is refused before it is converted")
 	fs.DurationVar(&f.drainTimeout, "drain-timeout", 2*time.Minute, "how long an unload waits for in-flight requests")
 	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
 	fs.BoolVar(&f.runtimeGPU, "runtime-gpu", true, "give runtimes the GPU (CDI device nvidia.com/gpu=all); false only for tests with fake runtimes")
@@ -84,6 +88,10 @@ func (f *serveFlags) validate() error {
 		return fmt.Errorf("%w: --gpu-index must not be negative", errUsage)
 	case f.maxUploadMiB <= 0:
 		return fmt.Errorf("%w: --max-upload-mib must be positive", errUsage)
+	case f.maxDocumentMiB <= 0:
+		return fmt.Errorf("%w: --max-document-mib must be positive", errUsage)
+	case f.maxDocumentPages <= 0:
+		return fmt.Errorf("%w: --max-document-pages must be positive", errUsage)
 	}
 	if err := f.mtls.validate(); err != nil {
 		return err
@@ -157,7 +165,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	if err != nil {
 		return err
 	}
-	adapters := runtimeAdapters()
+	adapters := f.adapters()
 	if err := validateCatalog(cat, adapters, params); err != nil {
 		return err
 	}
@@ -233,7 +241,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	go mt.run(issuerCtx)
 
 	met.watch(mgr.Status, mt, gpuStatsOf(g), time.Now)
-	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20).WithObserver(met).WithTracer(tracer)
+	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20).WithDocumentLimit(int64(f.maxDocumentMiB) << 20).WithObserver(met).WithTracer(tracer)
 	models := modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })
 	srv := apiServer(f.listen, apiHandler(mt.mode, api, models, met.reg.Handler()))
 	// With mTLS off, /metrics is on the loopback health listener instead.
@@ -334,6 +342,14 @@ func newMux(api http.Handler, models http.HandlerFunc, metrics http.Handler, hea
 }
 
 // runtimeAdapters returns the adapter of every catalog runtime.
+// adapters are the runtime adapters serve uses: docling with the document
+// limits of the flags.
+func (f *serveFlags) adapters() adapter.Registry {
+	reg := runtimeAdapters()
+	reg["docling"] = docling.Adapter{MaxPages: f.maxDocumentPages, MaxBytes: int64(f.maxDocumentMiB) << 20}
+	return reg
+}
+
 func runtimeAdapters() adapter.Registry {
 	return adapter.Registry{
 		"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}, "vllm": vllm.Adapter{},

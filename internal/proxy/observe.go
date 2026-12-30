@@ -23,6 +23,13 @@ type Observer interface {
 	FirstByte(model string, d time.Duration)
 }
 
+// PageObserver is optionally implemented by an Observer that counts the
+// pages of document requests.
+type PageObserver interface {
+	// Pages reports the pages a successful document request processed.
+	Pages(model string, n int)
+}
+
 // StatusClientGone is the status an Observer gets for a request whose
 // client went away before it was answered (nginx's convention).
 const StatusClientGone = 499

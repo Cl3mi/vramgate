@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/adapter/docling"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/catalog"
@@ -330,5 +331,14 @@ func TestNewMux(t *testing.T) {
 		if rec.Code != 404 || json.Unmarshal(rec.Body.Bytes(), &body) != nil || body.Error.Code != "not_found" {
 			t.Errorf("%s %s = %d %s", c[0], c[1], rec.Code, rec.Body)
 		}
+	}
+}
+
+// TestServeAdaptersCarryTheDocumentLimits: serve's docling adapter has the
+// limits of its flags.
+func TestServeAdaptersCarryTheDocumentLimits(t *testing.T) {
+	f := serveFlags{maxDocumentMiB: 7, maxDocumentPages: 9}
+	if got, want := f.adapters()["docling"], (docling.Adapter{MaxPages: 9, MaxBytes: 7 << 20}); got != want {
+		t.Fatalf("docling adapter %+v, want %+v", got, want)
 	}
 }

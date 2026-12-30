@@ -22,6 +22,10 @@ type Route struct {
 	// the "model" field; they have their own size limit. The others take
 	// JSON with a "model" field.
 	Multipart bool
+	// Document routes take JSON with an inline (base64) document: they have
+	// the document limit, a larger limit for the rewritten response, and
+	// count the pages processed.
+	Document bool
 }
 
 // Routes are the only endpoints the proxy forwards. Every other path,
@@ -33,6 +37,7 @@ var Routes = []Route{
 	{Path: "/v1/embeddings", Modalities: []catalog.Modality{catalog.ModalityEmbed}},
 	{Path: "/v1/rerank", Modalities: []catalog.Modality{catalog.ModalityRerank}},
 	{Path: "/v1/audio/transcriptions", Modalities: []catalog.Modality{catalog.ModalityASR}, Multipart: true},
+	{Path: "/v1/ocr", Modalities: []catalog.Modality{catalog.ModalityDocument}, Document: true},
 }
 
 // routeFor returns the route serving path.
