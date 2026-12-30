@@ -2,7 +2,8 @@
 # Real-GPU smoke test for the dev profile: pulls the dev models, serves them
 # side by side within the VRAM budget, checks streaming, learned VRAM, an
 # alias swap, adoption of running runtimes across a restart, one real request
-# per modality (embeddings, rerank, transcription, OCR), the route allowlist,
+# per modality (embeddings, rerank, transcription, OCR, document OCR), the
+# route allowlist,
 # and a full stop.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -30,6 +31,8 @@ LARGE=qwen2.5-1.5b-instruct
 EMBED=bge-small-en-v1.5
 RERANK=ms-marco-minilm-l6-v2
 ASR=whisper-small
+VL=qwen2.5-vl-3b-instruct
+DOC=docling-1.39
 PID=
 
 make build
@@ -119,8 +122,9 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$ADDR/v1/models/x"
 
 # The modality checks below call the catalog aliases. Next to $SMALL
 # (1024 MiB reserved) they hold embed and rerank (1024 MiB each), then asr
-# (1536 MiB), then ocr (4096 MiB): models are deactivated once checked, so
-# the 5632 MiB budget of the 6 GB card is never short.
+# (1536 MiB), then ocr (4096 MiB), then document (2560 MiB): models are
+# deactivated once checked, so the 5632 MiB budget of the 6 GB card is never
+# short.
 echo "--- embeddings"
 curl -fsS --max-time 300 "http://$ADDR/v1/embeddings" -H 'Content-Type: application/json' \
   -d '{"model":"embed","input":"vramgate packs models into GPU memory"}' \
@@ -170,7 +174,17 @@ if ! grep -q 4711 <<<"$flat" || ! grep -qi OCR <<<"$flat"; then
 fi
 grep -qi VRAMGATE <<<"$flat" || echo "note: the model misread VRAMGATE"
 admin status
+admin deactivate "$VL"
 rm -f "$WAV" "$PNG" "$DATA/smoke-ocr.json"
+
+echo "--- document OCR (Docling): a born-digital page and a scanned table"
+test/docpdf/request.sh "$DATA" document
+curl -fsS --max-time 900 "http://$ADDR/v1/ocr" -H 'Content-Type: application/json' \
+  --data-binary "@$DATA/ocr.json" >"$DATA/smoke-doc.json"
+test/docpdf/verify.sh "$DATA/smoke-doc.json"
+admin status
+admin deactivate "$DOC"
+rm -f "$DATA/ocr.json" "$DATA/smoke-doc.json"
 
 echo "--- full stop"
 admin deactivate --all

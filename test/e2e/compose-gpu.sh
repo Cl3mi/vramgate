@@ -43,6 +43,8 @@ LARGE=qwen2.5-1.5b-instruct
 EMBED=bge-small-en-v1.5
 RERANK=ms-marco-minilm-l6-v2
 ASR=whisper-small
+VL=qwen2.5-vl-3b-instruct
+DOC=docling-1.39
 # The socket the docker CLI uses (DOCKER_HOST=unix://…), for its group.
 DOCKER_SOCKET=/var/run/docker.sock
 [[ ${DOCKER_HOST:-} == unix://* ]] && DOCKER_SOCKET=${DOCKER_HOST#unix://}
@@ -146,7 +148,7 @@ deploy/compose/check-ca-settings.sh
 ca_created=1
 ca_dirs_create
 install -d -m 0700 "$VRAMGATE_DATA/certs" "$VRAMGATE_DATA/certs/caddy" "$VRAMGATE_DATA/certs/litellm" "$VRAMGATE_DATA/certs/prometheus" \
-  "$VRAMGATE_PROMETHEUS_DATA"
+  "$VRAMGATE_DATA/certs/tempo" "$VRAMGATE_PROMETHEUS_DATA"
 compose --profile tools run --rm -q ca >/dev/null
 # The orchestrator's uid (this script's) cannot read the root key directory.
 [ ! -e "$VRAMGATE_DATA/pki/root.key" ] && ! ls "$VRAMGATE_CA_ROOT" >/dev/null 2>&1 ||
@@ -168,7 +170,7 @@ compose exec -T vramgate nvidia-smi --query-gpu=name,memory.total --format=csv,n
 
 check "a virtual key for every alias"
 KEY=$(curl -fsS --max-time 30 "$ADMIN/key/generate" -H "Authorization: Bearer $MASTER" -H 'Content-Type: application/json' \
-  -d '{"models":["chat","embed","rerank","asr","ocr"]}' | jq -er .key)
+  -d '{"models":["chat","embed","rerank","asr","ocr","document"]}' | jq -er .key)
 
 check "chat ($LARGE) and streaming"
 chat | jq -e '.choices[0].message.content | length > 0' >/dev/null || fail "chat answer"
@@ -274,9 +276,9 @@ for _ in $(seq 1 50); do [ -z "$(containers "$LARGE")" ] && break; sleep 0.2; do
   fail "the LiteLLM container was recreated or restarted"
 
 # Next to $SMALL (1024 MiB reserved) the checks below hold embed and rerank
-# (1024 MiB each), then asr (1536 MiB), then ocr (4096 MiB): models are
-# deactivated once checked, so the 5632 MiB budget of the 6 GB card is never
-# short.
+# (1024 MiB each), then asr (1536 MiB), then ocr (4096 MiB), then document
+# (2560 MiB): models are deactivated once checked, so the 5632 MiB budget of
+# the 6 GB card is never short.
 check "embeddings"
 edge /v1/embeddings -H 'Content-Type: application/json' -d '{"model":"embed","input":"vramgate packs models into GPU memory"}' \
   | jq -e '.data[0].embedding | length == 384' >/dev/null || fail "embeddings"
@@ -313,6 +315,19 @@ echo "OCR answer: $answer"
 flat=$(tr -d '[:space:]' <<<"$answer")
 grep -q 4711 <<<"$flat" && grep -qi OCR <<<"$flat" || fail "OCR answer lacks 4711 or OCR"
 grep -qi VRAMGATE <<<"$flat" || echo "note: the model misread VRAMGATE"
+admin deactivate "$VL"
+
+check "document OCR (Docling) through the edge: a born-digital page and a scanned table"
+test/docpdf/request.sh "$TMP" document
+edge /v1/ocr --max-time 900 -H 'Content-Type: application/json' --data-binary "@$TMP/ocr.json" >"$TMP/doc.json" ||
+  fail "document OCR: $(head -c 300 "$TMP/doc.json")"
+test/docpdf/verify.sh "$TMP/doc.json" || fail "document OCR"
+# The same document as an upload, which LiteLLM sends on inline.
+jq -r '.document.document_url | sub("^data:application/pdf;base64,"; "")' "$TMP/ocr.json" | base64 -d >"$TMP/doc.pdf"
+edge /v1/ocr --max-time 900 -F model=document -F "file=@$TMP/doc.pdf;type=application/pdf" >"$TMP/doc.json" ||
+  fail "document OCR (upload): $(head -c 300 "$TMP/doc.json")"
+test/docpdf/verify.sh "$TMP/doc.json" || fail "document OCR (upload)"
+admin deactivate "$DOC"
 
 check "full stop"
 admin status
