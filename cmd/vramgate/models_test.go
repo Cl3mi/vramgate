@@ -138,3 +138,37 @@ func TestModelsGCRefuses(t *testing.T) {
 		t.Fatalf("a refused gc removed %s: %v", oldEntry, err)
 	}
 }
+
+// imageCatalog is a catalog with a model whose weights are in its image.
+const imageCatalog = `version: 1
+models:
+  - id: doc
+    modality: document
+    runtime: docling
+    image: quay.io/docling-project/docling-serve-cu128:v1.39.0@sha256:16085398144b51996062d664a7a2420da80d08d1bcce12b2dac2f5513db8b797
+    vram_estimate_mib: 2048
+`
+
+func TestModelsImageOnly(t *testing.T) {
+	cat := filepath.Join(t.TempDir(), "catalog.yaml")
+	if err := os.WriteFile(cat, []byte(imageCatalog), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	var out bytes.Buffer
+	// No hub is reachable at this endpoint: nothing may be fetched.
+	if err := run(context.Background(), func() {}, []string{"models", "pull", "--catalog", cat, "--store", dir,
+		"--hf-endpoint", "http://127.0.0.1:1", "--all"}, &out, discard); err != nil {
+		t.Fatalf("pull: %v", err)
+	}
+	if want := "doc@sha256:16085398144b: weights are in the image\n"; out.String() != want {
+		t.Errorf("pull printed %q, want %q", out.String(), want)
+	}
+	out.Reset()
+	if err := run(context.Background(), func() {}, []string{"models", "list", "--catalog", cat, "--store", dir}, &out, discard); err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if !strings.Contains(out.String(), "sha256:16085398144b  in image") {
+		t.Errorf("list:\n%s", out.String())
+	}
+}

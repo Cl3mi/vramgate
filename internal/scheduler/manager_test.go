@@ -886,3 +886,28 @@ func TestPrefetchImages(t *testing.T) {
 		}
 	})
 }
+
+// TestImageOnlyModel: a model whose weights are in its image loads without
+// a store entry, its runtime is labeled with the image's digest as the
+// revision, and it is adopted after a restart.
+func TestImageOnlyModel(t *testing.T) {
+	h := newHarness(t, 4096)
+	digest := "sha256:" + strings.Repeat("d", 64)
+	c := &h.cat.Models[2] // not in the store
+	c.Runtime, c.Source, c.Image = "docling", catalog.Source{}, "img@"+digest
+	h.cfg.Adapters["docling"] = h.ad
+	h.restart(t)
+	ensure(t, h.mgr, "c").Release()
+	insts, err := h.be.List(context.Background(), map[string]string{LabelModel: "c"})
+	if err != nil || len(insts) != 1 {
+		t.Fatalf("runtimes of c: %v, %v", insts, err)
+	}
+	if got := insts[0].Labels[LabelRevision]; got != digest {
+		t.Fatalf("revision label %q, want %q", got, digest)
+	}
+	h.restart(t)
+	waitFor(t, "c adopted", func() bool { return phase(h.mgr, "c") == "ready" })
+	if started, removed := h.be.counts(); started != 1 || removed != 0 {
+		t.Fatalf("started %d removed %d; want the runtime adopted, not restarted", started, removed)
+	}
+}

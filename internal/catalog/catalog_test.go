@@ -81,6 +81,36 @@ func validModel() Model {
 	}
 }
 
+// docling turns the catalog's model into a docling document model, then
+// applies mutate.
+func docling(mutate func(*Model)) func(*Catalog) {
+	return func(c *Catalog) {
+		m := &c.Models[0]
+		m.Runtime, m.Modality, m.Source = "docling", ModalityDocument, Source{}
+		m.Image = "quay.io/docling-project/docling-serve-cu128:v1.39.0@sha256:" + strings.Repeat("c", 64)
+		mutate(m)
+	}
+}
+
+func TestRevision(t *testing.T) {
+	m := validModel()
+	if got := m.Revision(); got != strings.Repeat("b", 40) {
+		t.Errorf("revision of a store model: %q", got)
+	}
+	if m.InImage() {
+		t.Error("a llamacpp model is in its image")
+	}
+	c := &Catalog{Version: 1, Models: []Model{m}}
+	docling(func(*Model) {})(c)
+	d := c.Models[0]
+	if !d.InImage() {
+		t.Error("a docling model is not in its image")
+	}
+	if got, want := d.Revision(), "sha256:"+strings.Repeat("c", 64); got != want {
+		t.Errorf("revision of an image model: %q, want %q", got, want)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -206,6 +236,27 @@ func TestValidate(t *testing.T) {
 			c.Models[0].Source.Include = []string{"README.md"}
 			c.Models[0].Price.OutputPerMTok = 1
 		}, `price.output_per_mtok does not apply to modality "asr" (it has per_audio_second)`},
+		{"docling document", docling(func(*Model) {}), ""},
+		{"docling with source", docling(func(m *Model) {
+			m.Source = Source{Repo: "ds4sd/docling-models", Revision: strings.Repeat("b", 40)}
+		}), "docling keeps its weights in its image; remove source"},
+		{"docling with include only", docling(func(m *Model) { m.Source.Include = []string{"*"} }), "remove source"},
+		{"no source elsewhere", func(c *Catalog) { c.Models[0].Source = Source{} }, "source.repo"},
+		{"llamacpp document", func(c *Catalog) { c.Models[0].Modality = ModalityDocument }, `runtime llamacpp serves [chat ocr], not "document"`},
+		{"docling chat", docling(func(m *Model) { m.Modality = ModalityChat }), `runtime docling serves [document], not "chat"`},
+		{"document per page", docling(func(m *Model) { m.Price.PerPage = 0.005 }), ""},
+		{"chat per page", func(c *Catalog) { c.Models[0].Price.PerPage = 1 }, `price.per_page does not apply to modality "chat"`},
+		{"document token price", docling(func(m *Model) { m.Price.InputPerMTok = 1 }), `price.input_per_mtok does not apply to modality "document" (it has per_page)`},
+		{"docling setting", docling(func(m *Model) {
+			m.Args = []string{"DOCLING_SERVE_ENG_LOC_NUM_WORKERS=2", "DOCLING_SERVE_OCR_BATCH_SIZE=8"}
+		}), ""},
+		{"docling security setting", docling(func(m *Model) { m.Args = []string{"DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true"} }),
+			`arg "DOCLING_SERVE_ENABLE_REMOTE_SERVICES=true": docling takes only`},
+		{"docling flag", docling(func(m *Model) { m.Args = []string{"--workers=4"} }), "docling takes only"},
+		{"docling empty setting", docling(func(m *Model) { m.Args = []string{"DOCLING_SERVE_OCR_BATCH_SIZE="} }), "docling takes only"},
+		{"document max tokens", docling(func(m *Model) { m.MaxInputTokens = 10 }), `max_input_tokens does not apply to "document" models`},
+		{"document max output", docling(func(m *Model) { m.MaxOutputTokens = 10 }), "max_output_tokens applies to chat and ocr models"},
+		{"document standby", docling(func(m *Model) { m.StandbyMiB = 10 }), "runtime docling has no standby"},
 		{"ocr per audio second", func(c *Catalog) {
 			c.Models[0].Modality = ModalityOCR
 			c.Models[0].Source.Include = []string{"m.gguf", "mmproj-m-f16.gguf"}

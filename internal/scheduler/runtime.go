@@ -114,7 +114,7 @@ func (m *Manager) load(ctx context.Context, model catalog.Model) (backend.Instan
 	spec.Labels = m.ourLabels()
 	spec.Labels[LabelSpec] = specID
 	spec.Labels[LabelModel] = model.ID
-	spec.Labels[LabelRevision] = model.Source.Revision
+	spec.Labels[LabelRevision] = model.Revision()
 
 	// A leftover container of ours (crash, lost create response) would make
 	// the create fail with a name conflict. Best effort.

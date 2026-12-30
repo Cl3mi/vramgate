@@ -29,10 +29,13 @@ const (
 	ModalityRerank Modality = "rerank"
 	ModalityASR    Modality = "asr"
 	ModalityOCR    Modality = "ocr"
+	// ModalityDocument is whole-document OCR (/v1/ocr): a PDF or image in,
+	// pages with text, tables and layout out.
+	ModalityDocument Modality = "document"
 )
 
 // KnownRuntimes are the runtime adapters a catalog entry may reference.
-var KnownRuntimes = []string{"llamacpp", "vllm", "tei", "speaches"}
+var KnownRuntimes = []string{"llamacpp", "vllm", "tei", "speaches", "docling"}
 
 // runtimeModalities lists what each runtime serves.
 var runtimeModalities = map[string][]Modality{
@@ -40,7 +43,18 @@ var runtimeModalities = map[string][]Modality{
 	"vllm":     {ModalityChat, ModalityOCR},
 	"tei":      {ModalityEmbed, ModalityRerank},
 	"speaches": {ModalityASR},
+	"docling":  {ModalityDocument},
 }
+
+// imageRuntimes keep their weights in their image, pinned by its digest,
+// instead of in the model store: Docling's come from several repositories
+// (layout, tables, OCR), which a source of one repo cannot pin.
+var imageRuntimes = []string{"docling"}
+
+// doclingArg is the only kind of catalog arg docling takes: a tuning
+// setting of docling-serve as an environment variable. Its security
+// settings are not among them; the adapter fixes those.
+var doclingArg = regexp.MustCompile(`^DOCLING_SERVE_(ENG_LOC_NUM_WORKERS|OCR_BATCH_SIZE|LAYOUT_BATCH_SIZE|TABLE_BATCH_SIZE|QUEUE_MAX_SIZE)=.+$`)
 
 // standbyRuntimes can put a model to sleep (standby_mib).
 var standbyRuntimes = []string{"vllm"}
@@ -106,6 +120,23 @@ type Model struct {
 	Price Price `yaml:"price"`
 }
 
+// InImage reports whether the model's weights are in its runtime image
+// rather than in the model store: nothing to pull or verify, and the
+// image's digest is the model's revision.
+func (m Model) InImage() bool { return slices.Contains(imageRuntimes, m.Runtime) }
+
+// Revision is the pinned version of the model's weights: the source's
+// commit, or for a model in its image the image's digest (sha256:<hex>).
+func (m Model) Revision() string {
+	if m.InImage() {
+		if _, digest, ok := strings.Cut(m.Image, "@"); ok {
+			return digest
+		}
+		return ""
+	}
+	return m.Source.Revision
+}
+
 // Price holds a model's prices. Which fields apply depends on the modality
 // (priceFields); LiteLLM measures each.
 type Price struct {
@@ -117,16 +148,19 @@ type Price struct {
 	PerQuery float64 `yaml:"per_query"`
 	// PerAudioSecond is per second of uploaded audio (asr).
 	PerAudioSecond float64 `yaml:"per_audio_second"`
+	// PerPage is per page of a document (document).
+	PerPage float64 `yaml:"per_page"`
 }
 
 // priceFields lists the price fields that apply to each modality, in the
 // order of Price.
 var priceFields = map[Modality][]string{
-	ModalityChat:   {"input_per_mtok", "output_per_mtok"},
-	ModalityOCR:    {"input_per_mtok", "output_per_mtok"},
-	ModalityEmbed:  {"input_per_mtok"},
-	ModalityRerank: {"per_query"},
-	ModalityASR:    {"per_audio_second"},
+	ModalityChat:     {"input_per_mtok", "output_per_mtok"},
+	ModalityOCR:      {"input_per_mtok", "output_per_mtok"},
+	ModalityEmbed:    {"input_per_mtok"},
+	ModalityRerank:   {"per_query"},
+	ModalityASR:      {"per_audio_second"},
+	ModalityDocument: {"per_page"},
 }
 
 type priceField struct {
@@ -138,11 +172,12 @@ type priceField struct {
 func (p Price) fields() []priceField {
 	return []priceField{
 		{"input_per_mtok", p.InputPerMTok}, {"output_per_mtok", p.OutputPerMTok},
-		{"per_query", p.PerQuery}, {"per_audio_second", p.PerAudioSecond},
+		{"per_query", p.PerQuery}, {"per_audio_second", p.PerAudioSecond}, {"per_page", p.PerPage},
 	}
 }
 
-// Source pins the model weights to a Hugging Face Hub commit.
+// Source pins the model weights to a Hugging Face Hub commit. A model whose
+// weights are in its image (InImage) has none.
 type Source struct {
 	Repo     string   `yaml:"repo"`
 	Revision string   `yaml:"revision"`
@@ -233,7 +268,7 @@ func (c *Catalog) Validate() error {
 		}
 		seen[m.ID] = true
 		switch m.Modality {
-		case ModalityChat, ModalityEmbed, ModalityRerank, ModalityASR, ModalityOCR:
+		case ModalityChat, ModalityEmbed, ModalityRerank, ModalityASR, ModalityOCR, ModalityDocument:
 		default:
 			bad("unknown modality %q", m.Modality)
 		}
@@ -245,6 +280,14 @@ func (c *Catalog) Validate() error {
 		if m.Runtime == "llamacpp" && m.Modality == ModalityOCR {
 			if n := countMMProj(m.Source.Include); n != 1 {
 				bad("ocr on llamacpp needs exactly one mmproj*.gguf in source.include, got %d", n)
+			}
+		}
+		if m.Runtime == "docling" {
+			for _, a := range m.Args {
+				if !doclingArg.MatchString(a) {
+					bad("arg %q: docling takes only DOCLING_SERVE_<SETTING>=<value> for %s", a,
+						"ENG_LOC_NUM_WORKERS, OCR_BATCH_SIZE, LAYOUT_BATCH_SIZE, TABLE_BATCH_SIZE, QUEUE_MAX_SIZE")
+				}
 			}
 		}
 		if m.Runtime == "speaches" && !slices.Contains(m.Source.Include, "README.md") {
@@ -271,7 +314,7 @@ func (c *Catalog) Validate() error {
 		switch {
 		case m.MaxInputTokens < 0 || m.MaxOutputTokens < 0:
 			bad("max_input_tokens and max_output_tokens must not be negative")
-		case m.Modality == ModalityASR && m.MaxInputTokens > 0:
+		case (m.Modality == ModalityASR || m.Modality == ModalityDocument) && m.MaxInputTokens > 0:
 			bad("max_input_tokens does not apply to %q models", m.Modality)
 		case m.MaxOutputTokens > 0 && m.Modality != ModalityChat && m.Modality != ModalityOCR:
 			bad("max_output_tokens applies to chat and ocr models, not %q", m.Modality)
@@ -290,11 +333,18 @@ func (c *Catalog) Validate() error {
 		if !digestPattern.MatchString(m.Image) {
 			bad("image must be pinned by digest (…@sha256:<64 hex>), got %q", m.Image)
 		}
-		if !repoPattern.MatchString(m.Source.Repo) {
-			bad("source.repo must be <owner>/<name>, got %q", m.Source.Repo)
-		}
-		if !revisionPattern.MatchString(m.Source.Revision) {
-			bad("source.revision must be a 40-character commit SHA, got %q", m.Source.Revision)
+		switch {
+		case m.InImage():
+			if m.Source.Repo != "" || m.Source.Revision != "" || len(m.Source.Include) > 0 {
+				bad("%s keeps its weights in its image; remove source", m.Runtime)
+			}
+		default:
+			if !repoPattern.MatchString(m.Source.Repo) {
+				bad("source.repo must be <owner>/<name>, got %q", m.Source.Repo)
+			}
+			if !revisionPattern.MatchString(m.Source.Revision) {
+				bad("source.revision must be a 40-character commit SHA, got %q", m.Source.Revision)
+			}
 		}
 		for _, p := range m.Source.Include {
 			if _, err := path.Match(p, ""); err != nil {

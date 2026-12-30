@@ -76,8 +76,12 @@ func (s *Store) Manifest(m catalog.Model) (Manifest, error) {
 	return man, nil
 }
 
-// Has reports whether m is pulled and complete.
+// Has reports whether m is pulled and complete. A model whose weights are
+// in its image (catalog.Model.InImage) needs nothing from the store.
 func (s *Store) Has(m catalog.Model) bool {
+	if m.InImage() {
+		return true
+	}
 	_, err := s.Manifest(m)
 	return err == nil
 }

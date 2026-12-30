@@ -62,6 +62,10 @@ func cmdModelsPull(ctx context.Context, args []string, out io.Writer, log *slog.
 		if !ok {
 			return fmt.Errorf("model %q is not in the catalog", id)
 		}
+		if m.InImage() {
+			fmt.Fprintf(out, "%s@%s: weights are in the image\n", id, shortRevision(m.Revision()))
+			continue
+		}
 		man, err := st.Pull(ctx, hub, m, log)
 		if errors.Is(err, context.Canceled) {
 			return errors.New("interrupted; rerun to resume")
@@ -75,6 +79,18 @@ func cmdModelsPull(ctx context.Context, args []string, out io.Writer, log *slog.
 		fmt.Fprintf(out, "%s@%s: %d files verified\n", id, man.Revision[:12], len(man.Files))
 	}
 	return nil
+}
+
+// shortRevision abbreviates a commit or an image digest (sha256:<hex>) to
+// 12 hex digits.
+func shortRevision(rev string) string {
+	prefix, hex, ok := strings.Cut(rev, ":")
+	if !ok {
+		prefix, hex = "", rev
+	} else {
+		prefix += ":"
+	}
+	return prefix + hex[:min(12, len(hex))]
 }
 
 func hfToken(file string) (string, error) {
@@ -111,14 +127,16 @@ func cmdModelsList(args []string, out io.Writer) error {
 	fmt.Fprintln(tw, "MODEL\tMODALITY\tRUNTIME\tREVISION\tSTATUS\tSIZE")
 	for _, m := range cat.Models {
 		status, size := "not pulled", "-"
-		if man, err := st.Manifest(m); err == nil {
+		if m.InImage() {
+			status = "in image"
+		} else if man, err := st.Manifest(m); err == nil {
 			var total int64
 			for _, f := range man.Files {
 				total += f.Size
 			}
 			status, size = "pulled", humanBytes(total)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.Modality, m.Runtime, m.Source.Revision[:12], status, size)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", m.ID, m.Modality, m.Runtime, shortRevision(m.Revision()), status, size)
 	}
 	return tw.Flush()
 }

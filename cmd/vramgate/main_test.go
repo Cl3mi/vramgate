@@ -196,6 +196,18 @@ func TestModelsHandlerListsPulledModels(t *testing.T) {
 	}
 }
 
+func TestModelsHandlerListsImageModels(t *testing.T) {
+	cat, err := catalog.Parse([]byte(imageCatalog))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	modelsHandler(cat, store.New(t.TempDir()), func() map[string]string { return map[string]string{"document": "doc"} })(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if !strings.Contains(rec.Body.String(), `"id":"doc"`) || !strings.Contains(rec.Body.String(), `"id":"document"`) {
+		t.Fatalf("body %s: want doc and its alias listed", rec.Body.String())
+	}
+}
+
 func TestValidateCatalogRejectsAdapterErrors(t *testing.T) {
 	reg := adapter.Registry{"llamacpp": llamacpp.Adapter{}}
 	cat, err := catalog.Load(writeCatalog(t))

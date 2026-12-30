@@ -359,8 +359,8 @@ func validateCatalog(cat *catalog.Catalog, reg adapter.Registry, p adapter.Param
 	return nil
 }
 
-// modelsHandler answers GET /v1/models with the pulled models and the
-// aliases that point at them.
+// modelsHandler answers GET /v1/models with the pulled models (and those
+// whose weights are in their image) and the aliases that point at them.
 func modelsHandler(cat *catalog.Catalog, st *store.Store, aliases func() map[string]string) http.HandlerFunc {
 	type model struct {
 		ID      string `json:"id"`
@@ -375,6 +375,11 @@ func modelsHandler(cat *catalog.Catalog, st *store.Store, aliases func() map[str
 		}{Object: "list", Data: []model{}}
 		created := map[string]int64{}
 		for _, m := range cat.Models {
+			if m.InImage() {
+				created[m.ID] = 0
+				resp.Data = append(resp.Data, model{ID: m.ID, Object: "model", Created: 0, OwnedBy: "vramgate"})
+				continue
+			}
 			man, err := st.Manifest(m)
 			if err != nil {
 				continue

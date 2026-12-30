@@ -140,3 +140,10 @@ func TestManifestCorruptIsNotNotFound(t *testing.T) {
 		t.Fatal("Has = true for a corrupt manifest")
 	}
 }
+
+func TestHasImageOnly(t *testing.T) {
+	m := catalog.Model{ID: "doc", Runtime: "docling", Image: "img@sha256:" + strings.Repeat("d", 64)}
+	if !New(t.TempDir()).Has(m) {
+		t.Fatal("a model whose weights are in its image is not in the store")
+	}
+}

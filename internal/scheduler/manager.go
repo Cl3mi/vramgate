@@ -252,7 +252,7 @@ func New(cfg Config) (*Manager, error) {
 			ID:          cm.ID,
 			Mode:        st.Modes[cm.ID],
 			EstimateMiB: cm.VRAMEstimateMiB,
-			LearnedMiB:  st.LearnedMiB[state.LearnedKey(cm.ID, cm.Source.Revision)],
+			LearnedMiB:  st.LearnedMiB[state.LearnedKey(cm.ID, cm.Revision())],
 			StandbyMiB:  standby,
 			MaxQueue:    cm.MaxQueue,
 		})
@@ -928,7 +928,7 @@ func (m *Manager) save() {
 		}
 		if mod.LearnedMiB > 0 {
 			cm, _ := m.cfg.Catalog.Get(id)
-			f.LearnedMiB[state.LearnedKey(id, cm.Source.Revision)] = mod.LearnedMiB
+			f.LearnedMiB[state.LearnedKey(id, cm.Revision())] = mod.LearnedMiB
 		}
 	}
 	// Only swapped aliases are saved; the catalog owns the defaults.

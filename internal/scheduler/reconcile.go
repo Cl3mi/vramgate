@@ -69,7 +69,7 @@ func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicat
 	switch {
 	case !ok:
 		return false, "model not in catalog"
-	case inst.Labels[LabelRevision] != model.Source.Revision:
+	case inst.Labels[LabelRevision] != model.Revision():
 		return false, "stale revision"
 	case !m.cfg.Store.Has(model):
 		return false, "model not in store"
