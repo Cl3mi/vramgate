@@ -305,3 +305,44 @@ func TestCrashWhileAsleepRejectsQueue(t *testing.T) {
 		t.Fatalf("crash: err = %v, want ErrFailed", err)
 	}
 }
+
+func TestAdoptAsleep(t *testing.T) {
+	s := newStandbyCore(1300, map[string]int{"a": 1000, "c": 1000}, map[string]int{"a": 200})
+	if acts := decide(s, Adopt{Model: "a", Asleep: true}); len(acts) != 0 {
+		t.Fatalf("adopt a asleep: %v, want nothing", acts)
+	}
+	if m := s.Models["a"]; m.Phase != Sleeping || m.ReservedMiB != 200 {
+		t.Fatalf("a adopted asleep: %+v, want sleeping with its 200 MiB standby", m)
+	}
+	// c has no standby_mib: a runtime of it found asleep is not adopted.
+	if acts := decide(s, Adopt{Model: "c", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "c"}}) {
+		t.Fatalf("adopt c asleep: %v, want Unload c", acts)
+	}
+	decide(s, Unloaded{Model: "c"})
+	if acts := decide(s, Request{Req: 1, Name: "chat"}); !reflect.DeepEqual(acts, []Action{Wake{Model: "a"}}) {
+		t.Fatalf("request a: %v, want Wake a", acts)
+	}
+	if acts := decide(s, Woken{Model: "a"}); !reflect.DeepEqual(acts, []Action{Reply{Req: 1, Model: "a"}}) {
+		t.Fatalf("woken a: %v, want request 1 admitted", acts)
+	}
+}
+
+func TestAdoptAsleepPinnedWakesAndBudget(t *testing.T) {
+	s := newStandbyCore(1300, map[string]int{"a": 1000, "b": 1000}, map[string]int{"a": 200, "b": 200})
+	s.Models["a"].Mode = state.Pinned
+	// Pinned models stay awake: a pinned model found asleep is woken.
+	if acts := decide(s, Adopt{Model: "a", Asleep: true}); !reflect.DeepEqual(acts, []Action{Wake{Model: "a"}}) {
+		t.Fatalf("adopt pinned a asleep: %v, want Wake a", acts)
+	}
+	// 300 MiB are left; b asleep would fit, but not with a disabled mode.
+	s.Models["b"].Mode = state.Disabled
+	if acts := decide(s, Adopt{Model: "b", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+		t.Fatalf("adopt disabled b asleep: %v, want Unload b", acts)
+	}
+	decide(s, Unloaded{Model: "b"})
+	s.Models["b"].Mode = state.OnDemand
+	s.Models["b"].StandbyMiB = 400 // more than the 300 MiB left
+	if acts := decide(s, Adopt{Model: "b", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+		t.Fatalf("adopt b asleep over budget: %v, want Unload b", acts)
+	}
+}

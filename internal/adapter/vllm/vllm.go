@@ -152,14 +152,23 @@ func (Adapter) Rewrite(route string, m catalog.Model, _ *http.Request, body []by
 
 // Ready is true once /health answers 200 and the runtime is not asleep. A
 // runtime without sleep mode has no /is_sleeping (404) and counts as awake.
-// A runtime found asleep at startup is therefore not ready: the Manager
-// removes it instead of adopting it, and reloads the model when needed.
+// A runtime found asleep at startup is not ready but Asleep: the Manager
+// adopts it as sleeping.
 func (Adapter) Ready(ctx context.Context, hc *http.Client, endpoint string) bool {
 	if !adapter.HealthOK(ctx, hc, endpoint+"/health") {
 		return false
 	}
 	asleep, err := isSleeping(ctx, hc, endpoint)
 	return err == nil && !asleep
+}
+
+// Asleep is true when /health answers 200 and /is_sleeping says asleep.
+func (Adapter) Asleep(ctx context.Context, hc *http.Client, endpoint string) bool {
+	if !adapter.HealthOK(ctx, hc, endpoint+"/health") {
+		return false
+	}
+	asleep, err := isSleeping(ctx, hc, endpoint)
+	return err == nil && asleep
 }
 
 // Sleep puts the runtime to sleep, level 1: the weights move to CPU memory

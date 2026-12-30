@@ -113,7 +113,7 @@ func checkImages(ctx context.Context, env *Env) Result {
 	}
 	if len(missing) > 0 {
 		return Result{Status: Warn, Message: fmt.Sprintf("%d of %d runtime images are not local: %s", len(missing), len(images), strings.Join(missing, ", ")),
-			Fix: "a model's first load pulls its image (minutes; the request may time out meanwhile); pull them now: docker pull " + strings.Join(missing, " && docker pull ")}
+			Fix: "serve pulls the images of pulled models at startup (--prefetch-images), otherwise a model's first load does (minutes; the request may time out meanwhile); pull them now: docker pull " + strings.Join(missing, " && docker pull ")}
 	}
 	return Result{Status: OK, Message: fmt.Sprintf("all %d runtime images are local", len(images))}
 }

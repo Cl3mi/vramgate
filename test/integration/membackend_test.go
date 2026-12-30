@@ -190,6 +190,10 @@ func (vllmFake) Ready(ctx context.Context, hc *http.Client, endpoint string) boo
 	return vllm.Adapter{}.Ready(ctx, hc, endpoint)
 }
 
+func (vllmFake) Asleep(ctx context.Context, hc *http.Client, endpoint string) bool {
+	return vllm.Adapter{}.Asleep(ctx, hc, endpoint)
+}
+
 func (vllmFake) Sleep(ctx context.Context, hc *http.Client, endpoint string) error {
 	return vllm.Adapter{}.Sleep(ctx, hc, endpoint)
 }

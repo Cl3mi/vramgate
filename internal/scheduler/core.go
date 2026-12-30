@@ -193,8 +193,12 @@ type (
 	}
 	// Crashed reports that a loaded model's runtime is gone.
 	Crashed struct{ Model string }
-	// Adopt reports a healthy runtime found at startup.
-	Adopt struct{ Model string }
+	// Adopt reports a healthy runtime found at startup; Asleep if it was
+	// found asleep (standby).
+	Adopt struct {
+		Model  string
+		Asleep bool
+	}
 	// SetMode activates (pinned or on-demand) or deactivates a model.
 	SetMode struct {
 		Req   ReqID
@@ -637,9 +641,24 @@ func (d *decider) adopt(ev Adopt) {
 	if m == nil || m.Phase != Idle {
 		return
 	}
-	if m.Mode == state.Disabled || m.NeedMiB() > d.free() {
+	need := m.NeedMiB()
+	if ev.Asleep {
+		need = m.StandbyMiB
+	}
+	if m.Mode == state.Disabled || (ev.Asleep && !m.CanSleep()) || need > d.free() {
 		m.Phase = Unloading // reserves nothing; Unloaded returns it to idle
 		d.emit(Unload{Model: m.ID})
+		return
+	}
+	d.s.clock++
+	m.LastUsed = d.s.clock
+	if ev.Asleep {
+		// As after Slept; a pinned model is woken as soon as it fits.
+		m.Phase = Sleeping
+		m.ReservedMiB = m.StandbyMiB
+		if m.Mode == state.Pinned {
+			d.addPending(m)
+		}
 		return
 	}
 	m.Phase = Ready
@@ -647,8 +666,6 @@ func (d *decider) adopt(ev Adopt) {
 	m.lazy = m.lazyReading(m.LearnedMiB) // not measured at adoption
 	m.ReadySince = d.now
 	m.ReservedMiB = m.NeedMiB()
-	d.s.clock++
-	m.LastUsed = d.s.clock
 }
 
 func (d *decider) setMode(ev SetMode) {

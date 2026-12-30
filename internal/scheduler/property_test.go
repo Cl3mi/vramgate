@@ -343,7 +343,11 @@ func TestCoreInvariants(t *testing.T) {
 		w := newWorld(t)
 		// Startup: some runtimes from a previous run are adopted.
 		for _, id := range w.ids {
-			if rapid.IntRange(0, 3).Draw(t, "adopt "+id) > 0 { // idle ready models to sleep or swap to
+			switch rapid.IntRange(0, 4).Draw(t, "adopt "+id) {
+			case 0:
+			case 1: // found asleep; models that cannot sleep are unloaded
+				w.apply(t, Adopt{Model: id, Asleep: true})
+			default: // idle ready models to sleep or swap to
 				w.apply(t, Adopt{Model: id})
 			}
 		}

@@ -71,6 +71,9 @@ type Sleeper interface {
 	Sleep(ctx context.Context, hc *http.Client, endpoint string) error
 	// Wake restores the runtime; it returns once it can take requests.
 	Wake(ctx context.Context, hc *http.Client, endpoint string) error
+	// Asleep reports whether the runtime is healthy and asleep, so that one
+	// found asleep at startup is adopted as sleeping.
+	Asleep(ctx context.Context, hc *http.Client, endpoint string) bool
 }
 
 // Registry maps catalog runtime names to adapters.

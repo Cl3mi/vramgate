@@ -233,24 +233,29 @@ func serve(t *testing.T, f *fakeVLLM) *httptest.Server {
 	return srv
 }
 
-func TestReady(t *testing.T) {
+func TestReadyAndAsleep(t *testing.T) {
 	f := &fakeVLLM{}
 	srv := serve(t, f)
 	ready := func() bool { return Adapter{}.Ready(context.Background(), srv.Client(), srv.URL) }
-	if ready() {
-		t.Fatal("Ready while /health fails")
+	asleep := func() bool { return Adapter{}.Asleep(context.Background(), srv.Client(), srv.URL) }
+	if ready() || asleep() {
+		t.Fatal("Ready or Asleep while /health fails")
 	}
 	f.set(func(f *fakeVLLM) { f.healthy = true })
-	if !ready() {
-		t.Fatal("not Ready without sleep mode (/is_sleeping is 404)")
+	if !ready() || asleep() {
+		t.Fatal("not Ready, or Asleep, without sleep mode (/is_sleeping is 404)")
 	}
 	f.set(func(f *fakeVLLM) { f.devMode, f.asleep = true, true })
-	if ready() {
-		t.Fatal("Ready while asleep: a runtime found asleep must not be adopted")
+	if ready() || !asleep() {
+		t.Fatal("Ready, or not Asleep, while asleep: a runtime found asleep is adopted as sleeping")
 	}
-	f.set(func(f *fakeVLLM) { f.asleep = false })
-	if !ready() {
-		t.Fatal("not Ready while awake")
+	f.set(func(f *fakeVLLM) { f.healthy = false })
+	if asleep() {
+		t.Fatal("Asleep while /health fails")
+	}
+	f.set(func(f *fakeVLLM) { f.healthy, f.asleep = true, false })
+	if !ready() || asleep() {
+		t.Fatal("not Ready, or Asleep, while awake")
 	}
 }
 

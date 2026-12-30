@@ -56,6 +56,12 @@ func (a *sleepyAdapter) Ready(ctx context.Context, hc *http.Client, endpoint str
 	return !asleep && a.fakeAdapter.Ready(ctx, hc, endpoint)
 }
 
+// Asleep is true while the runtime at endpoint is asleep and healthy.
+func (a *sleepyAdapter) Asleep(ctx context.Context, hc *http.Client, endpoint string) bool {
+	_, asleep := a.asleep.Load(endpoint)
+	return asleep && a.fakeAdapter.Ready(ctx, hc, endpoint)
+}
+
 func (a *sleepyAdapter) Sleep(_ context.Context, _ *http.Client, endpoint string) error {
 	a.meter.op()
 	a.sleeps.Add(1)
@@ -239,5 +245,47 @@ func TestWakeAbortedByCloseKeepsRuntime(t *testing.T) {
 	}
 	if _, ok := h.mgr.insts["a"]; !ok || ad.wakes.Load() != 0 {
 		t.Fatalf("after Close: record kept %v, %d wakes; want the record and no wake", ok, ad.wakes.Load())
+	}
+}
+
+func TestRestartAdoptsSleepingRuntime(t *testing.T) {
+	h, ad := newSleepHarness(t, 4096)
+	ensure(t, h.mgr, "a").Release()
+	if err := h.mgr.Standby(context.Background(), "a"); err != nil {
+		t.Fatalf("Standby: %v", err)
+	}
+	h.restart(t)
+	waitFor(t, "a adopted", func() bool { return phase(h.mgr, "a") == "sleeping" })
+	if st := status(h.mgr, "a"); st.ReservedMiB != 100 {
+		t.Fatalf("a adopted asleep: %+v, want its 100 MiB standby reserved", st)
+	}
+	tgt := ensure(t, h.mgr, "a") // wakes a
+	tgt.Release()
+	if tgt.Endpoint != "http://vramgate-test-a" || ad.wakes.Load() != 1 {
+		t.Fatalf("after request: target %+v, %d wakes", tgt, ad.wakes.Load())
+	}
+	if started, removed := h.be.counts(); started != 1 || removed != 0 {
+		t.Fatalf("started %d removed %d, want 1 and 0: a woke after the restart, not reloaded", started, removed)
+	}
+}
+
+func TestRestartRemovesSleepingRuntimeWithoutStandby(t *testing.T) {
+	h, _ := newSleepHarness(t, 4096)
+	ensure(t, h.mgr, "a").Release()
+	if err := h.mgr.Standby(context.Background(), "a"); err != nil {
+		t.Fatalf("Standby: %v", err)
+	}
+	if err := h.mgr.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The catalog no longer gives a standby_mib; the spec is unchanged
+	// (the fake adapter ignores it), so the standby check refuses it.
+	h.cat.Models[0].StandbyMiB = 0
+	h.start(t)
+	if st := status(h.mgr, "a"); st.Phase != "idle" || st.ReservedMiB != 0 {
+		t.Fatalf("a after restart: %+v, want idle", st)
+	}
+	if _, removed := h.be.counts(); removed != 1 {
+		t.Fatalf("removed %d, want the sleeping runtime removed", removed)
 	}
 }

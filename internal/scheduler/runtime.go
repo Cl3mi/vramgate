@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
@@ -318,6 +319,35 @@ func (m *Manager) wake(model catalog.Model, inst backend.Instance) error {
 	}
 	m.log.Info("model awake", "model", model.ID, "wake_seconds", time.Since(began).Seconds())
 	return nil
+}
+
+// prefetchImages pulls the runtime image of every pulled model, one at a
+// time and each image once, in catalog order. A load that needs an image
+// meanwhile pulls it itself (Docker joins pulls of the same image). Failures
+// are logged; the load pulls again.
+func (m *Manager) prefetchImages(ctx context.Context) {
+	var images []string
+	for _, model := range m.cfg.Catalog.Models {
+		if m.cfg.Store.Has(model) && !slices.Contains(images, model.Image) {
+			images = append(images, model.Image)
+		}
+	}
+	began := time.Now()
+	failed := 0
+	for _, image := range images {
+		pctx, cancel := context.WithTimeout(ctx, imagePullTimeout)
+		err := m.cfg.Backend.Pull(pctx, image)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			failed++
+			m.log.Warn("prefetching runtime image failed; a load pulls it again", "image", image, "err", err)
+		}
+	}
+	m.log.Info("runtime images prefetched", "images", len(images), "failed", failed,
+		"elapsed", time.Since(began).Round(time.Millisecond).String())
 }
 
 // pullImage makes sure the runtime image is local, outside the load timeout.

@@ -441,7 +441,7 @@ VRAM reserved 3072 of 5632 MiB
 alias chat -> qwen2.5-1.5b-instruct
 ```
 
-**Restarts and adoption.** Stopping `serve` leaves loaded runtimes running, and the next start adopts them. Runtimes carry a `vramgate.spec` label: a hash of the container spec (image, args, env, mounts, port). On start, a running runtime whose spec no longer matches the catalog is removed and reloaded when next needed, not adopted. Runtimes from before this check carry no label and reload once. Runtimes are also labelled with `--instance`, so two gateways on one Docker daemon leave each other's containers alone. `models deactivate --all` is the full stop.
+**Restarts and adoption.** Stopping `serve` leaves loaded runtimes running, and the next start adopts them. A vLLM runtime found asleep is adopted asleep, holding its `standby_mib`, and the next request wakes it (a pinned one is woken at once). Runtimes carry a `vramgate.spec` label: a hash of the container spec (image, args, env, mounts, port). On start, a running runtime whose spec no longer matches the catalog is removed and reloaded when next needed, not adopted. Runtimes from before this check carry no label and reload once. Runtimes are also labelled with `--instance`, so two gateways on one Docker daemon leave each other's containers alone. `models deactivate --all` is the full stop.
 
 **Configuration notes.**
 - Docker is reached via `DOCKER_HOST` or `--docker-host` (default `unix:///var/run/docker.sock`).
@@ -556,16 +556,15 @@ make e2e-prod-gpu-dryrun # the same script with fake vLLM runtimes, on any NVIDI
 
 - One GPU per gateway. VRAM reservations are scheduling estimates: a runtime that outgrows its reservation is noticed (learned) only after it has loaded, so keep a margin.
 - A forced drain (`--drain-timeout`, default 2 minutes) aborts requests still running on the model being unloaded.
-- The first request for a model whose runtime image still has to be pulled can time out for the client (`504`), while the load carries on in the background.
+- A model's first load pulls its runtime image if it is not local. `serve` prefetches the images of all pulled models in the background at startup (`--prefetch-images`, on by default), but a request that arrives before its image is there can still time out for the client (`504`) while the load carries on.
 - When `serve` runs on the host without `--runtime-network` (development mode, as in the quickstart), runtime containers sit on Docker's default bridge and have network egress. In the Compose stack they are on the internal `runtime` network.
 - Bind mounts are not SELinux-relabelled, so hosts with SELinux in enforcing mode are not supported yet.
 - The prod profile has not run on prod hardware yet. `catalog/prod.yaml` is parsed and dry-run in CI, and vLLM is covered by adapter tests against a fake. Two assumptions stay open until it runs (design §13): vLLM sleep mode works for the chosen models in the pinned vLLM version, and several vLLM instances share one GPU with their computed `--gpu-memory-utilization`. `make e2e-prod-gpu` on that GPU checks both and writes the figures to `.data-prod/prod-acceptance.txt`; its dry run with fake vLLM runtimes passes on the GTX 1660.
 - vLLM models need a real GPU reader: `--gpu none` with a vLLM model in the catalog is refused at startup.
 - vLLM fetches remote `image_url` content from any host. Outside the Compose stack, runtimes on the default bridge network have egress, so this is a server-side request path there.
 - speaches loads an ASR model on its first request, so the measurement at load finds next to nothing. A model measured below a tenth of its estimate is measured again after its first successful request (once per load); until then, and for the load in progress, the catalog estimate is reserved.
-- A runtime found asleep when the gateway starts is not adopted: it is removed, and its model is loaded again when needed.
 - Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
-- A wake that is running when `serve` stops is aborted and its runtime removed. Sleeping runtimes are not adopted after a restart; they are removed and load cold.
+- A wake that is running when `serve` stops is aborted and its runtime removed; the model loads cold when next needed. Runtimes that are asleep when `serve` stops are adopted asleep by the next start.
 - A sleep that keeps failing does not open the circuit breaker: the model is unloaded instead and reloads on its next request.
 - vLLM catalog `args` can't override vramgate's flags. Abbreviations of reserved flags are rejected, but unknown `*-url`/`*-endpoint` flags are blocked only by their full names.
 

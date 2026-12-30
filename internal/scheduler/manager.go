@@ -44,6 +44,9 @@ type Config struct {
 	// Observer is told about loads, swaps and lost runtimes (metrics); nil
 	// for none.
 	Observer Observer
+	// PrefetchImages pulls the runtime image of every pulled model in the
+	// background after Start, so that no first request waits for one.
+	PrefetchImages bool
 }
 
 // Observer is told about scheduler events, for metrics; the gauges come
@@ -134,6 +137,7 @@ type msg struct {
 	epoch         uint64 // with observed: m.epoch when the listing began
 	bg            bool   // posted by a background goroutine
 	drain         bool   // fail the current waiters (Drain)
+	prefetch      bool   // start the image prefetch; with bg, it has ended
 }
 
 type result struct {
@@ -310,10 +314,13 @@ func (m *Manager) Start(ctx context.Context) error {
 		return err
 	}
 	go m.run()
-	for _, inst := range adopt {
-		m.post(msg{ev: Adopt{Model: inst.Labels[LabelModel]}, inst: inst})
+	for _, f := range adopt {
+		m.post(msg{ev: Adopt{Model: f.inst.Labels[LabelModel], Asleep: f.asleep}, inst: f.inst})
 	}
 	m.post(msg{ev: Tick{}})
+	if m.cfg.PrefetchImages {
+		m.post(msg{prefetch: true})
+	}
 	return nil
 }
 
@@ -606,6 +613,14 @@ func (m *Manager) handle(ms msg) {
 		m.remeasure(ms.measure)
 		return
 	}
+	if ms.prefetch {
+		if ms.bg {
+			m.outstanding--
+		} else {
+			m.background(func() msg { m.prefetchImages(m.runCtx); return msg{prefetch: true} })
+		}
+		return
+	}
 	if ms.bg {
 		m.outstanding--
 	}
@@ -758,7 +773,7 @@ func (m *Manager) execute(a Action) Event {
 		m.background(func() msg { return msg{ev: Slept{Model: a.Model, Err: m.sleep(model, inst)}} })
 	case Wake:
 		if m.closing.Load() {
-			// The runtime stays asleep; the next Start does not adopt it.
+			// The runtime stays asleep; the next Start adopts it as sleeping.
 			return Woken{Model: a.Model, Err: errShuttingDown}
 		}
 		model, _ := m.cfg.Catalog.Get(a.Model)

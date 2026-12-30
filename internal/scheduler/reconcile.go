@@ -7,25 +7,28 @@ import (
 	"maps"
 	"slices"
 
+	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/state"
 )
 
 // discover lists this instance's runtimes at startup. Healthy runtimes of
-// current catalog models are returned for adoption, pinned models first;
+// current catalog models, awake or asleep, are returned for adoption, pinned
+// models first;
 // every other container is removed. Runtimes of other vramgate instances are
 // left alone.
-func (m *Manager) discover(ctx context.Context) ([]backend.Instance, error) {
+func (m *Manager) discover(ctx context.Context) ([]found, error) {
 	insts, err := m.cfg.Backend.List(ctx, m.ourLabels())
 	if err != nil {
 		return nil, fmt.Errorf("list runtimes: %w", err)
 	}
-	var adopt []backend.Instance
+	var adopt []found
 	var errs []error
 	seen := map[string]bool{}
 	for _, inst := range insts {
 		id := inst.Labels[LabelModel]
-		if reason := m.adoptable(ctx, inst, seen[id]); reason != "" {
+		asleep, reason := m.adoptable(ctx, inst, seen[id])
+		if reason != "" {
 			m.log.Info("removing leftover runtime", "container", inst.Name, "model", id, "reason", reason)
 			if err := m.cfg.Backend.Remove(ctx, inst.ID, stopGrace); err != nil {
 				errs = append(errs, fmt.Errorf("remove leftover runtime %s: %w", inst.Name, err))
@@ -33,11 +36,11 @@ func (m *Manager) discover(ctx context.Context) ([]backend.Instance, error) {
 			continue
 		}
 		seen[id] = true
-		m.log.Info("adopting runtime", "container", inst.Name, "model", id)
-		adopt = append(adopt, inst)
+		m.log.Info("adopting runtime", "container", inst.Name, "model", id, "asleep", asleep)
+		adopt = append(adopt, found{inst: inst, asleep: asleep})
 	}
-	pinned := func(inst backend.Instance) bool { return m.core.Models[inst.Labels[LabelModel]].Mode == state.Pinned }
-	slices.SortStableFunc(adopt, func(a, b backend.Instance) int {
+	pinned := func(f found) bool { return m.core.Models[f.inst.Labels[LabelModel]].Mode == state.Pinned }
+	slices.SortStableFunc(adopt, func(a, b found) int {
 		switch {
 		case pinned(a) && !pinned(b):
 			return -1
@@ -49,41 +52,52 @@ func (m *Manager) discover(ctx context.Context) ([]backend.Instance, error) {
 	return adopt, errors.Join(errs...)
 }
 
-// adoptable returns why inst cannot be adopted, or "" if it can. A runtime
-// whose container spec (image, args, env, mounts, port) differs from what the
-// catalog now yields is not adopted; neither is one without a spec label
-// (started before the label existed), which is removed and reloaded once.
-func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicate bool) string {
+// found is a runtime discover adopts, and whether it is asleep.
+type found struct {
+	inst   backend.Instance
+	asleep bool
+}
+
+// adoptable returns why inst cannot be adopted, or "" if it can, and
+// whether it is asleep. A runtime whose container spec (image, args, env,
+// mounts, port) differs from what the catalog now yields is not adopted;
+// neither is one without a spec label (started before the label existed),
+// which is removed and reloaded once. A runtime found asleep is adopted as
+// sleeping if its model can sleep (standby_mib).
+func (m *Manager) adoptable(ctx context.Context, inst backend.Instance, duplicate bool) (asleep bool, reason string) {
 	model, ok := m.cfg.Catalog.Get(inst.Labels[LabelModel])
 	switch {
 	case !ok:
-		return "model not in catalog"
+		return false, "model not in catalog"
 	case inst.Labels[LabelRevision] != model.Source.Revision:
-		return "stale revision"
+		return false, "stale revision"
 	case !m.cfg.Store.Has(model):
-		return "model not in store"
+		return false, "model not in store"
 	case duplicate:
-		return "duplicate runtime"
+		return false, "duplicate runtime"
 	case m.core.Models[model.ID].Mode == state.Disabled:
-		return "model is disabled"
+		return false, "model is disabled"
 	case !inst.Running || inst.Endpoint == "":
-		return "not running"
+		return false, "not running"
 	}
 	ad, err := m.cfg.Adapters.For(model)
 	if err != nil {
-		return err.Error()
+		return false, err.Error()
 	}
 	spec, err := ad.ContainerSpec(model, m.cfg.Store.Dir(model), m.params)
 	if err != nil {
-		return err.Error()
+		return false, err.Error()
 	}
 	if inst.Labels[LabelSpec] != specHash(spec) {
-		return "spec changed"
+		return false, "spec changed"
 	}
-	if !ad.Ready(ctx, m.health, inst.Endpoint) {
-		return "not ready"
+	if ad.Ready(ctx, m.health, inst.Endpoint) {
+		return false, ""
 	}
-	return ""
+	if sl, ok := ad.(adapter.Sleeper); ok && model.StandbyMiB > 0 && sl.Asleep(ctx, m.health, inst.Endpoint) {
+		return true, ""
+	}
+	return false, "not ready"
 }
 
 // observe lists this instance's runtimes for the reconciler; ok is false if

@@ -69,6 +69,18 @@ func TestServeRuntimeGPUDefaultsToTrue(t *testing.T) {
 	}
 }
 
+func TestServePrefetchImagesDefaultsToTrue(t *testing.T) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	var f serveFlags
+	f.register(fs)
+	if fl := fs.Lookup("prefetch-images"); fl == nil || fl.DefValue != "true" {
+		t.Fatalf("--prefetch-images = %+v, want a flag defaulting to true", fl)
+	}
+	if err := fs.Parse([]string{"--prefetch-images=false"}); err != nil || f.prefetchImages {
+		t.Fatalf("--prefetch-images=false: %v, prefetchImages = %v", err, f.prefetchImages)
+	}
+}
+
 // The container healthcheck runs `vramgate healthcheck` without flags: its
 // default must hit serve's default health listener.
 func TestHealthcheckDefaultMatchesHealthListen(t *testing.T) {

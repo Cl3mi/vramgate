@@ -10,6 +10,9 @@
 #      --gpu-memory-utilization: all of them ready at once, each answering,
 #      within the GPU's memory.
 #
+# It also restarts the gateway with a model asleep: the sleeping runtime is
+# adopted, not reloaded, and the next request wakes it.
+#
 # It pulls the catalog's models and runtime images (for catalog/prod.yaml
 # about 70 GB of weights and 30 GB of images), serves them in host mode as
 # make e2e-gpu does, and writes the figures to $DATA/prod-acceptance.txt
@@ -83,12 +86,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+serve() {
+  "$BIN" serve --catalog "$CATALOG" --store "$STORE" --state "$STATE" --admin-socket "$SOCK" \
+    --instance "$INSTANCE" --listen "$ADDR" --gpu-index "$GPU_INDEX" &
+  PID=$!
+  for _ in $(seq 1 100); do curl -fsS "http://$ADDR/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
+  curl -fsS "http://$ADDR/healthz" >/dev/null || fail "serve did not come up on $ADDR"
+}
+
 check "serve $CATALOG on GPU $GPU_INDEX"
-"$BIN" serve --catalog "$CATALOG" --store "$STORE" --state "$STATE" --admin-socket "$SOCK" \
-  --instance "$INSTANCE" --listen "$ADDR" --gpu-index "$GPU_INDEX" &
-PID=$!
-for _ in $(seq 1 100); do curl -fsS "http://$ADDR/healthz" >/dev/null 2>&1 && break; sleep 0.2; done
-curl -fsS "http://$ADDR/healthz" >/dev/null || fail "serve did not come up on $ADDR"
+serve
 mapfile -t MODELS < <(status | jq -r '.models[] | select(.standby_mib > 0) | .id')
 [ "${#MODELS[@]}" -ge 1 ] || fail "$CATALOG has no model with standby_mib"
 gpu=$(nvidia-smi -i "$GPU_INDEX" --query-gpu=name,driver_version --format=csv,noheader)
@@ -99,6 +106,7 @@ gpu=$(nvidia-smi -i "$GPU_INDEX" --query-gpu=name,driver_version --format=csv,no
   printf '%-32s %10s %7s %6s %24s\n' model "cold load" sleep wake "GPU MiB awake→asleep"
 } >"$REPORT"
 
+declare -A COLD
 for m in "${MODELS[@]}"; do
   check "sleep mode: $m loads, sleeps, wakes (design §13, assumption 1)"
   t=$(now)
@@ -124,7 +132,27 @@ for m in "${MODELS[@]}"; do
   [ "$(field "$m" phase)" = ready ] || fail "$m is $(field "$m" phase) after waking"
   [ "$wake" -le "$cold" ] || fail "$m took $wake s to wake, longer than its cold load ($cold s)"
   printf '%-32s %8s s %5s s %4s s %13s → %s (standby %s)\n' "$m" "$cold" "$slept" "$wake" "$awake" "$asleep" "$standby" | tee -a "$REPORT"
+  COLD[$m]=$cold
 done
+
+m=${MODELS[0]}
+check "a restart adopts $m asleep, and a request wakes it"
+"$BIN" models standby --admin-socket "$SOCK" "$m" >/dev/null
+until_phase "$m" sleeping 600
+container=$(docker ps -q --filter "label=vramgate.instance=$INSTANCE" --filter "label=vramgate.model=$m")
+[ -n "$container" ] || fail "no runtime container of $m"
+kill -TERM "$PID"
+wait "$PID" || true
+serve
+until_phase "$m" sleeping 30
+[ "$(field "$m" reserved_mib)" = "$(field "$m" standby_mib)" ] || fail "$m adopted asleep reserves $(field "$m" reserved_mib) MiB, want its standby_mib"
+t=$(now)
+chat "$m"
+wake=$(secs "$t")
+[ "$(docker ps -q --filter "label=vramgate.instance=$INSTANCE" --filter "label=vramgate.model=$m")" = "$container" ] ||
+  fail "$m was reloaded after the restart, not woken"
+[ "$wake" -le "${COLD[$m]}" ] || fail "$m took $wake s to wake after the restart, longer than its cold load (${COLD[$m]} s)"
+echo "restart with $m asleep: adopted asleep, woke in $wake s (cold load ${COLD[$m]} s)" | tee -a "$REPORT"
 
 if [ "${#MODELS[@]}" -ge 2 ]; then
   check "several vLLM instances on one GPU, all ready at once (design §13, assumption 2)"

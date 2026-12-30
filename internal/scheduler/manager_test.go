@@ -37,13 +37,33 @@ type fakeBackend struct {
 	startErr   error
 	dieOnStart bool     // containers stop right after Start
 	meter      *opMeter // if set, Start and Remove are metered GPU operations
+	pulled     []string
+	pullBlock  chan struct{} // if set, Pull waits for it
 }
 
 func newFakeBackend() *fakeBackend {
 	return &fakeBackend{containers: map[string]*backend.Instance{}}
 }
 
-func (b *fakeBackend) Pull(context.Context, string) error { return nil }
+func (b *fakeBackend) Pull(ctx context.Context, image string) error {
+	b.mu.Lock()
+	b.pulled = append(b.pulled, image)
+	b.mu.Unlock()
+	if b.pullBlock != nil {
+		select {
+		case <-b.pullBlock:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+func (b *fakeBackend) pulls() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.pulled)
+}
 
 func (b *fakeBackend) Start(ctx context.Context, spec backend.Spec) (backend.Instance, error) {
 	if b.meter != nil {
@@ -810,4 +830,59 @@ func TestNodeParams(t *testing.T) {
 	if err != nil || p.TotalMiB != 4096 || p.TotalMeasured {
 		t.Fatalf("NodeParams without GPU = %+v, %v; want the budget, not measured", p, err)
 	}
+}
+
+func TestPrefetchImages(t *testing.T) {
+	t.Run("off", func(t *testing.T) {
+		h := newHarness(t, 4000)
+		time.Sleep(50 * time.Millisecond)
+		if got := h.be.pulls(); len(got) != 0 {
+			t.Fatalf("pulled %v without PrefetchImages", got)
+		}
+	})
+	t.Run("pulled models, each image once", func(t *testing.T) {
+		h := newHarness(t, 4000)
+		if err := h.mgr.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		h.cat.Models[0].Image = "img-a@sha256:a"
+		h.cat.Models[1].Image = "img-b@sha256:b"
+		h.cat.Models[2].Image = "img-c@sha256:c" // c is not pulled
+		b2 := h.cat.Models[1]
+		b2.ID, b2.Image = "b2", "img-a@sha256:a" // a's image again
+		h.cat.Models = append(h.cat.Models, b2)
+		if err := os.MkdirAll(h.cfg.Store.Dir(b2), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(store.Manifest{ModelID: b2.ID, Repo: b2.Source.Repo, Revision: rev})
+		if err := os.WriteFile(filepath.Join(h.cfg.Store.Dir(b2), "manifest.json"), data, 0o644); err != nil { //nolint:gosec // G306: test fixture
+			t.Fatal(err)
+		}
+		if !h.cfg.Store.Has(b2) {
+			t.Fatal("b2 is not pulled")
+		}
+		h.cfg.PrefetchImages = true
+		h.start(t)
+		want := []string{"img-a@sha256:a", "img-b@sha256:b"}
+		waitFor(t, "prefetch", func() bool { return len(h.be.pulls()) >= len(want) })
+		time.Sleep(50 * time.Millisecond)
+		if got := h.be.pulls(); !slices.Equal(got, want) {
+			t.Fatalf("pulled %v, want %v", got, want)
+		}
+		if started, _ := h.be.counts(); started != 0 {
+			t.Fatalf("prefetch started %d runtimes", started)
+		}
+	})
+	t.Run("close cancels it", func(t *testing.T) {
+		h := newHarness(t, 4000)
+		h.be.pullBlock = make(chan struct{})
+		h.cfg.PrefetchImages = true
+		h.restart(t)
+		waitFor(t, "a pull", func() bool { return len(h.be.pulls()) == 1 })
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := h.mgr.Close(ctx); err != nil {
+			t.Fatalf("Close during a prefetch: %v", err)
+		}
+	})
 }

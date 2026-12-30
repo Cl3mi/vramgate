@@ -40,7 +40,7 @@ type serveFlags struct {
 	budgetMiB, marginMiB        int
 	maxUploadMiB                int
 	drainTimeout, reconcile     time.Duration
-	runtimeGPU                  bool
+	runtimeGPU, prefetchImages  bool
 	admin                       adminFlags
 	mtls                        mtlsFlags
 }
@@ -59,6 +59,7 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.DurationVar(&f.drainTimeout, "drain-timeout", 2*time.Minute, "how long an unload waits for in-flight requests")
 	fs.DurationVar(&f.reconcile, "reconcile-interval", 10*time.Second, "how often runtimes are checked for crashes")
 	fs.BoolVar(&f.runtimeGPU, "runtime-gpu", true, "give runtimes the GPU (CDI device nvidia.com/gpu=all); false only for tests with fake runtimes")
+	fs.BoolVar(&f.prefetchImages, "prefetch-images", true, "pull the runtime images of all pulled models in the background at startup, so that no first request waits for an image pull")
 	f.admin.register(fs)
 	f.mtls.register(fs)
 }
@@ -190,6 +191,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		Catalog: cat, Store: store.New(storeDir), Backend: be, Adapters: adapters,
 		GPU: g, BudgetMiB: budget, StatePath: f.statePath, Instance: f.instance,
 		DrainTimeout: f.drainTimeout, ReconcileInterval: f.reconcile, Log: log, Observer: met,
+		PrefetchImages: f.prefetchImages,
 	})
 	if err == nil {
 		err = mgr.Start(ctx)
