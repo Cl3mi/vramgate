@@ -62,6 +62,17 @@ var (
 	ErrNotLoaded   = errors.New("model is not loaded")
 )
 
+// Reasons of an Unload or Sleep: why the model leaves the GPU or goes to
+// sleep. The retry of a failed unload has none.
+const (
+	ReasonEvicted     = "evicted"      // to make room for another model (By)
+	ReasonDisabled    = "disabled"     // deactivated by the operator
+	ReasonSwap        = "swap"         // an alias swap retired it
+	ReasonStandby     = "standby"      // put to sleep by the operator
+	ReasonSleepFailed = "sleep_failed" // its sleep failed, so it is unloaded
+	ReasonStartup     = "startup"      // a runtime found at start that is not adopted
+)
+
 // ReqID identifies a waiting request or admin operation.
 type ReqID uint64
 
@@ -85,6 +96,7 @@ type Model struct {
 	hold        bool      // loading for a swap: never evicted, loads without requests
 	drainGen    uint64    // bumped by every drain; matches the live drain timer
 	sleepReqs   []ReqID   // SetStandby calls waiting for Slept
+	exit        string    // why the model drains: the Reason of its Unload
 	// noSleepUntil: after a failed sleep, eviction unloads the model
 	// instead of putting it to sleep until then (SetStandby still tries).
 	noSleepUntil time.Time
@@ -281,8 +293,9 @@ type (
 	}
 	// Load starts the model's runtime.
 	Load struct{ Model string }
-	// Unload removes the model's runtime.
-	Unload struct{ Model string }
+	// Unload removes the model's runtime. Reason says why ("" for the
+	// retry of a failed unload); By is the model an eviction made room for.
+	Unload struct{ Model, Reason, By string }
 	// StartDrainTimer schedules a DrainTimeout with the same fields.
 	StartDrainTimer struct {
 		Model string
@@ -290,8 +303,8 @@ type (
 	}
 	// Save persists modes, aliases and learned VRAM.
 	Save struct{}
-	// Sleep puts the model's runtime to sleep.
-	Sleep struct{ Model string }
+	// Sleep puts the model's runtime to sleep; Reason and By as for Unload.
+	Sleep struct{ Model, Reason, By string }
 	// Wake wakes the model's runtime up.
 	Wake struct{ Model string }
 )
@@ -337,7 +350,7 @@ func Decide(s *State, now time.Time, ev Event) []Action {
 		d.startSwap(ev)
 	case DrainTimeout:
 		if m := s.Models[ev.Model]; m != nil && m.Phase == Draining && ev.Gen == m.drainGen {
-			d.unload(m)
+			d.unload(m, m.exit, "")
 		}
 	case Tick:
 		d.tick()
@@ -444,7 +457,7 @@ func (d *decider) done(ev Done) {
 	}
 	m.InFlight--
 	if m.Phase == Draining && m.InFlight == 0 {
-		d.unload(m)
+		d.unload(m, m.exit, "")
 	}
 }
 
@@ -484,7 +497,7 @@ func (d *decider) ready(m *Model) {
 	m.readyGen++
 	m.ReadySince, m.RetryAt = d.now, time.Time{}
 	if m.Mode == state.Disabled { // deactivated while loading
-		d.drain(m)
+		d.drain(m, ReasonDisabled)
 		return
 	}
 	d.admitQueue(m)
@@ -581,15 +594,15 @@ func (d *decider) setStandby(ev SetStandby) {
 		fail(fmt.Errorf("%w: %s has requests in flight", ErrBusy, m.ID))
 	default:
 		m.sleepReqs = append(m.sleepReqs, ev.Req)
-		d.sleep(m)
+		d.sleep(m, ReasonStandby, "")
 	}
 }
 
 // sleep puts an idle ready model to sleep. It keeps its reservation until
 // Slept: the VRAM is only free once the runtime is asleep.
-func (d *decider) sleep(m *Model) {
+func (d *decider) sleep(m *Model, reason, by string) {
 	m.Phase = Suspending
-	d.emit(Sleep{Model: m.ID})
+	d.emit(Sleep{Model: m.ID, Reason: reason, By: by})
 }
 
 // slept finishes a sleep. A model that could not be put to sleep is
@@ -611,7 +624,7 @@ func (d *decider) slept(ev Slept) {
 	if ev.Err != nil {
 		m.Reason = "sleep failed: " + ev.Err.Error()
 		m.noSleepUntil = d.now.Add(breakerWindow)
-		d.unload(m)
+		d.unload(m, ReasonSleepFailed, "")
 		return
 	}
 	m.noSleepUntil = time.Time{}
@@ -619,7 +632,7 @@ func (d *decider) slept(ev Slept) {
 	m.ReservedMiB = m.StandbyMiB
 	switch {
 	case m.Mode == state.Disabled:
-		d.unload(m)
+		d.unload(m, ReasonDisabled, "")
 	case len(m.Queue) > 0:
 		d.addPending(m)
 	}
@@ -652,7 +665,7 @@ func (d *decider) adopt(ev Adopt) {
 	}
 	if m.Mode == state.Disabled || (ev.Asleep && !m.CanSleep()) || need > d.free() {
 		m.Phase = Unloading // reserves nothing; Unloaded returns it to idle
-		d.emit(Unload{Model: m.ID})
+		d.emit(Unload{Model: m.ID, Reason: ReasonStartup})
 		return
 	}
 	d.s.clock++
@@ -710,9 +723,9 @@ func (d *decider) setMode(ev SetMode) {
 		d.dropPending(m)
 		switch m.Phase {
 		case Ready:
-			d.drain(m)
+			d.drain(m, ReasonDisabled)
 		case Sleeping:
-			d.unload(m)
+			d.unload(m, ReasonDisabled, "")
 		}
 	default:
 		d.emit(Reply{Req: ev.Req, Err: fmt.Errorf("unknown mode %q", ev.Mode)})
@@ -798,7 +811,7 @@ func (d *decider) startSwap(ev Swap) {
 	d.s.Aliases[ev.Alias] = to.ID
 	d.transferMode()
 	d.addPending(to)
-	d.drain(from)
+	d.drain(from, ReasonSwap)
 }
 
 // otherAlias returns an alias other than alias that points at id, or "".
@@ -836,7 +849,7 @@ func (d *decider) completeSwap() {
 		d.addPending(to)
 	}
 	if from.Phase == Ready && !sw.keepFrom {
-		d.drain(from)
+		d.drain(from, ReasonSwap)
 	}
 	d.endSwap(nil)
 }
@@ -904,20 +917,22 @@ func (d *decider) tick() {
 	}
 }
 
-// drain stops admitting requests and unloads the model once they finish.
-func (d *decider) drain(m *Model) {
+// drain stops admitting requests and unloads the model once they finish,
+// for reason.
+func (d *decider) drain(m *Model, reason string) {
 	if m.InFlight == 0 {
-		d.unload(m)
+		d.unload(m, reason, "")
 		return
 	}
+	m.exit = reason
 	m.Phase = Draining
 	m.drainGen++
 	d.emit(StartDrainTimer{Model: m.ID, Gen: m.drainGen})
 }
 
-func (d *decider) unload(m *Model) {
+func (d *decider) unload(m *Model, reason, by string) {
 	m.Phase = Unloading
-	d.emit(Unload{Model: m.ID})
+	d.emit(Unload{Model: m.ID, Reason: reason, By: by})
 }
 
 func (d *decider) reserved() int {
@@ -1044,7 +1059,7 @@ func (d *decider) schedule() {
 		if need <= coming {
 			return // enough is already being freed
 		}
-		d.evict(need - coming)
+		d.evict(need-coming, m.ID)
 		return
 	}
 }
@@ -1055,13 +1070,13 @@ func (d *decider) sleepable(m *Model) bool {
 	return m.CanSleep() && !d.now.Before(m.noSleepUntil)
 }
 
-// evict frees want MiB, or nothing if that is not possible now (busy models
+// evict frees want MiB for model by, or nothing if that is not possible now (busy models
 // must finish first). Idle models that can sleep are put to sleep first,
 // then sleeping models are unloaded, then ready ones, least recently used
 // first in each group. If that is still not enough, models are unloaded
 // instead of put to sleep. A model whose sleep failed recently is unloaded
 // like one that cannot sleep.
-func (d *decider) evict(want int) {
+func (d *decider) evict(want int, by string) {
 	var sleepers, asleep, others []*Model
 	for _, m := range d.victims() {
 		switch {
@@ -1078,7 +1093,7 @@ func (d *decider) evict(want int) {
 		freed += v.ReservedMiB - v.StandbyMiB
 		if freed >= want {
 			for _, v := range sleepers[:i+1] {
-				d.sleep(v)
+				d.sleep(v, ReasonEvicted, by)
 			}
 			return
 		}
@@ -1093,11 +1108,11 @@ func (d *decider) evict(want int) {
 		unload = append(unload, v)
 		if freed >= want {
 			for _, v := range unload {
-				d.unload(v)
+				d.unload(v, ReasonEvicted, by)
 			}
 			for _, v := range sleepers {
 				if v.Phase == Ready {
-					d.sleep(v)
+					d.sleep(v, ReasonEvicted, by)
 				}
 			}
 			return

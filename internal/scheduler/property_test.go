@@ -108,6 +108,11 @@ func (w *world) apply(t *rapid.T, ev Event) {
 			if w.inFlight[a.Model] > 0 && !forced && p.Phase != Failed {
 				t.Fatalf("Unload of %s with %d in flight (%v)", a.Model, w.inFlight[a.Model], ev)
 			}
+			// Every unload says why, except the retry of a failed one; only
+			// an eviction names the model it makes room for.
+			if (a.Reason == "") != (p.Phase == Failed) || (a.Reason == ReasonEvicted) != (a.By != "") || a.By == a.Model {
+				t.Fatalf("Unload %+v of %s in phase %v (%v)", a, a.Model, p.Phase, ev)
+			}
 			w.checkNoOp(t, a, ev)
 			w.unloads[a.Model] = true
 		case Sleep:
@@ -117,6 +122,9 @@ func (w *world) apply(t *rapid.T, ev Event) {
 			if m.Phase != Suspending || m.Mode == state.Pinned || !m.CanSleep() || m.InFlight > 0 || len(m.Queue) > 0 {
 				t.Fatalf("Sleep of %s: phase %v mode %s standby %d, %d in flight, %d queued (%v)",
 					a.Model, m.Phase, m.Mode, m.StandbyMiB, m.InFlight, len(m.Queue), ev)
+			}
+			if (a.Reason != ReasonEvicted && a.Reason != ReasonStandby) || (a.Reason == ReasonEvicted) != (a.By != "") || a.By == a.Model {
+				t.Fatalf("Sleep %+v (%v)", a, ev)
 			}
 			w.checkNoOp(t, a, ev)
 			w.sleeps[a.Model] = true

@@ -14,6 +14,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/backend"
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/gpu"
+	"github.com/Cl3mi/vramgate/internal/trace"
 )
 
 // Labels on every runtime container vramgate manages.
@@ -332,8 +333,14 @@ func (m *Manager) prefetchImages(ctx context.Context) {
 			images = append(images, model.Image)
 		}
 	}
+	_, sp := m.cfg.Tracer.Start(ctx, "vramgate.prefetch", trace.Internal)
+	defer sp.End()
 	began := time.Now()
 	failed := 0
+	defer func() {
+		sp.SetAttr(trace.Images, len(images))
+		sp.SetAttr(trace.ImagesFailed, failed)
+	}()
 	for _, image := range images {
 		pctx, cancel := context.WithTimeout(ctx, imagePullTimeout)
 		err := m.cfg.Backend.Pull(pctx, image)
@@ -352,11 +359,15 @@ func (m *Manager) prefetchImages(ctx context.Context) {
 
 // pullImage makes sure the runtime image is local, outside the load timeout.
 func (m *Manager) pullImage(ctx context.Context, model catalog.Model) error {
+	ctx, sp := m.cfg.Tracer.Start(ctx, "vramgate.image_pull", trace.Internal)
+	sp.SetAttr(trace.Model, model.ID)
+	defer sp.End()
 	pctx, cancel := context.WithTimeout(ctx, imagePullTimeout)
 	defer cancel()
 	began := time.Now()
 	m.log.Info("pulling runtime image", "model", model.ID, "image", model.Image)
 	if err := m.cfg.Backend.Pull(pctx, model.Image); err != nil {
+		sp.SetError("image_pull_failed")
 		m.log.Error("pulling runtime image failed", "model", model.ID, "image", model.Image, "err", err)
 		return fmt.Errorf("runtime image for %s unavailable: %w", model.ID, err)
 	}

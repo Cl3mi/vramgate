@@ -28,6 +28,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
 	"github.com/Cl3mi/vramgate/internal/store"
+	"github.com/Cl3mi/vramgate/internal/trace"
 )
 
 var instancePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,30}$`)
@@ -43,6 +44,7 @@ type serveFlags struct {
 	runtimeGPU, prefetchImages  bool
 	admin                       adminFlags
 	mtls                        mtlsFlags
+	otlp                        otlpFlags
 }
 
 func (f *serveFlags) register(fs *flag.FlagSet) {
@@ -62,6 +64,7 @@ func (f *serveFlags) register(fs *flag.FlagSet) {
 	fs.BoolVar(&f.prefetchImages, "prefetch-images", true, "pull the runtime images of all pulled models in the background at startup, so that no first request waits for an image pull")
 	f.admin.register(fs)
 	f.mtls.register(fs)
+	f.otlp.register(fs)
 }
 
 // newGPU builds the GPU reader for --gpu nvidia-smi; tests replace it.
@@ -81,7 +84,10 @@ func (f *serveFlags) validate() error {
 	case f.maxUploadMiB <= 0:
 		return fmt.Errorf("%w: --max-upload-mib must be positive", errUsage)
 	}
-	return f.mtls.validate()
+	if err := f.mtls.validate(); err != nil {
+		return err
+	}
+	return f.otlp.validate(f.mtls.mode)
 }
 
 // budget returns the VRAM budget and the GPU used to measure runtimes.
@@ -187,11 +193,30 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 		be = be.WithoutGPU()
 	}
 	met := newServeMetrics(cat)
+	spans, err := f.otlp.exporter(mt, met, f.instance, log)
+	if err != nil {
+		_ = ln.Close()
+		_ = healthLn.Close()
+		_ = adminLn.Close()
+		return err
+	}
+	var tracer *trace.Tracer
+	if spans != nil {
+		tracer = trace.New(spans)
+		defer func() {
+			// After the scheduler stopped: its last spans go out too.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := spans.Shutdown(ctx); err != nil {
+				log.Warn("flushing spans", "err", err)
+			}
+		}()
+	}
 	mgr, err := scheduler.New(scheduler.Config{
 		Catalog: cat, Store: store.New(storeDir), Backend: be, Adapters: adapters,
 		GPU: g, BudgetMiB: budget, StatePath: f.statePath, Instance: f.instance,
 		DrainTimeout: f.drainTimeout, ReconcileInterval: f.reconcile, Log: log, Observer: met,
-		PrefetchImages: f.prefetchImages,
+		PrefetchImages: f.prefetchImages, Tracer: tracer,
 	})
 	if err == nil {
 		err = mgr.Start(ctx)
@@ -207,7 +232,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	go mt.run(issuerCtx)
 
 	met.watch(mgr.Status, mt, gpuStatsOf(g), time.Now)
-	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20).WithObserver(met)
+	api := proxy.New(mgr, log).WithUploadLimit(int64(f.maxUploadMiB) << 20).WithObserver(met).WithTracer(tracer)
 	models := modelsHandler(cat, store.New(storeDir), func() map[string]string { return mgr.Status().Aliases })
 	srv := apiServer(f.listen, apiHandler(mt.mode, api, models, met.reg.Handler()))
 	// With mTLS off, /metrics is on the loopback health listener instead.
@@ -221,7 +246,7 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	go func() { errc <- srv.Serve(mt.listener(ln, log)) }()
 	go func() { errc <- adminSrv.Serve(adminLn) }()
 	go func() { errc <- healthSrv.Serve(healthLn) }()
-	log.Info("serving", "addr", ln.Addr().String(), "mtls", f.mtls.mode, "health_addr", healthLn.Addr().String(),
+	log.Info("serving", "addr", ln.Addr().String(), "mtls", f.mtls.mode, "otlp_endpoint", f.otlp.endpoint, "health_addr", healthLn.Addr().String(),
 		"admin_socket", f.admin.socket, "models", len(cat.Models), "vram_budget_mib", budget, "instance", f.instance)
 
 	var serveErr error

@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/gpu"
 	"github.com/Cl3mi/vramgate/internal/health"
 	"github.com/Cl3mi/vramgate/internal/proxy"
+	"github.com/Cl3mi/vramgate/internal/scheduler"
 )
 
 func scrape(t *testing.T, m *serveMetrics) string {
@@ -38,12 +40,23 @@ func TestServeMetrics(t *testing.T) {
 	m.watch((&fakeController{}).Status, staticHealth(rep), func() (gpu.Stats, error) { return stats, nil }, func() time.Time { return now })
 
 	var obs proxy.Observer = m
-	obs.Request("a", 200, 1500*time.Millisecond)
-	obs.Request("", 404, time.Millisecond)
+	obs.Request("a", 200, "", 1500*time.Millisecond)
+	obs.Request("", 404, "model_not_found", time.Millisecond)
+	obs.Request("a", 503, "model_unavailable", time.Millisecond)
 	obs.FirstByte("a", 300*time.Millisecond)
-	m.Loaded("a", 12*time.Second)
-	m.Swapped("chat", 30*time.Second)
-	m.RuntimeLost("b")
+	var sched scheduler.Observer = m
+	sched.Loaded("a", 12*time.Second)
+	sched.Swapped("chat", 30*time.Second)
+	sched.RuntimeLost("b")
+	sched.Arrived("a", "idle")
+	sched.Arrived("a", "ready")
+	sched.Arrived("a", "ready")
+	sched.Admitted("a", 20*time.Second)
+	sched.Admitted("a", 0)
+	sched.Exited("b", "unload", scheduler.ReasonEvicted, "a")
+	sched.Exited("c", "sleep", scheduler.ReasonStandby, "")
+	m.spansDropped(3)
+	m.exportFailed()
 
 	got := scrape(t, m)
 	for _, line := range []string{
@@ -56,9 +69,25 @@ func TestServeMetrics(t *testing.T) {
 		`vramgate_vram_bytes{kind="reserved",model="c"} 314572800`,
 		`vramgate_vram_bytes{kind="used",model="a"} 943718400`, // learned 900 MiB of the ready model
 		`vramgate_vram_bytes{kind="used",model=""} 943718400`,
-		`vramgate_requests_total{model="a",code="200"} 1`,
-		`vramgate_requests_total{model="",code="404"} 1`,
-		`vramgate_request_duration_seconds_count{model="a"} 1`,
+		`vramgate_requests_total{model="a",code="200",reason=""} 1`,
+		`vramgate_requests_total{model="",code="404",reason="model_not_found"} 1`,
+		`vramgate_requests_total{model="a",code="503",reason="model_unavailable"} 1`,
+		`vramgate_admissions_total{model="a",phase="idle"} 1`,
+		`vramgate_admissions_total{model="a",phase="ready"} 2`,
+		`vramgate_queue_wait_seconds_count{model="a"} 2`,
+		`vramgate_queue_wait_seconds_bucket{model="a",le="0.01"} 1`,
+		`vramgate_queue_wait_seconds_bucket{model="a",le="30"} 2`,
+		`vramgate_model_exits_total{model="b",action="unload",reason="evicted"} 1`,
+		`vramgate_model_exits_total{model="c",action="sleep",reason="standby"} 1`,
+		`vramgate_evictions_total{model="b",by="a"} 1`,
+		`vramgate_model_mode{model="a",mode="pinned"} 1`,
+		`vramgate_model_mode{model="a",mode="on-demand"} 0`,
+		`vramgate_model_mode{model="b",mode="on-demand"} 1`,
+		`vramgate_model_mode{model="c",mode="disabled"} 0`,
+		`vramgate_build_info{version="dev",goversion="` + runtime.Version() + `"} 1`,
+		`vramgate_trace_spans_dropped_total 3`,
+		`vramgate_trace_export_failures_total 1`,
+		`vramgate_request_duration_seconds_count{model="a"} 2`,
 		`vramgate_ttft_seconds_bucket{model="a",le="0.5"} 1`,
 		`vramgate_model_load_seconds_sum{model="a"} 12`,
 		`vramgate_swap_seconds_count{alias="chat"} 1`,
@@ -86,6 +115,7 @@ func TestServeMetrics(t *testing.T) {
 		`service="caddy"`,                                   // never issued
 		`vramgate_gpu_temperature_celsius`,                  // [N/A]
 		`vramgate_request_duration_seconds_count{model=""}`, // no model, no latency
+		`vramgate_evictions_total{model="c"`,                // a standby is no eviction
 	} {
 		if strings.Contains(got, absent) {
 			t.Errorf("unexpected %s", absent)
@@ -101,13 +131,13 @@ func TestServeMetrics(t *testing.T) {
 func TestRequestCodeIsAnHTTPStatus(t *testing.T) {
 	m := newServeMetrics(&catalog.Catalog{})
 	for _, status := range []int{100, 599, 600, 999, 99, 0, -1} {
-		m.Request("a", status, time.Millisecond)
+		m.Request("a", status, "", time.Millisecond)
 	}
 	got := scrape(t, m)
 	for _, line := range []string{
-		`vramgate_requests_total{model="a",code="100"} 1`,
-		`vramgate_requests_total{model="a",code="599"} 1`,
-		`vramgate_requests_total{model="a",code="invalid"} 5`,
+		`vramgate_requests_total{model="a",code="100",reason=""} 1`,
+		`vramgate_requests_total{model="a",code="599",reason=""} 1`,
+		`vramgate_requests_total{model="a",code="invalid",reason=""} 5`,
 	} {
 		if !strings.Contains(got, line+"\n") {
 			t.Errorf("missing %s in\n%s", line, got)
@@ -128,6 +158,9 @@ func TestServeMetricsWithoutGPUStats(t *testing.T) {
 		got := scrape(t, m)
 		if strings.Contains(got, "vramgate_gpu_") {
 			t.Errorf("%s: GPU metrics reported:\n%s", name, got)
+		}
+		if !strings.Contains(got, "vramgate_trace_spans_dropped_total 0\n") || !strings.Contains(got, "vramgate_trace_export_failures_total 0\n") {
+			t.Errorf("%s: trace counters not at 0 before the first drop:\n%s", name, got)
 		}
 		if !strings.Contains(got, `vramgate_health_status{status="ok"} 1`) {
 			t.Errorf("%s: health missing:\n%s", name, got)

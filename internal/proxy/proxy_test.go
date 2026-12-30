@@ -27,6 +27,7 @@ type fakeResolver struct {
 	lookupErr error
 	lookups   []string
 	rewriter  adapter.Rewriter // what RewriterFor returns
+	ensureCtx context.Context  // the context of the last Ensure
 }
 
 func (f *fakeResolver) RewriterFor(catalog.Model) adapter.Rewriter { return f.rewriter }
@@ -42,8 +43,9 @@ func (f *fakeResolver) Lookup(name string) (catalog.Model, error) {
 	return f.model, nil
 }
 
-func (f *fakeResolver) Ensure(_ context.Context, model string) (Target, error) {
+func (f *fakeResolver) Ensure(ctx context.Context, model string) (Target, error) {
 	f.calls = append(f.calls, model)
+	f.ensureCtx = ctx
 	return f.target, f.err
 }
 

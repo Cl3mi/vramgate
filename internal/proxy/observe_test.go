@@ -16,6 +16,7 @@ import (
 type observed struct {
 	model  string
 	status int
+	reason string
 }
 
 type fakeObserver struct {
@@ -24,13 +25,13 @@ type fakeObserver struct {
 	firstByte []string
 }
 
-func (o *fakeObserver) Request(model string, status int, d time.Duration) {
+func (o *fakeObserver) Request(model string, status int, reason string, d time.Duration) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if d <= 0 {
 		panic("non-positive duration")
 	}
-	o.requests = append(o.requests, observed{model, status})
+	o.requests = append(o.requests, observed{model, status, reason})
 }
 
 func (o *fakeObserver) FirstByte(model string, d time.Duration) {
@@ -56,16 +57,16 @@ func TestObserverSeesEveryRequest(t *testing.T) {
 		want observed
 	}{
 		// The model label is the catalog id the alias resolved to.
-		{"alias", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, target: Target{Endpoint: ok.URL}}, observed{"qwen", 200}},
-		{"unknown endpoint", "/v1/nope", `{"model":"chat"}`, &fakeResolver{model: chat}, observed{"", 404}},
-		{"bad body", "/v1/chat/completions", `not json`, &fakeResolver{model: chat}, observed{"", 400}},
+		{"alias", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, target: Target{Endpoint: ok.URL}}, observed{"qwen", 200, ""}},
+		{"unknown endpoint", "/v1/nope", `{"model":"chat"}`, &fakeResolver{model: chat}, observed{"", 404, "not_found"}},
+		{"bad body", "/v1/chat/completions", `not json`, &fakeResolver{model: chat}, observed{"", 400, "invalid_request"}},
 		// A name the catalog does not know never becomes a label value.
-		{"unknown model", "/v1/chat/completions", `{"model":"made-up"}`, &fakeResolver{lookupErr: fmt.Errorf("%w: made-up", ErrUnknownModel)}, observed{"", 404}},
-		{"wrong modality", "/v1/embeddings", `{"model":"chat"}`, &fakeResolver{model: chat}, observed{"qwen", 400}},
-		{"queue full", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, err: ErrQueueFull}, observed{"qwen", 429}},
-		{"runtime error", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, target: Target{Endpoint: failing.URL}}, observed{"qwen", 500}},
+		{"unknown model", "/v1/chat/completions", `{"model":"made-up"}`, &fakeResolver{lookupErr: fmt.Errorf("%w: made-up", ErrUnknownModel)}, observed{"", 404, "model_not_found"}},
+		{"wrong modality", "/v1/embeddings", `{"model":"chat"}`, &fakeResolver{model: chat}, observed{"qwen", 400, "unsupported_model"}},
+		{"queue full", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, err: ErrQueueFull}, observed{"qwen", 429, "queue_full"}},
+		{"runtime error", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, target: Target{Endpoint: failing.URL}}, observed{"qwen", 500, "upstream_error"}},
 		// A swap between Lookup and Ensure: the admitted model counts.
-		{"swapped", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, target: Target{Endpoint: ok.URL, Model: catalog.Model{ID: "qwen-b", Modality: catalog.ModalityChat}}}, observed{"qwen-b", 200}},
+		{"swapped", "/v1/chat/completions", `{"model":"chat"}`, &fakeResolver{model: chat, target: Target{Endpoint: ok.URL, Model: catalog.Model{ID: "qwen-b", Modality: catalog.ModalityChat}}}, observed{"qwen-b", 200, ""}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			obs := &fakeObserver{}
@@ -104,7 +105,7 @@ func TestObserverTimeToFirstByteOfAStream(t *testing.T) {
 	if len(obs.firstByte) != 1 || obs.firstByte[0] != "qwen" {
 		t.Fatalf("first byte reported %v, want once for qwen", obs.firstByte)
 	}
-	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", 200}) {
+	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", 200, ""}) {
 		t.Fatalf("requests %+v", obs.requests)
 	}
 }
@@ -116,7 +117,7 @@ func TestObserverClientGone(t *testing.T) {
 	cancel()
 	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"chat"}`))
 	New(res, discard).WithObserver(obs).ServeHTTP(httptest.NewRecorder(), req)
-	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", StatusClientGone}) {
+	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", StatusClientGone, ""}) {
 		t.Fatalf("observed %+v, want qwen with %d", obs.requests, StatusClientGone)
 	}
 }
@@ -190,7 +191,7 @@ func TestInterimResponseIsNotTheStatus(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("client got %d", resp.StatusCode)
 	}
-	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", http.StatusCreated}) || fmt.Sprint(answered) != "[201]" {
+	if len(obs.requests) != 1 || obs.requests[0] != (observed{"qwen", http.StatusCreated, ""}) || fmt.Sprint(answered) != "[201]" {
 		t.Fatalf("observed %+v, answered %v; want qwen with 201", obs.requests, answered)
 	}
 }

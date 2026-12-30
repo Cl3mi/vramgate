@@ -114,7 +114,7 @@ func TestEvictsLeastRecentlyUsedIdleModel(t *testing.T) {
 	decide(s, Request{Req: 3, Name: "a"}) // a is now more recently used than b
 	decide(s, Done{Model: "a"})
 	acts := decide(s, Request{Req: 4, Name: "c"})
-	if !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+	if !reflect.DeepEqual(acts, []Action{Unload{Model: "b", Reason: ReasonEvicted, By: "c"}}) {
 		t.Fatalf("actions = %v, want Unload b", acts)
 	}
 	if acts := decide(s, Unloaded{Model: "b"}); !reflect.DeepEqual(acts, []Action{Load{Model: "c"}}) {
@@ -130,7 +130,7 @@ func TestBusyModelIsNotEvicted(t *testing.T) {
 		t.Fatalf("actions = %v, want b to wait", acts)
 	}
 	acts := decide(s, Done{Model: "a"})
-	if !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonEvicted, By: "b"}}) {
 		t.Fatalf("after done: %v, want Unload a", acts)
 	}
 }
@@ -197,7 +197,7 @@ func TestDeactivateDrainsThenUnloads(t *testing.T) {
 	if err := replyErr(t, decide(s, Request{Req: 3, Name: "a"}), 3); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("request while disabled: %v", err)
 	}
-	if acts := decide(s, Done{Model: "a"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if acts := decide(s, Done{Model: "a"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonDisabled}}) {
 		t.Fatalf("done: %v", acts)
 	}
 }
@@ -207,7 +207,7 @@ func TestDrainTimeoutForcesUnload(t *testing.T) {
 	decide(s, Request{Req: 1, Name: "a"})
 	decide(s, Loaded{Model: "a"})
 	decide(s, SetMode{Req: 2, Model: "a", Mode: state.Disabled})
-	if acts := decide(s, DrainTimeout{Model: "a", Gen: 1}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if acts := decide(s, DrainTimeout{Model: "a", Gen: 1}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonDisabled}}) {
 		t.Fatalf("drain timeout: %v", acts)
 	}
 }
@@ -227,7 +227,7 @@ func TestSwapWithRoomHasZeroDowntime(t *testing.T) {
 	if replyErr(t, acts, 2) != nil || s.Aliases["chat"] != "b" || !has(acts, StartDrainTimer{Model: "a", Gen: 1}) {
 		t.Fatalf("swap done: %v, alias %s", acts, s.Aliases["chat"])
 	}
-	if acts := decide(s, Done{Model: "a"}); !has(acts, Unload{Model: "a"}) {
+	if acts := decide(s, Done{Model: "a"}); !has(acts, Unload{Model: "a", Reason: ReasonSwap}) {
 		t.Fatalf("a drained: %v", acts)
 	}
 }
@@ -236,7 +236,7 @@ func TestSwapWithoutRoomHoldsRequests(t *testing.T) {
 	s := newCore(1500, map[string]int{"a": 1000, "b": 1000})
 	load(t, s, "a", 1)
 	acts := decide(s, Swap{Req: 2, Alias: "chat", From: "a", To: "b"})
-	if !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonSwap}}) {
 		t.Fatalf("swap start: %v, want Unload a", acts)
 	}
 	if acts := decide(s, Request{Req: 3, Name: "chat"}); len(acts) != 0 {
@@ -276,7 +276,7 @@ func TestSwapTransfersPin(t *testing.T) {
 	decide(s, Loaded{Model: "a"})
 	decide(s, Swap{Req: 2, Alias: "chat", From: "a", To: "b"})
 	acts := decide(s, Loaded{Model: "b"})
-	if !has(acts, Unload{Model: "a"}) || s.Models["b"].Mode != state.Pinned || s.Models["a"].Mode != state.OnDemand {
+	if !has(acts, Unload{Model: "a", Reason: ReasonSwap}) || s.Models["b"].Mode != state.Pinned || s.Models["a"].Mode != state.OnDemand {
 		t.Fatalf("actions %v, modes a=%s b=%s", acts, s.Models["a"].Mode, s.Models["b"].Mode)
 	}
 }
@@ -300,7 +300,7 @@ func TestAdoptReservesOrUnloads(t *testing.T) {
 	if acts := decide(s, Adopt{Model: "a"}); len(acts) != 0 || s.Models["a"].Phase != Ready {
 		t.Fatalf("adopt a: %v, phase %v", acts, s.Models["a"].Phase)
 	}
-	if acts := decide(s, Adopt{Model: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+	if acts := decide(s, Adopt{Model: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b", Reason: ReasonStartup}}) {
 		t.Fatalf("adopt b over budget: %v", acts)
 	}
 }
@@ -387,7 +387,7 @@ func TestReviewSequences(t *testing.T) {
 				{SetMode{Req: 2, Model: "a", Mode: state.Pinned}, noErr(2)},
 				{SetMode{Req: 3, Model: "b", Mode: state.Pinned}, isErr(3, ErrNoFit)},
 				{Done{Model: "x"}, func(t *testing.T, _ *State, acts []Action) {
-					if !has(acts, Unload{Model: "x"}) {
+					if !has(acts, Unload{Model: "x", Reason: ReasonEvicted, By: "a"}) {
 						t.Fatalf("done x: %v, want Unload x for pinned a", acts)
 					}
 				}},
@@ -441,7 +441,7 @@ func TestReviewSequences(t *testing.T) {
 				{Request{Req: 2, Name: "y"}, nil},
 				{Loaded{Model: "y"}, noErr(2)}, // y busy: b does not fit beside a
 				{Swap{Req: 3, Alias: "chat", From: "a", To: "b"}, func(t *testing.T, _ *State, acts []Action) {
-					if !has(acts, Unload{Model: "a"}) {
+					if !has(acts, Unload{Model: "a", Reason: ReasonSwap}) {
 						t.Fatalf("swap start: %v, want Unload a", acts)
 					}
 				}},
@@ -491,7 +491,7 @@ func TestReviewSequences(t *testing.T) {
 					}
 				}},
 				{DrainTimeout{Model: "a", Gen: 2}, func(t *testing.T, _ *State, acts []Action) {
-					if !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+					if !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonDisabled}}) {
 						t.Fatalf("current timer: %v", acts)
 					}
 				}},
@@ -607,7 +607,7 @@ func TestEvictionTieBreaksByID(t *testing.T) {
 			decide(s, Loaded{Model: id})
 			decide(s, SetMode{Req: 2, Model: id, Mode: state.OnDemand})
 		}
-		if acts := decide(s, Request{Req: 3, Name: "c"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+		if acts := decide(s, Request{Req: 3, Name: "c"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonEvicted, By: "c"}}) {
 			t.Fatalf("actions = %v, want Unload a", acts)
 		}
 	}

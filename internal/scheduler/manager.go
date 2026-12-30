@@ -20,6 +20,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/state"
 	"github.com/Cl3mi/vramgate/internal/store"
+	"github.com/Cl3mi/vramgate/internal/trace"
 )
 
 // Config configures a Manager.
@@ -47,6 +48,9 @@ type Config struct {
 	// PrefetchImages pulls the runtime image of every pulled model in the
 	// background after Start, so that no first request waits for one.
 	PrefetchImages bool
+	// Tracer records spans of loads, wakes, sleeps, unloads and image
+	// pulls, as children of the request that caused them; nil for none.
+	Tracer *trace.Tracer
 }
 
 // Observer is told about scheduler events, for metrics; the gauges come
@@ -64,13 +68,27 @@ type Observer interface {
 	// RuntimeLost reports a runtime gone while its model was loaded: one
 	// the reconciler found crashed or stopped, or one that did not wake.
 	RuntimeLost(model string)
+	// Arrived reports a request for a pulled model reaching the scheduler,
+	// with the phase the model was in (Phase names). Admin activations are
+	// not requests.
+	Arrived(model, phase string)
+	// Admitted reports a request admitted to a ready runtime, with how
+	// long it waited since it arrived.
+	Admitted(model string, wait time.Duration)
+	// Exited reports a model leaving the GPU (action "unload") or going to
+	// sleep ("sleep"), with the Reason (ReasonEvicted, ...) and, for an
+	// eviction, the model it made room for. Retries are not reported.
+	Exited(model, action, reason, by string)
 }
 
 type nopObserver struct{}
 
-func (nopObserver) Loaded(string, time.Duration)  {}
-func (nopObserver) Swapped(string, time.Duration) {}
-func (nopObserver) RuntimeLost(string)            {}
+func (nopObserver) Loaded(string, time.Duration)          {}
+func (nopObserver) Swapped(string, time.Duration)         {}
+func (nopObserver) RuntimeLost(string)                    {}
+func (nopObserver) Arrived(string, string)                {}
+func (nopObserver) Admitted(string, time.Duration)        {}
+func (nopObserver) Exited(string, string, string, string) {}
 
 // Manager runs the scheduler core and carries out its actions. It
 // implements proxy.Resolver.
@@ -110,6 +128,11 @@ type Manager struct {
 	swaps       map[ReqID]swapStart
 	remeasured  map[string]uint64 // instEpoch of the load measured again (remeasure)
 	measuring   map[string]uint64 // instEpoch of the load being measured again
+	// reqSpans are the span contexts of waiting requests, the parents of
+	// the scheduler work they wait for. evictedFor lists the models
+	// evicted to make room for a model, for the span of its load or wake.
+	reqSpans   map[ReqID]trace.SpanContext
+	evictedFor map[string][]string
 }
 
 // swapStart is a swap waiting for its reply, for Observer.Swapped.
@@ -138,6 +161,9 @@ type msg struct {
 	bg            bool   // posted by a background goroutine
 	drain         bool   // fail the current waiters (Drain)
 	prefetch      bool   // start the image prefetch; with bg, it has ended
+	// span is the span context of a Request's caller (the proxy's admit
+	// span), if it is traced.
+	span trace.SpanContext
 }
 
 type result struct {
@@ -295,6 +321,8 @@ func New(cfg Config) (*Manager, error) {
 
 		remeasured: map[string]uint64{},
 		measuring:  map[string]uint64{},
+		reqSpans:   map[ReqID]trace.SpanContext{},
+		evictedFor: map[string][]string{},
 	}
 	m.runCtx, m.cancel = context.WithCancel(context.Background())
 	m.publish()
@@ -336,8 +364,25 @@ func (m *Manager) post(ms msg) bool {
 
 // Ensure admits a request for a model id or alias, loading the model if
 // needed. The returned Target's Release must be called when the request is
-// over.
+// over. The load (or wake) it waits for is traced as a child of ctx's span.
 func (m *Manager) Ensure(ctx context.Context, name string) (proxy.Target, error) {
+	return m.ensure(ctx, name, true)
+}
+
+// PhaseOf returns the phase of model id ("" if unknown). It implements
+// proxy.PhaseSource.
+func (m *Manager) PhaseOf(id string) string {
+	for _, mod := range m.snap.Load().Models {
+		if mod.ID == id {
+			return mod.Phase
+		}
+	}
+	return ""
+}
+
+// ensure is Ensure; request says whether the call is an API request, which
+// the Observer is told about (Activate's is not).
+func (m *Manager) ensure(ctx context.Context, name string, request bool) (proxy.Target, error) {
 	// A request whose client has already gone must not trigger a load.
 	if err := ctx.Err(); err != nil {
 		return proxy.Target{}, err
@@ -353,15 +398,22 @@ func (m *Manager) Ensure(ctx context.Context, name string) (proxy.Target, error)
 	if !m.cfg.Store.Has(model) {
 		return proxy.Target{}, fmt.Errorf("%w: run `vramgate models pull %s`", proxy.ErrModelNotPulled, id)
 	}
+	arrived := time.Now()
+	if request {
+		m.cfg.Observer.Arrived(id, m.PhaseOf(id))
+	}
 	req := m.reqID()
 	reply := make(chan result, 1)
-	if !m.post(msg{ev: Request{Req: req, Name: name}, reply: reply}) {
+	if !m.post(msg{ev: Request{Req: req, Name: name}, reply: reply, span: trace.SpanContextFrom(ctx)}) {
 		return proxy.Target{}, errShuttingDown
 	}
 	timer := time.NewTimer(model.QueueTimeout)
 	defer timer.Stop()
 	select {
 	case r := <-reply:
+		if request && r.err == nil {
+			m.cfg.Observer.Admitted(r.model, time.Since(arrived))
+		}
 		return m.target(r)
 	case <-ctx.Done():
 		m.withdraw(req, reply)
@@ -472,7 +524,7 @@ func (m *Manager) Activate(ctx context.Context, id string, mode state.Mode) erro
 	if mode != state.Pinned {
 		return nil
 	}
-	t, err := m.Ensure(ctx, id) // waits for the load
+	t, err := m.ensure(ctx, id, false) // waits for the load
 	if err != nil {
 		return err
 	}
@@ -541,6 +593,7 @@ func (m *Manager) failWaiters() {
 		w <- result{err: errShuttingDown}
 		delete(m.waiters, req)
 	}
+	clear(m.reqSpans)
 }
 
 // Close stops the scheduler. Loaded runtimes keep running and are adopted
@@ -644,6 +697,9 @@ func (m *Manager) handle(ms msg) {
 	switch ev := ms.ev.(type) {
 	case Request:
 		m.waiters[ev.Req] = ms.reply
+		if ms.span.Valid() {
+			m.reqSpans[ev.Req] = ms.span
+		}
 	case SetMode:
 		m.waiters[ev.Req] = ms.reply
 	case Swap:
@@ -653,6 +709,7 @@ func (m *Manager) handle(ms msg) {
 		m.waiters[ev.Req] = ms.reply
 	case Cancel:
 		delete(m.waiters, ev.Req)
+		delete(m.reqSpans, ev.Req)
 	case Loaded:
 		if ev.Err == nil {
 			m.setInst(ev.Model, ms.inst)
@@ -731,6 +788,7 @@ func (m *Manager) execute(a Action) Event {
 				m.cfg.Observer.Swapped(sw.alias, time.Since(sw.at))
 			}
 		}
+		delete(m.reqSpans, a.Req)
 		w, ok := m.waiters[a.Req]
 		if !ok {
 			if a.Err == nil && a.Model != "" { // nobody is waiting: release at once
@@ -747,8 +805,13 @@ func (m *Manager) execute(a Action) Event {
 			return Loaded{Model: a.Model, Err: errShuttingDown}
 		}
 		model, _ := m.cfg.Catalog.Get(a.Model)
+		ctx, sp := m.startOp(m.parentFor(a.Model), "vramgate.load", model, "", "")
 		m.background(func() msg {
-			inst, measured, err := m.load(m.runCtx, model)
+			inst, measured, err := m.load(ctx, model)
+			if err == nil {
+				sp.SetAttr(trace.MeasuredMiB, measured)
+			}
+			endOp(sp, err, "load_failed")
 			return msg{ev: Loaded{Model: a.Model, Err: err, MeasuredMiB: measured}, inst: inst}
 		})
 	case Unload:
@@ -756,12 +819,15 @@ func (m *Manager) execute(a Action) Event {
 			// Runtimes outlive Close; the next Start adopts them.
 			return Unloaded{Model: a.Model, Err: errShuttingDown}
 		}
+		model, _ := m.cfg.Catalog.Get(a.Model)
+		_, sp := m.exit(model, "unload", a.Reason, a.By)
 		inst, ok := m.insts[a.Model]
 		m.background(func() msg {
 			var err error
 			if ok {
 				err = m.unload(a.Model, inst)
 			}
+			endOp(sp, err, "unload_failed")
 			return msg{ev: Unloaded{Model: a.Model, Err: err}}
 		})
 	case Sleep:
@@ -769,22 +835,89 @@ func (m *Manager) execute(a Action) Event {
 			return Slept{Model: a.Model, Err: errShuttingDown}
 		}
 		model, _ := m.cfg.Catalog.Get(a.Model)
+		_, sp := m.exit(model, "sleep", a.Reason, a.By)
 		inst := m.insts[a.Model]
-		m.background(func() msg { return msg{ev: Slept{Model: a.Model, Err: m.sleep(model, inst)}} })
+		m.background(func() msg {
+			err := m.sleep(model, inst)
+			endOp(sp, err, "sleep_failed")
+			return msg{ev: Slept{Model: a.Model, Err: err}}
+		})
 	case Wake:
 		if m.closing.Load() {
 			// The runtime stays asleep; the next Start adopts it as sleeping.
 			return Woken{Model: a.Model, Err: errShuttingDown}
 		}
 		model, _ := m.cfg.Catalog.Get(a.Model)
+		_, sp := m.startOp(m.parentFor(a.Model), "vramgate.wake", model, "", "")
 		inst := m.insts[a.Model]
-		m.background(func() msg { return msg{ev: Woken{Model: a.Model, Err: m.wake(model, inst)}} })
+		m.background(func() msg {
+			err := m.wake(model, inst)
+			endOp(sp, err, "wake_failed")
+			return msg{ev: Woken{Model: a.Model, Err: err}}
+		})
 	case StartDrainTimer:
 		time.AfterFunc(m.cfg.DrainTimeout, func() { m.post(msg{ev: DrainTimeout(a)}) })
 	case Save:
 		m.save()
 	}
 	return nil
+}
+
+// parentFor returns the span context of the oldest request waiting for
+// model id, or a zero one. Runs on the loop.
+func (m *Manager) parentFor(id string) trace.SpanContext {
+	if mod := m.core.Models[id]; mod != nil && len(mod.Queue) > 0 {
+		return m.reqSpans[mod.Queue[0]]
+	}
+	return trace.SpanContext{}
+}
+
+// startOp starts the span of a GPU operation on model under parent (a root
+// span if it is zero). A load or wake gets the models evicted for it. Runs
+// on the loop.
+func (m *Manager) startOp(parent trace.SpanContext, name string, model catalog.Model, reason, by string) (context.Context, *trace.Span) {
+	ctx, sp := m.cfg.Tracer.StartRemote(m.runCtx, parent, name, trace.Internal)
+	sp.SetAttr(trace.Model, model.ID)
+	sp.SetAttr(trace.Runtime, model.Runtime)
+	if reason != "" {
+		sp.SetAttr(trace.Reason, reason)
+	}
+	if by != "" {
+		sp.SetAttr(trace.By, by)
+	}
+	if name == "vramgate.load" || name == "vramgate.wake" {
+		if ev := m.evictedFor[model.ID]; len(ev) > 0 {
+			sp.SetAttr(trace.Evicted, strings.Join(ev, ","))
+		}
+		delete(m.evictedFor, model.ID)
+	}
+	return ctx, sp
+}
+
+// exit reports an unload or sleep to the Observer (not a retry: no reason)
+// and starts its span: for an eviction, a child of the request that needed
+// the room. Runs on the loop.
+func (m *Manager) exit(model catalog.Model, action, reason, by string) (context.Context, *trace.Span) {
+	if reason != "" {
+		m.cfg.Observer.Exited(model.ID, action, reason, by)
+	}
+	var parent trace.SpanContext
+	if by != "" {
+		m.evictedFor[by] = append(m.evictedFor[by], model.ID)
+		parent = m.parentFor(by)
+	}
+	return m.startOp(parent, "vramgate."+action, model, reason, by)
+}
+
+// endOp ends the span of an operation, marking it failed with errType.
+func endOp(sp *trace.Span, err error, errType string) {
+	if err != nil {
+		if errors.Is(err, errShuttingDown) || errors.Is(err, context.Canceled) {
+			errType = "canceled"
+		}
+		sp.SetError(errType)
+	}
+	sp.End()
 }
 
 func (m *Manager) save() {

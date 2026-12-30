@@ -20,6 +20,7 @@ import (
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
 	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/trace"
 )
 
 // Target is where a model is served and how long a request may take.
@@ -52,6 +53,12 @@ type Resolver interface {
 	// loading it, or an error wrapping ErrUnknownModel.
 	Lookup(name string) (catalog.Model, error)
 	Ensure(ctx context.Context, model string) (Target, error)
+}
+
+// PhaseSource is optionally implemented by a Resolver that can tell the
+// phase a model is in (ready, idle, sleeping, ...), for the admit span.
+type PhaseSource interface {
+	PhaseOf(id string) string
 }
 
 // RewriterSource is optionally implemented by a Resolver whose models may
@@ -94,7 +101,8 @@ type Handler struct {
 	maxBody   int64
 	maxUpload int64
 	transport http.RoundTripper
-	obs       Observer // nil: none
+	obs       Observer      // nil: none
+	tracer    *trace.Tracer // nil: no spans
 }
 
 // New returns a proxy handler. See Handler for how to mount it.
@@ -109,8 +117,29 @@ func (h *Handler) WithUploadLimit(n int64) *Handler {
 	return h
 }
 
+// WithTracer makes h record a span for every request, with child spans
+// for the admission (queue wait and any load it waited for) and the
+// runtime call, and returns h. The runtime gets the runtime span's
+// traceparent. Without a tracer, the client's traceparent passes through
+// unchanged.
+func (h *Handler) WithTracer(t *trace.Tracer) *Handler {
+	h.tracer = t
+	return h
+}
+
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rec := &recorder{ResponseWriter: w, obs: h.obs, began: time.Now()}
+	if h.tracer != nil {
+		name := r.Method
+		if route, ok := routeFor(r.URL.Path); ok {
+			name += " " + route.Path
+		}
+		parent, _ := trace.ParseTraceparent(r.Header.Get("traceparent"))
+		var ctx context.Context
+		ctx, rec.span = h.tracer.StartRemote(r.Context(), parent, name, trace.Server)
+		rec.span.SetAttr(trace.HTTPMethod, r.Method)
+		r = r.WithContext(ctx)
+	}
 	// Deferred: a stream that breaks off panics with http.ErrAbortHandler.
 	defer rec.done(r)
 	h.serve(rec, r)
@@ -125,6 +154,7 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		WriteError(w, http.StatusNotFound, "not_found", "unknown endpoint")
 		return
 	}
+	rec.span.SetAttr(trace.HTTPRoute, route.Path)
 	limit := h.maxBody
 	if route.Multipart {
 		limit = h.maxUpload
@@ -139,6 +169,7 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "invalid_body", "could not read the request body")
 		return
 	}
+	rec.span.SetAttr(trace.HTTPBodySize, len(body))
 	name, err := route.model(r.Header.Get("Content-Type"), body)
 	if err != nil {
 		WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -151,6 +182,8 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		return
 	}
 	rec.model = model.ID
+	// Only now: a name the catalog does not know is free text.
+	rec.span.SetAttr(trace.ModelRequested, name)
 	if !slices.Contains(route.Modalities, model.Modality) {
 		WriteError(w, http.StatusBadRequest, "unsupported_model", fmt.Sprintf("model %s serves %s, not %s", name, model.Modality, route.Path))
 		return
@@ -162,7 +195,12 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		return
 	}
 
-	target, err := h.resolver.Ensure(r.Context(), name)
+	actx, admit := h.tracer.Start(r.Context(), "vramgate.admit", trace.Internal)
+	admit.SetAttr(trace.Model, model.ID)
+	if ps, ok := h.resolver.(PhaseSource); ok && admit != nil {
+		admit.SetAttr(trace.Phase, ps.PhaseOf(model.ID))
+	}
+	target, err := h.resolver.Ensure(actx, name)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			h.log.Debug("client went away while resolving model", "model", name)
@@ -170,8 +208,15 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 			h.log.Warn("model not available", "model", name, "err", err)
 		}
 		writeResolveError(w, err)
+		if rec.reason != "" {
+			admit.SetError(rec.reason)
+		} else {
+			admit.SetError("canceled")
+		}
+		admit.End()
 		return
 	}
+	admit.End()
 	if target.Release != nil {
 		defer target.Release()
 	}
@@ -206,6 +251,10 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		ctx, cancel = context.WithTimeout(ctx, target.Timeout)
 		defer cancel()
 	}
+	ctx, rec.runtime = h.tracer.Start(ctx, "vramgate.runtime", trace.Client)
+	rec.runtime.SetAttr(trace.Model, model.ID)
+	rec.runtime.SetAttr(trace.Runtime, model.Runtime)
+	runtimeParent := rec.runtime.Context()
 
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -222,6 +271,9 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 			pr.Out.URL.ForceQuery = false
 			if up.ContentType != "" {
 				pr.Out.Header.Set("Content-Type", up.ContentType)
+			}
+			if runtimeParent.Valid() {
+				pr.Out.Header.Set("traceparent", runtimeParent.Traceparent())
 			}
 			if up.Response != nil {
 				// the response is rewritten, so it must arrive uncompressed
@@ -264,6 +316,19 @@ func (h *Handler) serve(rec *recorder, r *http.Request) {
 		},
 	}
 	rp.ServeHTTP(w, r.WithContext(ctx))
+	if rec.status >= http.StatusBadRequest {
+		rec.setReason("upstream_error") // the runtime's own error status
+	}
+	if rec.runtime != nil {
+		if rec.status != 0 {
+			rec.runtime.SetAttr(trace.HTTPStatus, rec.status)
+		}
+		if rec.reason != "" {
+			rec.runtime.SetError(rec.reason)
+		}
+		rec.runtime.End()
+		rec.runtime = nil
+	}
 	if target.Answered != nil && rec.status != 0 {
 		target.Answered(rec.status)
 	}

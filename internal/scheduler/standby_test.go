@@ -23,7 +23,7 @@ func newStandbyCore(budget int, need, standby map[string]int) *State {
 // sleep puts the ready model id to sleep through SetStandby.
 func sleep(t *testing.T, s *State, id string, req ReqID) {
 	t.Helper()
-	if acts := decide(s, SetStandby{Req: req, Model: id}); !reflect.DeepEqual(acts, []Action{Sleep{Model: id}}) {
+	if acts := decide(s, SetStandby{Req: req, Model: id}); !reflect.DeepEqual(acts, []Action{Sleep{Model: id, Reason: ReasonStandby}}) {
 		t.Fatalf("standby %s: %v, want Sleep", id, acts)
 	}
 	if err := replyErr(t, decide(s, Slept{Model: id}), req); err != nil {
@@ -35,7 +35,7 @@ func TestEvictionSleepsBeforeUnloading(t *testing.T) {
 	s := newStandbyCore(2500, map[string]int{"a": 1000, "b": 1000, "c": 1000}, map[string]int{"a": 200})
 	load(t, s, "b", 1)
 	load(t, s, "a", 2) // b is the least recently used, but a can sleep
-	if acts := decide(s, Request{Req: 3, Name: "c"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+	if acts := decide(s, Request{Req: 3, Name: "c"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a", Reason: ReasonEvicted, By: "c"}}) {
 		t.Fatalf("request c: %v, want Sleep a", acts)
 	}
 	if m := s.Models["a"]; m.Phase != Suspending || m.ReservedMiB != 1000 {
@@ -56,7 +56,7 @@ func TestRequestWakesSleepingModel(t *testing.T) {
 	load(t, s, "b", 3)
 	load(t, s, "c", 4)
 	// a needs 800 MiB more, 300 are free: b, the least recently used, goes.
-	if acts := decide(s, Request{Req: 5, Name: "chat"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+	if acts := decide(s, Request{Req: 5, Name: "chat"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b", Reason: ReasonEvicted, By: "a"}}) {
 		t.Fatalf("request a: %v, want Unload b", acts)
 	}
 	if acts := decide(s, Unloaded{Model: "b"}); !reflect.DeepEqual(acts, []Action{Wake{Model: "a"}}) {
@@ -94,7 +94,7 @@ func TestUnloadsSleepingBeforeReady(t *testing.T) {
 	load(t, s, "a", 1)
 	sleep(t, s, "a", 2)
 	load(t, s, "b", 3)
-	if acts := decide(s, Request{Req: 4, Name: "c"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if acts := decide(s, Request{Req: 4, Name: "c"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonEvicted, By: "c"}}) {
 		t.Fatalf("request c: %v, want Unload of sleeping a", acts)
 	}
 }
@@ -102,7 +102,7 @@ func TestUnloadsSleepingBeforeReady(t *testing.T) {
 func TestUnloadsInsteadOfSleepingWhenSleepIsNotEnough(t *testing.T) {
 	s := newStandbyCore(2000, map[string]int{"a": 1000, "b": 1800}, map[string]int{"a": 400})
 	load(t, s, "a", 1)
-	if acts := decide(s, Request{Req: 2, Name: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if acts := decide(s, Request{Req: 2, Name: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonEvicted, By: "b"}}) {
 		t.Fatalf("request b: %v, want Unload a (asleep it would still hold 400 MiB)", acts)
 	}
 }
@@ -127,7 +127,7 @@ func TestSetStandby(t *testing.T) {
 		t.Fatalf("with a request in flight: err = %v, want ErrBusy", err)
 	}
 	decide(s, Done{Model: "a"})
-	if acts := decide(s, SetStandby{Req: 4, Model: "a"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+	if acts := decide(s, SetStandby{Req: 4, Model: "a"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a", Reason: ReasonStandby}}) {
 		t.Fatalf("standby: %v, want Sleep a and no reply yet", acts)
 	}
 	if acts := decide(s, SetStandby{Req: 5, Model: "a"}); len(acts) != 0 {
@@ -166,7 +166,7 @@ func TestFailedSleepUnloads(t *testing.T) {
 	load(t, s, "a", 1)
 	decide(s, SetStandby{Req: 2, Model: "a"})
 	acts := decide(s, Slept{Model: "a", Err: errors.New("timeout")})
-	if err := replyErr(t, acts, 2); !errors.Is(err, ErrSleepFailed) || errors.Is(err, ErrFailed) || !has(acts, Unload{Model: "a"}) {
+	if err := replyErr(t, acts, 2); !errors.Is(err, ErrSleepFailed) || errors.Is(err, ErrFailed) || !has(acts, Unload{Model: "a", Reason: ReasonSleepFailed}) {
 		t.Fatalf("failed sleep: %v, want an ErrSleepFailed reply and Unload a", acts)
 	}
 	if m := s.Models["a"]; m.Phase != Unloading || m.ReservedMiB != 1000 {
@@ -208,7 +208,7 @@ func TestModeChangesOfSleepingModel(t *testing.T) {
 	decide(s, Woken{Model: "a"})
 	decide(s, SetMode{Req: 4, Model: "a", Mode: state.OnDemand})
 	sleep(t, s, "a", 5)
-	if acts := decide(s, SetMode{Req: 6, Model: "a", Mode: state.Disabled}); !has(acts, Unload{Model: "a"}) {
+	if acts := decide(s, SetMode{Req: 6, Model: "a", Mode: state.Disabled}); !has(acts, Unload{Model: "a", Reason: ReasonDisabled}) {
 		t.Fatalf("deactivate: %v, want Unload a", acts)
 	}
 	// Deactivated while going to sleep: unloaded once asleep.
@@ -219,7 +219,7 @@ func TestModeChangesOfSleepingModel(t *testing.T) {
 		t.Fatalf("pin while going to sleep: %v, want ErrBusy", err)
 	}
 	decide(s, SetMode{Req: 4, Model: "a", Mode: state.Disabled})
-	if acts := decide(s, Slept{Model: "a"}); !has(acts, Unload{Model: "a"}) {
+	if acts := decide(s, Slept{Model: "a"}); !has(acts, Unload{Model: "a", Reason: ReasonDisabled}) {
 		t.Fatalf("slept while disabled: %v, want Unload a", acts)
 	}
 }
@@ -234,7 +234,7 @@ func TestSwapWithSleepingModels(t *testing.T) {
 		t.Fatalf("swap to sleeping b: %v, want Wake b", acts)
 	}
 	acts := decide(s, Woken{Model: "b"})
-	if replyErr(t, acts, 4) != nil || s.Aliases["chat"] != "b" || !has(acts, Unload{Model: "a"}) {
+	if replyErr(t, acts, 4) != nil || s.Aliases["chat"] != "b" || !has(acts, Unload{Model: "a", Reason: ReasonSwap}) {
 		t.Fatalf("woken b: %v, alias %s", acts, s.Aliases["chat"])
 	}
 	// From a sleeping model: the alias flips at once and it stays asleep.
@@ -315,7 +315,7 @@ func TestAdoptAsleep(t *testing.T) {
 		t.Fatalf("a adopted asleep: %+v, want sleeping with its 200 MiB standby", m)
 	}
 	// c has no standby_mib: a runtime of it found asleep is not adopted.
-	if acts := decide(s, Adopt{Model: "c", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "c"}}) {
+	if acts := decide(s, Adopt{Model: "c", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "c", Reason: ReasonStartup}}) {
 		t.Fatalf("adopt c asleep: %v, want Unload c", acts)
 	}
 	decide(s, Unloaded{Model: "c"})
@@ -336,13 +336,13 @@ func TestAdoptAsleepPinnedWakesAndBudget(t *testing.T) {
 	}
 	// 300 MiB are left; b asleep would fit, but not with a disabled mode.
 	s.Models["b"].Mode = state.Disabled
-	if acts := decide(s, Adopt{Model: "b", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+	if acts := decide(s, Adopt{Model: "b", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b", Reason: ReasonStartup}}) {
 		t.Fatalf("adopt disabled b asleep: %v, want Unload b", acts)
 	}
 	decide(s, Unloaded{Model: "b"})
 	s.Models["b"].Mode = state.OnDemand
 	s.Models["b"].StandbyMiB = 400 // more than the 300 MiB left
-	if acts := decide(s, Adopt{Model: "b", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+	if acts := decide(s, Adopt{Model: "b", Asleep: true}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b", Reason: ReasonStartup}}) {
 		t.Fatalf("adopt b asleep over budget: %v, want Unload b", acts)
 	}
 }
@@ -352,22 +352,22 @@ func TestAdoptAsleepPinnedWakesAndBudget(t *testing.T) {
 func TestFailedSleepIsNotRetriedByEviction(t *testing.T) {
 	s := newStandbyCore(1500, map[string]int{"a": 1000, "b": 1000}, map[string]int{"a": 200})
 	load(t, s, "a", 1)
-	if acts := decide(s, Request{Req: 2, Name: "b"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+	if acts := decide(s, Request{Req: 2, Name: "b"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a", Reason: ReasonEvicted, By: "b"}}) {
 		t.Fatalf("request b: %v, want Sleep a", acts)
 	}
-	if acts := decide(s, Slept{Model: "a", Err: errors.New("timeout")}); !has(acts, Unload{Model: "a"}) {
+	if acts := decide(s, Slept{Model: "a", Err: errors.New("timeout")}); !has(acts, Unload{Model: "a", Reason: ReasonSleepFailed}) {
 		t.Fatalf("failed sleep: %v, want Unload a", acts)
 	}
 	decide(s, Unloaded{Model: "a"})
 	decide(s, Loaded{Model: "b"})
 	decide(s, Done{Model: "b"})
-	if acts := decide(s, Request{Req: 3, Name: "a"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b"}}) {
+	if acts := decide(s, Request{Req: 3, Name: "a"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "b", Reason: ReasonEvicted, By: "a"}}) {
 		t.Fatalf("request a: %v, want Unload b", acts)
 	}
 	decide(s, Unloaded{Model: "b"})
 	decide(s, Loaded{Model: "a"})
 	decide(s, Done{Model: "a"})
-	if acts := decide(s, Request{Req: 4, Name: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a"}}) {
+	if acts := decide(s, Request{Req: 4, Name: "b"}); !reflect.DeepEqual(acts, []Action{Unload{Model: "a", Reason: ReasonEvicted, By: "b"}}) {
 		t.Fatalf("request b within the window: %v, want Unload a, not another sleep", acts)
 	}
 	decide(s, Unloaded{Model: "a"})
@@ -378,7 +378,7 @@ func TestFailedSleepIsNotRetriedByEviction(t *testing.T) {
 	decide(s, Loaded{Model: "a"})
 	decide(s, Done{Model: "a"})
 	later := t0.Add(breakerWindow)
-	if acts := Decide(s, later, Request{Req: 6, Name: "b"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a"}}) {
+	if acts := Decide(s, later, Request{Req: 6, Name: "b"}); !reflect.DeepEqual(acts, []Action{Sleep{Model: "a", Reason: ReasonEvicted, By: "b"}}) {
 		t.Fatalf("request b after the window: %v, want Sleep a", acts)
 	}
 }

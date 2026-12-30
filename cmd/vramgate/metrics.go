@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/metrics"
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
+	"github.com/Cl3mi/vramgate/internal/state"
 )
 
 // Histogram buckets, in seconds. A request, and the first byte of a
@@ -20,6 +22,8 @@ var (
 	requestBuckets = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
 	ttftBuckets    = []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300}
 	loadBuckets    = []float64{1, 2.5, 5, 10, 20, 30, 60, 120, 300, 600}
+	// A ready model admits at once; a cold load waits minutes.
+	waitBuckets = []float64{0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600}
 )
 
 const mib = 1 << 20
@@ -38,6 +42,9 @@ type serveMetrics struct {
 	reg                          *metrics.Registry
 	requests, restarts           *metrics.Counter
 	duration, ttft, loads, swaps *metrics.Histogram
+	admissions, exits, evictions *metrics.Counter
+	wait                         *metrics.Histogram
+	dropped, exportFailures      *metrics.Counter
 }
 
 var (
@@ -50,8 +57,9 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 	m := &serveMetrics{
 		reg: reg,
 		requests: reg.Counter("vramgate_requests_total",
-			`Requests to the model endpoints, by model (the catalog id; "" when the request names no catalog model) and HTTP status (499: the client went away before an answer; "invalid": outside 100-599).`,
-			"model", "code"),
+			`Requests to the model endpoints, by model (the catalog id; "" when the request names no catalog model), HTTP status (499: the client went away before an answer; "invalid": outside 100-599) `+
+				`and reason (the OpenAI error code vramgate answered, upstream_error for an error status of the runtime, "" otherwise).`,
+			"model", "code", "reason"),
 		duration: reg.Histogram("vramgate_request_duration_seconds",
 			"Time to answer a model request in full (queueing, loading and a streamed response included), by model.", requestBuckets, "model"),
 		ttft: reg.Histogram("vramgate_ttft_seconds",
@@ -62,7 +70,27 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 			"Time from a swap command until the alias points at the ready target, by alias (finished swaps only).", loadBuckets, "alias"),
 		restarts: reg.Counter("vramgate_runtime_restarts_total",
 			"Runtimes lost while their model was loaded (crashed, stopped or failed to wake), by model; the model is loaded again.", "model"),
+		admissions: reg.Counter("vramgate_admissions_total",
+			"Requests for a pulled model that reached the scheduler, by model and the phase it was in on arrival (ready: served at once; idle: a cold load; sleeping: a wake; loading, waking: joined one under way).",
+			"model", "phase"),
+		wait: reg.Histogram("vramgate_queue_wait_seconds",
+			"Time from a request's arrival at the scheduler until it was admitted to a ready runtime (loads and wakes it waited for included), by model; requests that were not admitted are not observed.",
+			waitBuckets, "model"),
+		exits: reg.Counter("vramgate_model_exits_total",
+			"Models unloaded (action unload) or put to sleep (action sleep), by reason: evicted (to make room), disabled, swap, standby (operator), sleep_failed, startup (a runtime not adopted at start). Crashes are in vramgate_runtime_restarts_total.",
+			"model", "action", "reason"),
+		evictions: reg.Counter("vramgate_evictions_total",
+			"Evictions (unloads and sleeps), by the model evicted and the model whose load or wake needed the room (by).",
+			"model", "by"),
+		dropped: reg.Counter("vramgate_trace_spans_dropped_total",
+			"Spans lost before they reached the OTLP endpoint: the export queue was full, an export failed, or the shutdown budget ran out."),
+		exportFailures: reg.Counter("vramgate_trace_export_failures_total",
+			"Failed exports to the OTLP endpoint (each loses one batch of spans)."),
 	}
+	reg.GaugeFunc("vramgate_build_info", "1, labelled with the vramgate version and the Go version it was built with.", []string{"version", "goversion"},
+		func(set func(float64, ...string)) { set(1, version, runtime.Version()) })
+	m.dropped.Add(0)
+	m.exportFailures.Add(0)
 	// From 0, so that the first restart is an increase.
 	for _, mod := range cat.Models {
 		m.restarts.Add(0, mod.ID)
@@ -72,13 +100,14 @@ func newServeMetrics(cat *catalog.Catalog) *serveMetrics {
 
 // Request implements proxy.Observer. Requests without a model count, but
 // have no latency. A status outside the HTTP range (net/http passes on any
-// upstream status from 100 to 999) counts as code "invalid".
-func (m *serveMetrics) Request(model string, status int, d time.Duration) {
+// upstream status from 100 to 999) counts as code "invalid". The reason is
+// one of the proxy's fixed error codes, so the series stay bounded.
+func (m *serveMetrics) Request(model string, status int, reason string, d time.Duration) {
 	code := "invalid"
 	if status >= 100 && status <= 599 {
 		code = strconv.Itoa(status)
 	}
-	m.requests.Inc(model, code)
+	m.requests.Inc(model, code, reason)
 	if model != "" {
 		m.duration.Observe(d.Seconds(), model)
 	}
@@ -96,6 +125,26 @@ func (m *serveMetrics) Swapped(alias string, d time.Duration) { m.swaps.Observe(
 // RuntimeLost implements scheduler.Observer.
 func (m *serveMetrics) RuntimeLost(model string) { m.restarts.Inc(model) }
 
+// Arrived implements scheduler.Observer.
+func (m *serveMetrics) Arrived(model, phase string) { m.admissions.Inc(model, phase) }
+
+// Admitted implements scheduler.Observer.
+func (m *serveMetrics) Admitted(model string, wait time.Duration) {
+	m.wait.Observe(wait.Seconds(), model)
+}
+
+// Exited implements scheduler.Observer.
+func (m *serveMetrics) Exited(model, action, reason, by string) {
+	m.exits.Inc(model, action, reason)
+	if by != "" {
+		m.evictions.Inc(model, by)
+	}
+}
+
+// spansDropped and exportFailed count for the trace exporter.
+func (m *serveMetrics) spansDropped(n int) { m.dropped.Add(float64(n)) }
+func (m *serveMetrics) exportFailed()      { m.exportFailures.Inc() }
+
 // watch registers the gauges: the scheduler's models and VRAM from status,
 // health and certificate expiry from h, and the GPU from gpuStats (nil
 // without a GPU reader; a failed read reports no GPU figures).
@@ -105,6 +154,14 @@ func (m *serveMetrics) watch(status func() scheduler.Snapshot, h admin.HealthSou
 			for _, mod := range status().Models {
 				for _, p := range scheduler.PhaseNames() {
 					set(boolValue(mod.Phase == p), mod.ID, p)
+				}
+			}
+		})
+	m.reg.GaugeFunc("vramgate_model_mode", "1 for the mode each model is in (pinned, on-demand, disabled), 0 for the others.", []string{"model", "mode"},
+		func(set func(float64, ...string)) {
+			for _, mod := range status().Models {
+				for _, mode := range []state.Mode{state.Pinned, state.OnDemand, state.Disabled} {
+					set(boolValue(mod.Mode == mode), mod.ID, string(mode))
 				}
 			}
 		})

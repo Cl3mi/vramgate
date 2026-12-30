@@ -35,6 +35,9 @@ func WriteError(w http.ResponseWriter, status int, code, msg string) {
 	if status >= http.StatusInternalServerError {
 		typ = "server_error"
 	}
+	if rs, ok := w.(interface{ setReason(string) }); ok {
+		rs.setReason(code)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(errorBody{Error: errorDetail{Message: msg, Type: typ, Code: code}})

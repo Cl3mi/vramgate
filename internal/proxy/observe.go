@@ -4,6 +4,8 @@ import (
 	"mime"
 	"net/http"
 	"time"
+
+	"github.com/Cl3mi/vramgate/internal/trace"
 )
 
 // Observer is told about every request the handler serves, for metrics.
@@ -11,9 +13,11 @@ import (
 type Observer interface {
 	// Request reports a finished request: the catalog id of the model it
 	// was for ("" when it names none the catalog has), the status the
-	// client got (StatusClientGone if it went away before an answer) and
-	// how long the exchange took, a streamed response included.
-	Request(model string, status int, d time.Duration)
+	// client got (StatusClientGone if it went away before an answer), why
+	// it failed (the OpenAI error code vramgate answered, "upstream_error"
+	// for an error status of the runtime, "" otherwise) and how long the
+	// exchange took, a streamed response included.
+	Request(model string, status int, reason string, d time.Duration)
 	// FirstByte reports the time from a request's arrival to the first
 	// byte of its streamed (text/event-stream) response.
 	FirstByte(model string, d time.Duration)
@@ -36,9 +40,19 @@ type recorder struct {
 	http.ResponseWriter
 	obs      Observer
 	began    time.Time
-	model    string // the catalog id, once the request names one
-	status   int    // the first final status written, 0 before
-	answered bool   // a body byte has been written
+	model    string      // the catalog id, once the request names one
+	status   int         // the first final status written, 0 before
+	reason   string      // the error code written (WriteError), "" before
+	answered bool        // a body byte has been written
+	span     *trace.Span // the request span; nil when not tracing
+	runtime  *trace.Span // the runtime call's span while it runs
+}
+
+// setReason notes the error code of the answer; the first one counts.
+func (r *recorder) setReason(code string) {
+	if r.reason == "" {
+		r.reason = code
+	}
 }
 
 func (r *recorder) WriteHeader(code int) {
@@ -54,6 +68,7 @@ func (r *recorder) Write(p []byte) (int, error) {
 	}
 	if !r.answered && len(p) > 0 {
 		r.answered = true
+		r.runtime.Event("first_byte")
 		if r.obs != nil && isEventStream(r.Header().Get("Content-Type")) {
 			r.obs.FirstByte(r.model, time.Since(r.began))
 		}
@@ -63,12 +78,10 @@ func (r *recorder) Write(p []byte) (int, error) {
 
 func (r *recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
-// done reports the request to the observer. A handler that wrote nothing
-// is answered 200 by net/http, unless the client is gone.
+// done reports the request to the observer and ends its span. A handler
+// that wrote nothing is answered 200 by net/http, unless the client is
+// gone.
 func (r *recorder) done(req *http.Request) {
-	if r.obs == nil {
-		return
-	}
 	status := r.status
 	if status == 0 {
 		status = http.StatusOK
@@ -76,7 +89,19 @@ func (r *recorder) done(req *http.Request) {
 			status = StatusClientGone
 		}
 	}
-	r.obs.Request(r.model, status, time.Since(r.began))
+	if r.span != nil {
+		r.span.SetAttr(trace.HTTPStatus, status)
+		if r.model != "" {
+			r.span.SetAttr(trace.Model, r.model)
+		}
+		if r.reason != "" {
+			r.span.SetError(r.reason)
+		}
+		r.span.End()
+	}
+	if r.obs != nil {
+		r.obs.Request(r.model, status, r.reason, time.Since(r.began))
+	}
 }
 
 func isEventStream(contentType string) bool {
