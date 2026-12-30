@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/adapter/docling"
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/adapter/tei"
@@ -336,6 +337,7 @@ func newMux(api http.Handler, models http.HandlerFunc, metrics http.Handler, hea
 func runtimeAdapters() adapter.Registry {
 	return adapter.Registry{
 		"llamacpp": llamacpp.Adapter{}, "tei": tei.Adapter{}, "speaches": speaches.Adapter{}, "vllm": vllm.Adapter{},
+		"docling": docling.Adapter{},
 	}
 }
 

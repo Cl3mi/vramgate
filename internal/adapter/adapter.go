@@ -17,6 +17,21 @@ import (
 // view); `vramgate models pull` adds it.
 var ErrIncompleteStore = errors.New("model store entry is incomplete")
 
+// ErrTooLarge is returned (wrapped) by a Rewriter for a request whose
+// content exceeds a limit only the adapter can check, such as the decoded
+// size of an inline document: the client gets 413.
+var ErrTooLarge = errors.New("request content too large")
+
+// StatusError is an error with the status and the OpenAI error code the
+// client gets, for a failure an adapter can name better than the proxy.
+type StatusError struct {
+	Status  int
+	Code    string
+	Message string
+}
+
+func (e *StatusError) Error() string { return e.Message }
+
 // Params are facts about the node that a container spec may depend on.
 // They must be stable across restarts: the scheduler adopts a running
 // runtime only if its spec, hash included, is unchanged.
@@ -50,8 +65,12 @@ type Upstream struct {
 	ContentType string
 	// Response, if set, rewrites the body of a 200 response, which the proxy
 	// then reads whole instead of streaming it. An error answers the client
-	// with 502.
+	// with 502, or with the status of a *StatusError.
 	Response func(body []byte) ([]byte, error)
+	// Errors replaces error statuses of the runtime, for a runtime whose
+	// error answers say less than the adapter knows: the client gets the
+	// StatusError instead. Only with Response.
+	Errors map[int]StatusError
 }
 
 // Rewriter is implemented by adapters whose runtime API differs from the

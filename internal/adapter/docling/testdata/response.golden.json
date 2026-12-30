@@ -1,0 +1,77 @@
+{
+ "model": "doc",
+ "pages": [
+  {
+   "index": 0,
+   "markdown": "Prüfbericht VRAMGATE-DOC-7319 Die Prüfung ergab keine Mängel. The quarterly figure is 5280.",
+   "images": [],
+   "dimensions": {
+    "dpi": 72,
+    "width": 595,
+    "height": 842
+   },
+   "tables": [],
+   "blocks": [
+    {
+     "type": "text",
+     "text": "Prüfbericht VRAMGATE-DOC-7319 Die Prüfung ergab keine Mängel. The quarterly figure is 5280.",
+     "bbox": {
+      "l": 72,
+      "t": 67.64,
+      "r": 388.74,
+      "b": 150.14
+     }
+    }
+   ]
+  },
+  {
+   "index": 1,
+   "markdown": "| Artikel     |   Menge | Größe   |\n|-------------|---------|---------|\n| Zahnrad     |    4711 | XL      |\n| Lagerbuchse |    8152 | M       |",
+   "images": [],
+   "dimensions": {
+    "dpi": 72,
+    "width": 595,
+    "height": 842
+   },
+   "tables": [
+    {
+     "id": "tbl-0",
+     "markdown": "| Artikel | Menge | Größe |\n| --- | --- | --- |\n| Zahnrad | 4711 | XL |\n| Lagerbuchse | 8152 | M |",
+     "rows": [
+      [
+       "Artikel",
+       "Menge",
+       "Größe"
+      ],
+      [
+       "Zahnrad",
+       "4711",
+       "XL"
+      ],
+      [
+       "Lagerbuchse",
+       "8152",
+       "M"
+      ]
+     ]
+    }
+   ],
+   "blocks": [
+    {
+     "type": "table",
+     "text": "| Artikel | Menge | Größe |\n| --- | --- | --- |\n| Zahnrad | 4711 | XL |\n| Lagerbuchse | 8152 | M |",
+     "bbox": {
+      "l": 50.03,
+      "t": 50.45,
+      "r": 544.33,
+      "b": 193.32
+     }
+    }
+   ]
+  }
+ ],
+ "usage_info": {
+  "pages_processed": 2,
+  "doc_size_bytes": 460191
+ }
+}
