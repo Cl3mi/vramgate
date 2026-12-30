@@ -157,12 +157,13 @@ func (a Adapter) document(raw json.RawMessage) (string, []byte, error) {
 	if !ok || !strings.HasPrefix(meta, "data:") {
 		return "", nil, errors.New("the document must be an inline data: URI (data:application/pdf;base64,…); URLs are not fetched")
 	}
-	typ, enc, _ := strings.Cut(strings.TrimPrefix(meta, "data:"), ";")
-	typ = strings.ToLower(typ)
+	// data:<type>[;<parameter>=<value>…];base64 (RFC 2397)
+	params := strings.Split(strings.TrimPrefix(meta, "data:"), ";")
+	typ := strings.ToLower(strings.TrimSpace(params[0]))
 	if _, ok := types[typ]; !ok {
 		return "", nil, fmt.Errorf("document type %q is not a PDF or an image (png, jpeg, tiff, bmp, webp)", typ)
 	}
-	if enc != "base64" {
+	if len(params) < 2 || params[len(params)-1] != "base64" {
 		return "", nil, errors.New("the document's data: URI must be base64 encoded")
 	}
 	if n := int64(base64.StdEncoding.DecodedLen(len(payload))); n > a.maxBytes()+2 {

@@ -119,6 +119,19 @@ func TestRewriteImage(t *testing.T) {
 	}
 }
 
+// TestRewriteDataURIParameters: RFC 2397 allows parameters before
+// ";base64", and the media type is case-insensitive.
+func TestRewriteDataURIParameters(t *testing.T) {
+	uri := "data:Application/PDF;name=report.pdf;base64," + base64.StdEncoding.EncodeToString(pdf)
+	up, err := rewrite(t, Adapter{}, ocrBody(t, map[string]any{"document": map[string]any{"type": "document_url", "document_url": uri}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, name, typ, file := parts(t, up); name != "document.pdf" || typ != "application/pdf" || !bytes.Equal(file, pdf) {
+		t.Errorf("file %q %q %q", name, typ, file)
+	}
+}
+
 func TestRewritePages(t *testing.T) {
 	up, err := rewrite(t, Adapter{}, ocrBody(t, map[string]any{"pages": []int{1, 2, 3}}))
 	if err != nil {
