@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
+	"github.com/Cl3mi/vramgate/internal/adapter/docling"
 	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/adapter/tei"
 	"github.com/Cl3mi/vramgate/internal/adapter/vllm"
@@ -171,6 +172,7 @@ func (fakeAdapter) Ready(ctx context.Context, hc *http.Client, endpoint string) 
 // real ones, through the real adapters' sleep, wake and rewrite code.
 var fakeAdapters = adapter.Registry{
 	"fake": fakeAdapter{}, "fake-vllm": vllmFake{}, "fake-tei": teiFake{}, "fake-speaches": speachesFake{},
+	"fake-docling": doclingFake{},
 }
 
 // vllmFake sleeps, wakes and names its model like vLLM: the fake serves
@@ -220,4 +222,12 @@ type speachesFake struct{ fakeAdapter }
 
 func (speachesFake) Rewrite(route string, m catalog.Model, r *http.Request, body []byte) (adapter.Upstream, error) {
 	return speaches.Adapter{}.Rewrite(route, m, r, body)
+}
+
+// doclingFake turns OCR requests into conversions and back like docling's
+// adapter; the fake serves docling-serve's /v1/convert/file.
+type doclingFake struct{ fakeAdapter }
+
+func (doclingFake) Rewrite(route string, m catalog.Model, r *http.Request, body []byte) (adapter.Upstream, error) {
+	return docling.Adapter{MaxBytes: 1 << 20}.Rewrite(route, m, r, body)
 }

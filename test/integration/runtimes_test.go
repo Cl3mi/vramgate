@@ -3,11 +3,13 @@ package integration
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -212,5 +214,51 @@ func TestVLLMServesRequestsByAlias(t *testing.T) {
 		if code := s.postJSON("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[]}`, name), &got); code != http.StatusOK || got.Model != "a" {
 			t.Fatalf("chat %s: %d %+v", name, code, got)
 		}
+	}
+}
+
+// TestDocumentOCR: a document reaches the fake Docling through the real
+// adapter and comes back as pages; a URL never loads the model; Docling's
+// reasonless 500 becomes a 422.
+func TestDocumentOCR(t *testing.T) {
+	failing := fakeModel("broken", catalog.ModalityDocument, "fake-docling")
+	failing.Args = append(slices.Clone(defaultArgs), "FAKE_DOCLING_FAIL=pages")
+	s := newStackWith(t, 4096, []catalog.Model{fakeModel("doc", catalog.ModalityDocument, "fake-docling"), failing})
+	pdf := "data:application/pdf;base64," + base64.StdEncoding.EncodeToString([]byte("%PDF-1.4 fake"))
+
+	var url apiError
+	code := s.postJSON("/v1/ocr", `{"model":"doc","document":{"type":"document_url","document_url":"http://169.254.169.254/"}}`, &url)
+	if code != http.StatusBadRequest || url.Error.Code != "invalid_request" {
+		t.Fatalf("URL document: %d %+v", code, url.Error)
+	}
+	if n := s.be.startCount(); n != 0 {
+		t.Fatalf("started %d runtimes for a refused request", n)
+	}
+
+	var got struct {
+		Model string `json:"model"`
+		Pages []struct {
+			Index    int    `json:"index"`
+			Markdown string `json:"markdown"`
+			Tables   []struct {
+				Rows [][]string `json:"rows"`
+			} `json:"tables"`
+		} `json:"pages"`
+		UsageInfo struct {
+			PagesProcessed int `json:"pages_processed"`
+		} `json:"usage_info"`
+	}
+	code = s.postJSON("/v1/ocr", `{"model":"doc","document":{"type":"document_url","document_url":"`+pdf+`"}}`, &got)
+	if code != http.StatusOK || got.Model != "doc" || len(got.Pages) != 2 || got.UsageInfo.PagesProcessed != 2 {
+		t.Fatalf("OCR: %d %+v", code, got)
+	}
+	if got.Pages[0].Markdown != "fake page 1" || len(got.Pages[1].Tables) != 1 || got.Pages[1].Tables[0].Rows[1][1] != "42" {
+		t.Fatalf("pages %+v", got.Pages)
+	}
+
+	var bad apiError
+	code = s.postJSON("/v1/ocr", `{"model":"broken","document":{"type":"document_url","document_url":"`+pdf+`"}}`, &bad)
+	if code != http.StatusUnprocessableEntity || bad.Error.Code != "document_unprocessable" {
+		t.Fatalf("Docling 500: %d %+v", code, bad.Error)
 	}
 }

@@ -2,7 +2,8 @@
 // server, for tests without a GPU. It reports healthy after a configurable
 // load delay, answers chat completions (optionally streamed, with a tool call
 // when the request offers tools), completions, embeddings,
-// TEI's /rerank and multipart transcriptions, sleeps and wakes like vLLM in
+// TEI's /rerank, multipart transcriptions and docling-serve's
+// /v1/convert/file, sleeps and wakes like vLLM in
 // sleep mode, and can be told never to become ready.
 package fakeruntime
 
@@ -30,11 +31,15 @@ type Config struct {
 	// ServedName, if set, is the only model name chat completions accept;
 	// any other gets 404, as from vLLM's --served-model-name.
 	ServedName string
+	// DoclingFail makes /v1/convert/file fail like docling-serve: "pages"
+	// with its reasonless 500 (too many pages, a damaged document),
+	// "partial" with a partial success.
+	DoclingFail string
 }
 
 // ParseEnv reads FAKE_LOAD_DELAY, FAKE_TOKEN_DELAY, FAKE_WAKE_DELAY (Go
-// durations), FAKE_FAIL_READY (1/true), FAKE_VRAM_MIB and FAKE_SERVED_NAME
-// from KEY=VALUE pairs.
+// durations), FAKE_FAIL_READY (1/true), FAKE_VRAM_MIB, FAKE_SERVED_NAME and
+// FAKE_DOCLING_FAIL from KEY=VALUE pairs.
 func ParseEnv(env []string) (Config, error) {
 	var c Config
 	for _, kv := range env {
@@ -53,6 +58,8 @@ func ParseEnv(env []string) (Config, error) {
 			c.WakeDelay, err = time.ParseDuration(v)
 		case "FAKE_SERVED_NAME":
 			c.ServedName = v
+		case "FAKE_DOCLING_FAIL":
+			c.DoclingFail = v
 		}
 		if err != nil {
 			return Config{}, fmt.Errorf("fakeruntime: %s: %w", k, err)
@@ -183,6 +190,7 @@ func New(c Config) http.Handler {
 	}))
 	mux.HandleFunc("POST /rerank", awake(rerank))
 	mux.HandleFunc("POST /v1/audio/transcriptions", awake(transcribe))
+	mux.HandleFunc("POST /v1/convert/file", awake(func(w http.ResponseWriter, r *http.Request) { convertFile(w, r, c) }))
 	return mux
 }
 
