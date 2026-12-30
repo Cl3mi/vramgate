@@ -11,9 +11,9 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Cl3mi/vramgate/badge)](https://scorecard.dev/viewer/?uri=github.com/Cl3mi/vramgate)
 [![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Milestone](https://img.shields.io/badge/milestone-M6%20of%206-green)](#roadmap)
+[![Milestone](https://img.shields.io/badge/milestones-6%20of%2011%20done-green)](docs/ROADMAP.md)
 
-[Why](#why-vramgate) · [Prior art](#prior-art) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Deployment](#deployment) · [Operations](#operating-the-gateway) · [Observability](#observability) · [Security](#security-model) · [Testing](#testing) · [Documentation](#documentation) · [Roadmap](#roadmap)
+[Why](#why-vramgate) · [Prior art](#prior-art) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Deployment](#deployment) · [Operations](#operating-the-gateway) · [Observability](#observability) · [Security](#security-model) · [Testing](#testing) · [Documentation](#documentation) · [Roadmap](docs/ROADMAP.md)
 
 </div>
 
@@ -568,18 +568,6 @@ make e2e-prod-gpu-dryrun # the same script with fake vLLM runtimes, on any NVIDI
 - A failed sleep does not open the circuit breaker (the model still serves): the model is unloaded instead, and for the next 5 minutes eviction unloads it rather than trying to put it to sleep again. `models standby` still tries.
 - vLLM catalog `args` can't override vramgate's flags. Abbreviations of reserved flags are rejected, but unknown `*-url`/`*-endpoint` flags are blocked only by their full names.
 
-## Roadmap
-
-| Milestone | Scope | Status |
-|---|---|:-:|
-| **M1 Hello GPU** | Catalog, verified `models pull`, Docker backend, llama.cpp adapter, proxy, one on-demand model end to end | ✅ |
-| **M2 Scheduler** | VRAM budget, pinned/on-demand, LRU eviction, aliases, swap with rollback, state, adoption, learned VRAM, integration harness | ✅ |
-| **M3 All runtimes** | vLLM (warm standby via sleep mode), TEI embed + rerank, speaches ASR, VL OCR | ✅ |
-| **M4 API product** | LiteLLM virtual keys, budgets, rate limits, Caddy TLS edge, isolated networks | ✅ |
-| **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ✅ |
-| **M6 Production polish** | Metrics, Prometheus, Grafana and alert rules, `doctor`, `models gc`, the runtime container-policy and egress-block tests, signed releases (SBOM, cosign, SLSA), threat model, runbooks, ADRs | ✅ |
-| **After M6** | Catalog prices for LiteLLM budgets, Alertmanager with a webhook receiver and a watchdog, Caddy and LiteLLM following a restarted sidecar, the prod acceptance test (`make e2e-prod-gpu`, dry-run on the dev GPU), a snapshot of the release chain on every change to it, a real Hugging Face pull through the `pull` service in CI | ✅ |
-
 ## Connecting a client application
 
 vramgate can be the OpenAI-compatible endpoint of an application with its own expectations: one base URL and one key, model names of its own (aliases), tool calls for its agents, context sizes on `/v1/model/info`, an embedding model that cannot change under its index (`locked_aliases`), and access limited to the application's server (`VRAMGATE_ALLOWED_CLIENTS`). The [runbook](docs/runbooks/connect-a-client.md) walks through it and lists what vramgate does not provide.
@@ -591,6 +579,7 @@ vramgate can be the OpenAI-compatible endpoint of an application with its own ex
 - [Threat model](docs/THREAT_MODEL.md): assets, trust boundaries, STRIDE per component, residual risks.
 - [Runbooks](docs/runbooks/README.md): deploy, upgrade, add or swap a model, every alert, secret rotation, CA renewal, host reboot, API keys, connecting a client application.
 - [Architecture decision records](docs/adr/README.md).
+- [Roadmap](docs/ROADMAP.md): the milestones done and planned, each with the test that proves it.
 - [`SECURITY.md`](SECURITY.md): reporting a vulnerability, supported versions, verifying a release.
 
 ## License
