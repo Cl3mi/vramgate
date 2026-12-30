@@ -5,6 +5,7 @@ aliases:
   embed: bge-small-en-v1.5
   rerank: ms-marco-minilm-l6-v2
   asr: whisper-small
+  document: docling-1.39
   ocr: qwen2.5-vl-3b-instruct
 # An embedding model behind a search index cannot change silently: another
 # one means re-indexing every document, so embed changes only with the
@@ -95,3 +96,17 @@ models:
     max_input_tokens: 3072
     max_output_tokens: 1024
     load_timeout: 3m
+
+  # Document OCR (/v1/ocr): Docling's layout, table structure and EasyOCR
+  # (German and English) for scanned pages; born-digital PDFs keep their
+  # text. The weights are in the image, pinned by its digest. About 1.7 GB
+  # of VRAM on the GTX 1660 SUPER with one worker; the CUDA 12.8 build runs
+  # on sm_75 to sm_120, so both profiles use the same image.
+  - id: docling-1.39
+    modality: document
+    runtime: docling
+    image: quay.io/docling-project/docling-serve-cu128:v1.39.0@sha256:16085398144b51996062d664a7a2420da80d08d1bcce12b2dac2f5513db8b797
+    vram_estimate_mib: 2560
+    memory_mib: 8192
+    load_timeout: 5m
+    request_timeout: 15m

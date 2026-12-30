@@ -249,7 +249,14 @@ aliases:
   chat: chat-b
   ocr: ocr-a
   asr: whisper
+  document: docling-a
 models:
+  - id: docling-a
+    modality: document
+    runtime: docling
+    image: example.org/docling@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    vram_estimate_mib: 2048
+    price: {per_page: 0.005}
   - id: chat-b
     modality: chat
     runtime: llamacpp
@@ -319,6 +326,9 @@ func TestLiteLLMConfigPrices(t *testing.T) {
 		"rerank-a": {"mode": "rerank", "input_cost_per_query": 0.001},
 		"asr":      {"mode": "audio_transcription", "input_cost_per_second": 0.0001},
 		"whisper":  {"mode": "audio_transcription", "input_cost_per_second": 0.0001},
+		// LiteLLM's /v1/ocr charges model_info.ocr_cost_per_page per page.
+		"document":  {"mode": "ocr", "ocr_cost_per_page": 0.005},
+		"docling-a": {"mode": "ocr", "ocr_cost_per_page": 0.005},
 	}
 	for _, e := range cfg.ModelList {
 		delete(e.ModelInfo, "provider") // TestLiteLLMConfigContext
@@ -382,6 +392,21 @@ models:
     vram_estimate_mib: 512
     max_input_tokens: 8192
 `
+
+// TestLiteLLMConfigDocument: LiteLLM's /v1/ocr forwards only to its OCR
+// providers; mistral/ POSTs {api_base}/ocr with the model name after the
+// prefix, which is what the orchestrator's /v1/ocr takes.
+func TestLiteLLMConfigDocument(t *testing.T) {
+	out, err := renderLiteLLM(t, pricedCatalog, "--api-base", "http://gw:9000/v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"model: mistral/document\n      api_base: http://gw:9000/v1", "model: mistral/docling-a\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
 
 func TestLiteLLMConfigContext(t *testing.T) {
 	out, err := renderLiteLLM(t, contextCatalog)

@@ -15,6 +15,7 @@ aliases:
   embed: bge-m3
   rerank: bge-reranker-v2-m3
   asr: whisper-large-v3
+  document: docling-1.39
 # An embedding model behind a search index cannot change silently: another
 # one means re-indexing every document, so embed changes only with the
 # catalog, never by a swap.
@@ -103,3 +104,17 @@ models:
       revision: edaa852ec7e145841d8ffdb056a99866b5f0a478
       include: [README.md, config.json, preprocessor_config.json, tokenizer.json, vocabulary.json, model.bin]
     vram_estimate_mib: 5120
+
+  # Document OCR (/v1/ocr): Docling's layout, table structure and EasyOCR
+  # (German and English) for scanned pages; born-digital PDFs keep their
+  # text. The weights are in the image, pinned by its digest. About 1.7 GB
+  # of VRAM on the GTX 1660 SUPER with one worker; the CUDA 12.8 build runs
+  # on sm_75 to sm_120, so both profiles use the same image.
+  - id: docling-1.39
+    modality: document
+    runtime: docling
+    image: quay.io/docling-project/docling-serve-cu128:v1.39.0@sha256:16085398144b51996062d664a7a2420da80d08d1bcce12b2dac2f5513db8b797
+    vram_estimate_mib: 3072
+    memory_mib: 16384
+    load_timeout: 5m
+    request_timeout: 15m

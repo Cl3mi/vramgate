@@ -25,6 +25,17 @@ model_list:
       region: on-premise
       max_input_tokens: 3072
       max_output_tokens: 1024
+  - model_name: document
+    litellm_params:
+      model: mistral/document
+      api_base: http://127.0.0.1:18090/v1
+      api_key: none
+      timeout: 1265
+      stream_timeout: 1265
+    model_info:
+      mode: ocr
+      provider: docling
+      region: on-premise
   - model_name: embed
     litellm_params:
       model: openai/embed
@@ -136,6 +147,17 @@ model_list:
       region: on-premise
       max_input_tokens: 3072
       max_output_tokens: 1024
+  - model_name: docling-1.39
+    litellm_params:
+      model: mistral/docling-1.39
+      api_base: http://127.0.0.1:18090/v1
+      api_key: none
+      timeout: 1265
+      stream_timeout: 1265
+    model_info:
+      mode: ocr
+      provider: docling
+      region: on-premise
 litellm_settings:
   num_retries: 0
   request_timeout: 3600

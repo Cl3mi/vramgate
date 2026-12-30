@@ -28,13 +28,15 @@ const timeoutSlack = 5 * time.Second
 // unchanged to the orchestrator, and to LiteLLM's model_info.mode. LiteLLM
 // strips the provider prefix, so the orchestrator receives the alias or id.
 // hosted_vllm calls POST {api_base}/rerank with the Cohere body; cohere/
-// would call /v2/rerank.
+// would call /v2/rerank. LiteLLM's /v1/ocr forwards only to OCR providers;
+// mistral/ calls POST {api_base}/ocr with Mistral's OCR body.
 var litellmRoutes = map[catalog.Modality]struct{ provider, mode string }{
-	catalog.ModalityChat:   {"openai", "chat"},
-	catalog.ModalityOCR:    {"openai", "chat"},
-	catalog.ModalityEmbed:  {"openai", "embedding"},
-	catalog.ModalityASR:    {"openai", "audio_transcription"},
-	catalog.ModalityRerank: {"hosted_vllm", "rerank"},
+	catalog.ModalityChat:     {"openai", "chat"},
+	catalog.ModalityOCR:      {"openai", "chat"},
+	catalog.ModalityEmbed:    {"openai", "embedding"},
+	catalog.ModalityASR:      {"openai", "audio_transcription"},
+	catalog.ModalityRerank:   {"hosted_vllm", "rerank"},
+	catalog.ModalityDocument: {"mistral", "ocr"},
 }
 
 // litellmConfig is LiteLLM's config.yaml. Field order is the output order.
@@ -65,6 +67,7 @@ type modelInfo struct {
 	OutputCostPerToken decimal `yaml:"output_cost_per_token,omitempty"`
 	InputCostPerQuery  decimal `yaml:"input_cost_per_query,omitempty"`
 	InputCostPerSecond decimal `yaml:"input_cost_per_second,omitempty"`
+	OCRCostPerPage     decimal `yaml:"ocr_cost_per_page,omitempty"`
 }
 
 // decimal is a float rendered without an exponent: LiteLLM reads its
@@ -86,6 +89,7 @@ func litellmPrices(mode string, p catalog.Price) modelInfo {
 		OutputCostPerToken: decimal(p.OutputPerMTok / 1e6),
 		InputCostPerQuery:  decimal(p.PerQuery),
 		InputCostPerSecond: decimal(p.PerAudioSecond),
+		OCRCostPerPage:     decimal(p.PerPage),
 	}
 }
 
@@ -105,6 +109,7 @@ func maxPrice(a, b catalog.Price) catalog.Price {
 	return catalog.Price{
 		InputPerMTok: max(a.InputPerMTok, b.InputPerMTok), OutputPerMTok: max(a.OutputPerMTok, b.OutputPerMTok),
 		PerQuery: max(a.PerQuery, b.PerQuery), PerAudioSecond: max(a.PerAudioSecond, b.PerAudioSecond),
+		PerPage: max(a.PerPage, b.PerPage),
 	}
 }
 
