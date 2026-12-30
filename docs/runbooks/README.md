@@ -5,7 +5,7 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | Runbook | Trigger |
 |---|---|
 | [Deploy from scratch](deploy-from-scratch.md) | a new GPU host |
-| [Upgrade](upgrade.md) | a new vramgate version, or a stack from M4, M5 or M6 |
+| [Upgrade](upgrade.md) | a new vramgate version, or a stack from M4, M5, M6 or before tracing (M7) |
 | [Add a model](add-a-model.md) | a model the catalog does not have yet |
 | [Swap a model](swap-a-model.md) | an alias should serve another model |
 | [Model failed, breaker open](model-failed.md) | `VramgateModelFailed`; `503 model_unavailable`; `failed` in `models status` |
@@ -19,6 +19,8 @@ Procedures for operating the Docker Compose deployment ([`deploy/compose`](../..
 | [Create and revoke API keys](api-keys.md) | a new team or app; a leaked or unused key |
 | [Cut a release](release.md) | a version to publish (binaries, image, signatures, provenance) |
 | [Connect a client application](connect-a-client.md) | an application should use this gateway as its OpenAI-compatible endpoint |
+| [Back up and restore](backup.md) | a new deployment (set up the daily backup); a lost or damaged database or state file |
+| [Slow or failed request](slow-request.md) | a user reports a slow or failed request; `vramgate_queue_wait_seconds` or time to first token high |
 | [Alerting](alerting.md) | `VramgateNotificationsFailing`, `VramgateAlertmanagerDown`; a missed notification; a receiver to set up; a silence |
 
 ## Conventions

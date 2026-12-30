@@ -21,12 +21,12 @@ The milestones are ordered, not dated.
 | **M5 mTLS** | Internal CA, self-rotating certificates, sidecar, rotation under load | ✅ |
 | **M6 Production polish** | Metrics, Prometheus, Grafana and alert rules, `doctor`, `models gc`, the runtime container-policy and egress-block tests, signed releases (SBOM, cosign, SLSA), threat model, runbooks, ADRs | ✅ |
 | **After M6** | Catalog prices for LiteLLM budgets, Alertmanager with a webhook receiver and a watchdog, Caddy and LiteLLM following a restarted sidecar, the prod acceptance test (`make e2e-prod-gpu`, dry-run on the dev GPU), a snapshot of the release chain on every change to it, a real Hugging Face pull through the `pull` service in CI | ✅ |
+| [**M7 Tracing**](#m7-tracing) | One OpenTelemetry trace per request, from queue wait through load or wake to the first byte, in Tempo behind mTLS; metrics for the phase on arrival, queue wait, exit reasons and error causes; 400 days of Prometheus | ✅ |
 
 ## Planned
 
 | Milestone | Scope | Status |
 |---|---|:-:|
-| [**M7 Tracing**](#m7-tracing) | One OpenTelemetry trace per request, from queue wait through load or wake to the first byte | ⏳ |
 | [**M8 Prod hardware and v0.1.0**](#m8-prod-hardware-and-v010) | The prod profile verified on a ~96 GB GPU; the first signed release | ⬜ |
 | [**M9 Document OCR**](#m9-document-ocr) | A `/v1/ocr` endpoint for whole documents | ⬜ |
 | [**M10 Hardware profiles**](#m10-hardware-profiles) | GPU detection and `vramgate catalog check`: a catalog that cannot work on this host fails before deploy | ⬜ |

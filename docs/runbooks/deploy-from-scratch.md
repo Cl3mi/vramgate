@@ -16,12 +16,12 @@ Before the setup, `clock` (without `--online`), `ca`, `certificates` and `gatewa
 
 ## Fix: set up the stack
 
-**1. Accounts and directories.** Two system accounts without a login; the uids of Caddy, LiteLLM, the socket proxy and Alertmanager (64180-64183 by default) reserved with accounts of their own, or left free (`getent passwd 64180 64181 64182 64183` prints nothing); the operator joins the `vramgate` group (log in again afterwards). Prometheus' storage lies outside the data directory.
+**1. Accounts and directories.** Two system accounts without a login; the uids of Caddy, LiteLLM, the socket proxy, Alertmanager and Tempo (64180-64184 by default) reserved with accounts of their own, or left free (`getent passwd 64180 64181 64182 64183 64184` prints nothing); the operator joins the `vramgate` group (log in again afterwards). Prometheus' storage lies outside the data directory.
 
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin vramgate-ca
-for a in caddy:64180 litellm:64181 docker-proxy:64182 alertmanager:64183; do
+for a in caddy:64180 litellm:64181 docker-proxy:64182 alertmanager:64183 tempo:64184; do
   sudo groupadd --system --gid "${a#*:}" "vramgate-${a%%:*}"
   sudo useradd --system --uid "${a#*:}" --gid "${a#*:}" --no-create-home --shell /usr/sbin/nologin "vramgate-${a%%:*}"
 done
@@ -30,7 +30,7 @@ sudo install -d -o vramgate -g vramgate -m 0755 /srv/vramgate /srv/vramgate/mode
 sudo install -d -o vramgate-ca -g vramgate -m 0750 /srv/vramgate/pki
 sudo install -d -o vramgate-ca -g vramgate-ca -m 0700 /srv/vramgate-ca-root
 sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs /srv/vramgate/certs/caddy /srv/vramgate/certs/litellm \
-  /srv/vramgate/certs/prometheus /srv/vramgate-prometheus
+  /srv/vramgate/certs/prometheus /srv/vramgate/certs/tempo /srv/vramgate-prometheus
 sudo install -d -o vramgate -g vramgate -m 0750 /run/vramgate
 echo "d /run/vramgate 0750 vramgate vramgate -" | sudo tee /etc/tmpfiles.d/vramgate.conf
 ```
@@ -45,7 +45,8 @@ cp .env.example .env
 # Set VRAMGATE_DATA, VRAMGATE_CA_ROOT, VRAMGATE_PROMETHEUS_DATA (/srv/vramgate-prometheus),
 # VRAMGATE_UID/GID (id -u vramgate; id -g vramgate), VRAMGATE_CA_UID/GID (id -u vramgate-ca; id -g vramgate-ca),
 # DOCKER_GID (stat -c %g /var/run/docker.sock), VRAMGATE_CATALOG and LITELLM_CONFIG (the prod pair by default);
-# VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID, VRAMGATE_ALERTMANAGER_UID/GID only if 64180-64183 are taken.
+# VRAMGATE_CADDY_UID/GID, VRAMGATE_LITELLM_UID/GID, VRAMGATE_DOCKER_PROXY_UID/GID, VRAMGATE_ALERTMANAGER_UID/GID,
+# VRAMGATE_TEMPO_UID/GID only if 64180-64184 are taken.
 ./init-secrets.sh
 install -d -m 0700 tls
 install -m 0644 /path/to/fullchain.pem tls/cert.pem

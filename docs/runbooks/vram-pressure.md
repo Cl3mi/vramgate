@@ -18,7 +18,7 @@ In `models status`:
 - Per model, `MODE` (`pinned` models are never evicted), `PHASE`, `RESERVED`, `NEED` (what a load reserves) and `LEARNED`. A `LEARNED` well below the estimate means the estimate is generous; a `LEARNED` above it means the model uses more than the catalog says.
 - `IN-FLIGHT` and `QUEUED`: a model with requests is never evicted.
 
-In `nvidia-smi`, processes that are not vramgate's runtimes use VRAM that the budget does not know about. With metrics, `vramgate_vram_bytes{kind="used"}` against `kind="reserved"` per model shows the same as `LEARNED` against `RESERVED`, and a growing `vramgate_model_load_seconds_count` shows churn.
+In `nvidia-smi`, processes that are not vramgate's runtimes use VRAM that the budget does not know about. With metrics, `vramgate_vram_bytes{kind="used"}` against `kind="reserved"` per model shows the same as `LEARNED` against `RESERVED`, and a growing `vramgate_model_load_seconds_count` shows churn. `vramgate_evictions_total` says who evicts whom (`model` was pushed out for `by`): two models that appear as each other's `by` keep evicting each other. Their traces show it per request ([slow or failed request](slow-request.md)).
 
 ## Fix
 

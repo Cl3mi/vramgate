@@ -1,21 +1,21 @@
 # vramgate threat model
 
-- **Date:** 2026-12-28
-- **Covers:** the Docker Compose deployment in [`deploy/compose`](../deploy/compose/README.md) as built at M6: the stack of M5 (mTLS, the CA, the sidecars), and M6's metrics, Prometheus, Grafana, alert rules, `vramgate doctor`, `models gc`, the services' own uids and the runtime policy and egress tests.
+- **Date:** 2026-12-28, updated 2026-12-30 for M7 (tracing: Tempo and its sidecar)
+- **Covers:** the Docker Compose deployment in [`deploy/compose`](../deploy/compose/README.md) as built at M7: the stack of M5 (mTLS, the CA, the sidecars), M6's metrics, Prometheus, Grafana, alert rules, `vramgate doctor`, `models gc`, the services' own uids and the runtime policy and egress tests, Alertmanager, and M7's traces in Tempo.
 - **Related:** the design ([§3.2 networks](design/2026-12-17-vramgate-design.md#32-networks), [§6 security](design/2026-12-17-vramgate-design.md#6-security), [§7 supply chain](design/2026-12-17-vramgate-design.md#7-supply-chain)), the [ADRs](adr/README.md), the deploy README's [residual risks](../deploy/compose/README.md#residual-risks), [`SECURITY.md`](../SECURITY.md) and the [runbooks](runbooks/README.md).
 
 This document says what vramgate protects, from whom, where the trust boundaries are, which control enforces each mitigation, and which risks remain. Each control names the file, flag or test that enforces it, so a reviewer can check it and a change that weakens it fails a test.
 
 ## 1. Scope and assumptions
 
-In scope: the Compose stack on one GPU host (Caddy, LiteLLM, Postgres, the orchestrator, two sidecars, the socket proxy, the runtimes, Prometheus, Grafana, the one-shot `pull` and `ca` tools) and the host CLI on its admin socket.
+In scope: the Compose stack on one GPU host (Caddy, LiteLLM, Postgres, the orchestrator, three sidecars, the socket proxy, the runtimes, Prometheus, Grafana, Alertmanager, Tempo, the one-shot `pull` and `ca` tools) and the host CLI on its admin socket.
 
 The model assumes:
 
 - **The host is trusted.** Root, members of the `docker` group and anyone who can write the data directory, the catalog or `deploy/compose/` control vramgate completely. Docker group membership is root on the host.
 - **The operator is trusted.** Members of the `vramgate` group may use the admin socket and read `pki/`. Whoever owns `deploy/compose/secrets/` holds every secret of the stack.
 - **The host runs Docker Engine 28 or later with CDI**, as the deploy README requires. On older engines, LAN hosts that route to a bridge subnet can reach published ports directly.
-- **Two dedicated system accounts** run the stack: `vramgate` (orchestrator, sidecars, Prometheus, `pull`) and `vramgate-ca` (the `ca` tool). Neither is a personal login. Caddy, LiteLLM, the socket proxy and Alertmanager run as uids of their own (64180-64183 by default) that no host account or daemon uses.
+- **Two dedicated system accounts** run the stack: `vramgate` (orchestrator, sidecars, Prometheus, `pull`) and `vramgate-ca` (the `ca` tool). Neither is a personal login. Caddy, LiteLLM, the socket proxy, Alertmanager and Tempo run as uids of their own (64180-64184 by default) that no host account or daemon uses.
 - **The Hugging Face Hub and the image registries are trusted for what they publish under a pin**: a commit SHA for weights, a digest for images. vramgate checks that it got what the pin names, not that the pinned content is benign.
 - **Clients reach only the published HTTPS port.** The admin listener (`127.0.0.1:4001`) and Grafana's listener (`127.0.0.1:13000`) are on the host's loopback.
 - **The root CA key and its passphrase are off the machine** except while the intermediate is renewed (yearly).
@@ -34,6 +34,7 @@ The model assumes:
 | Intermediate CA key and `ca_passphrase` | `pki/intermediate.key` (encrypted, `0640`, group `vramgate`); `secrets/ca_passphrase`; decrypted in the orchestrator's memory | the orchestrator; key file: the `vramgate` group; passphrase: the secrets' owner | any identity can be minted until the intermediate is renewed |
 | Leaf keys | `certs/<service>/current/key.pem` (`0600`, dirs `0700`, owner `vramgate`); the orchestrator's own leaf only in memory | the `vramgate` uid | impersonation of that service for at most 7 days |
 | Edge TLS key | `tls/key.pem` | the operator; Caddy | impersonation of the gateway to clients |
+| Traces | Tempo's tmpfs (`/var/tempo`, 512 MiB, 24 hours), Tempo's memory; the orchestrator's export queue (at most 4096 spans) | Tempo's own uid (`VRAMGATE_TEMPO_UID`, 64184); Grafana's users through the Tempo data source; anything on the `tracing` network (Tempo, its sidecar, Grafana) | who used which model when, per request: route, status, catalog model id, phase on arrival, timings, error codes. No prompts, responses, header values or keys: span attributes come from a fixed allowlist |
 | Alert receiver URL | `secrets/alertmanager_webhook_url` (a token in it, perhaps); Alertmanager's memory | the secrets' owner; Alertmanager's own uid (`VRAMGATE_ALERTMANAGER_UID`, 64183) | forged or suppressed notifications at the receiver |
 | Admin socket | `/run/vramgate/admin.sock` (`0660`, run dir `0750`, group `vramgate`) | the `vramgate` group | control of the models: load, unload, swap, disable |
 | State | `state.json` (modes, aliases, learned VRAM) | the `vramgate` uid | wrong aliases or reservations after a restart |
@@ -122,13 +123,14 @@ Thick arrows are mutual TLS, dotted ones file access.
 | Network | Internal | Members | Boundary |
 |---|:-:|---|---|
 | `edge` | no | caddy-sidecar at `VRAMGATE_EDGE_IP`, with Caddy in its namespace | the internet side. Only the published ports reach it: `${VRAMGATE_HTTPS_PORT:-443}`, `127.0.0.1:4001` and `127.0.0.1:13000`. It does not masquerade and Caddy's namespace has no DNS server for public names, so nothing in it connects out (section 6, item 17) |
-| `control` | yes | caddy-sidecar, litellm-sidecar (as `litellm`), Postgres, the orchestrator, Prometheus | between components. Caddy binds only the edge address, LiteLLM only its loopback, so control members reach LiteLLM only through its sidecar's mTLS port |
+| `control` | yes | caddy-sidecar, litellm-sidecar (as `litellm`), tempo-sidecar (as `traces`), Postgres, the orchestrator, Prometheus | between components. Caddy binds only the edge address, LiteLLM only its loopback, so control members reach LiteLLM only through its sidecar's mTLS port |
 | `runtime` | yes | the orchestrator, every runtime container | the runtimes. No member reaches the internet |
 | `docker-api` | yes | the orchestrator, docker-proxy | the Docker API, filtered by the proxy |
 | `grafana` | yes | Grafana, Prometheus, caddy-sidecar (Caddy's `:13000` site) | Grafana's login and its queries to Prometheus; the control network does not reach Grafana |
 | `egress` | no | `pull` | a container path to the internet. `pull` mounts only the model store |
 | `alerting` | yes | Prometheus, Alertmanager | the alerts. Alertmanager reaches no other component |
 | `alert-egress` | no | Alertmanager | the other container path to the internet, to the receiver of the notifications |
+| `tracing` | yes | Tempo, tempo-sidecar, Grafana | the traces. The control network reaches Tempo only through its sidecar's mTLS port |
 | none | — | the `ca` tool | `network_mode: none` |
 
 `TestNetworks` in [`deploy/compose/compose_test.go`](../deploy/compose/compose_test.go) pins the names, the `internal` flags and every service's networks.
@@ -144,6 +146,9 @@ Thick arrows are mutual TLS, dotted ones file access.
 | litellm-sidecar ⇄ LiteLLM | namespace loopback `127.0.0.1:4000`, `127.0.0.1:18090` | plain | shared namespace |
 | litellm-sidecar → orchestrator `:8090` | `control` | mutual TLS 1.3 | server: `/v1/*` only for `litellm`; client expects `vramgate` |
 | Prometheus → orchestrator `:8090/metrics` | `control` | mutual TLS 1.3 | server: `/metrics` only for `prometheus`; client expects `vramgate` (`server_name`) |
+| orchestrator → tempo-sidecar `:4318` (`traces`) | `control` | mutual TLS 1.3 | server allows `vramgate`; client expects `tempo` (`--otlp-identity`) |
+| tempo-sidecar → Tempo `:4318` | `tracing` | plain HTTP (OTLP/JSON) | none; only the sidecar sends |
+| Grafana → Tempo `:3200` | `tracing` | plain HTTP | none (Tempo's API has no authentication; only Grafana and the sidecar share the network) |
 | LiteLLM → Postgres `:5432` | `control` | plain TCP | password |
 | Grafana → Prometheus `:9090` | `grafana` | plain HTTP | none (Prometheus' API has no authentication; it is on `control` too) |
 | Prometheus → Alertmanager `:9093` | `alerting` | plain HTTP | none (Alertmanager's API has no authentication; only Prometheus shares the network) |
@@ -256,7 +261,7 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | T | Rules, targets or settings changed at run time | Configuration and rules from git, mounted read-only; no lifecycle, admin, remote-write or OTLP API (the command is pinned whole) | `wantCommands`, `wantVolumes` and their mutations (`TestMTLSWiringRejects`); `TestPrometheusConfig`, `TestPrometheusConfigRejects`; `promtool check rules` and `test rules` (`make prometheus-check`); run.sh "metrics: the alert rules are loaded and evaluated; no lifecycle or admin API" |
 | R | — | — | — |
 | I | Metrics read by others | Plain HTTP API on `control` (for the scrape) and `grafana` without authentication: metrics (model ids, counts, latencies, VRAM, certificate expiry; no prompts), `/debug/pprof`, `/api/v1/status/*` | residual (section 6, item 5) |
-| D | TSDB fills; expensive queries | Retention in `prometheus.yml` (30 days or 10 GB); pids and 1 GB memory limits (an OOM kill restarts it) | `TestPrometheusConfig`; `TestServicePolicy`; expensive queries from control members: residual (section 6, item 5) |
+| D | TSDB fills; expensive queries | Retention in `prometheus.yml` (400 days or 10 GB); pids and 1 GB memory limits (an OOM kill restarts it) | `TestPrometheusConfig`; `TestServicePolicy`; expensive queries from control members: residual (section 6, item 5) |
 | E | — | Runs as the orchestrator's uid (design §6.2: it reads its key, `0600`, as the owner), read-only, no internet; its storage outside the data directory | `TestMTLSWiring`; `check-ca-settings.sh` (storage apart); run.sh "egress: nothing but pull and Alertmanager reaches the internet …" |
 
 ### Grafana
@@ -280,6 +285,18 @@ Every long-running service runs as a non-root user with a read-only root filesys
 | I | Alert contents or the webhook URL sent elsewhere | Alerts hold labels and annotations (model ids, services, instances), no prompts or keys; the URL is a secret file of its own account (`VRAMGATE_ALERTMANAGER_UID`) | `wantSecrets`, `serviceUsers`, `check-ca-settings.sh`; a compromised Alertmanager with internet access: residual (section 6, item 12) |
 | D | Notifications lost | `VramgateAlertmanagerDown`, `VramgateNotificationsFailing`; `VramgateWatchdog` for a dead man's switch outside the host; silences and the notification log are lost on restart (tmpfs) | `rules_test.yml`; run.sh "alerting: …" |
 | E | — | Its own uid and gid (not the image's `nobody`), read-only root, no capabilities, pids and memory limits, no cluster listener | `serviceUsers`; `TestServicePolicy`; `wantCommands` (`--cluster.listen-address=`) |
+
+### Tempo and its sidecar
+
+| | Threat | Mitigation | Enforced by |
+|---|---|---|---|
+| S | Forged spans | Only the orchestrator's identity passes `tempo-sidecar` (`--server=…:vramgate`); Tempo itself is on `tracing` only, not on `control` | `wantWiring` (`tempo-sidecar` routes) and its mutations; `TestNetworks`; run.sh "tracing: Tempo is reachable only through its sidecar, which admits the orchestrator only" (no certificate and litellm's are refused; `tempo:4318` unreachable from control) |
+| T | Configuration changed at run time | `tempo/tempo.yaml` from git, mounted read-only; the command pinned whole | `wantVolumes`, `wantCommands` |
+| R | — | Not an audit record: traces are kept 24 hours and lost on a restart | ADR 0009 |
+| I | A prompt, response or key in a trace | Span attributes from an allowlist in `internal/trace` (a key outside it panics in tests); the requested model name recorded only once the catalog resolved it; the runtime's error text never recorded, only its status | `TestNoRequestValuesInSpans`, `TestUnknownKeyPanicsWhenStrict`; run.sh "tracing: a chat request's trace in Tempo …" (the run's unique prompt, the response and the keys in none of the stored traces) |
+| I | Traces read by others | On the internal `tracing` network with Grafana and the sidecar only; read through Grafana's login | `TestNetworks`; Tempo's unauthenticated API: residual (section 6, item 19) |
+| D | Tempo slow or down slows requests; its storage fills | Export is asynchronous and bounded (queue 4096, batches of 512, 10 s per POST), spans dropped and counted; a 512 MiB tmpfs, 24 hours of retention, pids and 1 GB memory limits | `TestBatchDropsWhenFull`, `TestShutdownBounded`; run.sh "tracing: requests go on while Tempo is down; …"; `TestServicePolicy` |
+| E | — | Tempo as an account of its own (64184), read-only root, no capabilities; usage reporting off, no gossip listener, gRPC on its loopback; the sidecar as the other sidecars | `serviceUsers`, `check-ca-settings.sh`; `TestServicePolicy`; `tempo/tempo.yaml` |
 
 ### The `ca` tool
 
@@ -326,12 +343,14 @@ These remain by design or for now. Each is also where an attacker would look fir
 17. **Caddy's namespace is not cut off like the internal ones.** The edge network cannot be internal (Docker publishes no ports from internal networks). It does not masquerade (`com.docker.network.bridge.enable_ip_masquerade: "false"`, pinned by `TestNetworks`) and the caddy sidecar's DNS server is its own loopback (`dns: ["127.0.0.1"]`, pinned by `TestServicePolicy`), so a connection out gets no answer and public names do not resolve (run.sh "egress: nothing but pull and Alertmanager reaches the internet …" probes Caddy's namespace like the others). But a packet with the private source address still leaves through the host's uplink: a compromised Caddy, which sees requests in plaintext, could send data one way (to a router that translates any source, or a LAN peer with a route back), and it reaches the host's own addresses. A host firewall rule for `VRAMGATE_EDGE_SUBNET` (drop forwarded traffic from it except replies to published ports) closes that; vramgate does not install one.
 18. **Grafana's login can be locked.** Grafana is on its own network (`grafana`: Grafana, Prometheus, Caddy's namespace), so of the containers only Caddy and Prometheus reach port 3000, and from the host only its loopback listener does. Its brute-force protection locks a user after repeated failed logins, so anyone with a shell on the host can keep `admin` locked out; `grafana cli admin reset-admin-password` inside the container (deploy README, Observability) still works.
 
+19. **Tempo's API is unauthenticated on `tracing`.** Grafana and the Tempo sidecar can query every trace and, through the OTLP receiver, write spans; every Grafana user can read the traces through the data source. They hold request metadata (routes, statuses, catalog model ids, phases, timings, error codes), not content. A compromised orchestrator could put anything into spans it exports, as it could into its logs.
+
 ## 7. Out of scope
 
 - Attackers with root on the host, membership in the `docker` group, write access to the data directory, the catalog or `deploy/compose/`, or a valid admin-socket connection.
 - Physical access, firmware and the host operating system itself.
 - The content and behaviour of models: prompt injection, jailbreaks, harmful output. vramgate verifies weights against their pins, not their safety.
-- Vulnerabilities inside third-party components (LiteLLM, Caddy, PostgreSQL, the socket proxy, the runtimes, Prometheus, Grafana), unless vramgate's configuration makes them exploitable.
+- Vulnerabilities inside third-party components (LiteLLM, Caddy, PostgreSQL, the socket proxy, the runtimes, Prometheus, Grafana, Alertmanager, Tempo), unless vramgate's configuration makes them exploitable.
 - Denial of service by a key holder within the key's limits, and contention for shared VRAM and queues between keys.
 - Side channels between runtimes on the shared GPU.
 - Host mode (`vramgate serve` without the Compose stack, `--mtls off`), where runtimes sit on Docker's default bridge with egress.

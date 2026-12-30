@@ -11,7 +11,7 @@ vramgate packs several models into a fixed VRAM budget and loads them on demand.
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Cl3mi/vramgate/badge)](https://scorecard.dev/viewer/?uri=github.com/Cl3mi/vramgate)
 [![Go](https://img.shields.io/github/go-mod/go-version/Cl3mi/vramgate)](go.mod)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-[![Milestone](https://img.shields.io/badge/milestones-6%20of%2011%20done-green)](docs/ROADMAP.md)
+[![Milestone](https://img.shields.io/badge/milestones-7%20of%2011%20done-green)](docs/ROADMAP.md)
 
 [Why](#why-vramgate) · [Prior art](#prior-art) · [Features](#features) · [Architecture](#architecture) · [Benchmarks](#benchmarks) · [Quickstart](#quickstart) · [Deployment](#deployment) · [Operations](#operating-the-gateway) · [Observability](#observability) · [Security](#security-model) · [Testing](#testing) · [Documentation](#documentation) · [Roadmap](docs/ROADMAP.md)
 
@@ -80,6 +80,7 @@ What it does not do: more than one GPU per gateway, backends other than Docker, 
 | ✅ | **TLS edge and isolated networks** | Caddy terminates TLS and forwards only the eight API routes, with size limits, optionally only from allowed client addresses. Runtimes, LiteLLM and Postgres sit on internal networks without internet access, and the orchestrator reaches Docker only through a socket proxy that allows exactly the calls it makes. |
 | ✅ | **Self-rotating internal mTLS** | Caddy → LiteLLM → orchestrator is mutual TLS with SPIFFE-style identities and a per-hop allow-list. The orchestrator runs its own CA and renews every certificate at two thirds of its 7-day life; sidecars give Caddy and LiteLLM mTLS and pick up new certificates without a restart or a dropped request (tested under load). `vramgate health` warns before anything expires. |
 | ✅ | **Metrics, dashboards and alerts** | `/metrics` for Prometheus only (mTLS, per-path authorization), scraped by the Compose stack's Prometheus with a self-rotating client certificate; a provisioned Grafana dashboard behind a loopback-only listener; alert rules unit-tested with `promtool`, delivered by Alertmanager to a webhook (or any receiver it supports), with a watchdog for a dead man's switch. |
+| ✅ | **Request tracing** | One OpenTelemetry trace per request: queue wait, the image pull, load or wake it waited for, the evictions made for it, and the runtime call up to its first byte. Spans go over mTLS to Grafana Tempo in the Compose stack, carry metadata from a fixed allowlist (never a prompt, response or key), and are dropped rather than slow a request when Tempo is down. |
 | ✅ | **Hardening tested at runtime** | The compose test inspects every running container against the policy and shows that no component but the one-shot model download reaches the internet (TCP and DNS), Caddy's namespace on the edge network included. |
 | ✅ | **Signed releases** | A tag builds static binaries and a multi-arch image with GoReleaser, each with an SBOM, a cosign keyless signature and SLSA build provenance ([verifying a release](SECURITY.md#verifying-a-release)). |
 | ✅ | **Operator documentation** | A [threat model](docs/THREAT_MODEL.md), [runbooks](docs/runbooks/README.md) for every alert and routine task, and [ADRs](docs/adr/README.md) for the decisions that are expensive to reverse. |
@@ -459,7 +460,14 @@ alias chat -> qwen2.5-1.5b-instruct
 | `vramgate_model_state` (1 for the current phase) | `model`, `state` |
 | `vramgate_queue_depth` | `model` |
 | `vramgate_vram_bytes` (totals have `model=""`) | `kind` (`budget`, `reserved`, `used`), `model` |
-| `vramgate_requests_total` | `model`, `code` |
+| `vramgate_requests_total` | `model`, `code`, `reason` (the OpenAI error code vramgate answered, `upstream_error` for a runtime's error status, `""` on success) |
+| `vramgate_admissions_total` (requests that reached the scheduler) | `model`, `phase` (on arrival: `ready`, `idle` for a cold load, `sleeping` for a wake, `loading`, `waking`, …) |
+| `vramgate_queue_wait_seconds` (arrival to admission, loads and wakes included) | `model` |
+| `vramgate_model_exits_total` (unloads and sleeps; crashes are in `vramgate_runtime_restarts_total`) | `model`, `action` (`unload`, `sleep`), `reason` (`evicted`, `disabled`, `swap`, `standby`, `sleep_failed`, `startup`) |
+| `vramgate_evictions_total` | `model` (evicted), `by` (the model whose load or wake needed the room) |
+| `vramgate_model_mode` (1 for the current mode) | `model`, `mode` (`pinned`, `on-demand`, `disabled`) |
+| `vramgate_build_info` (1) | `version`, `goversion` |
+| `vramgate_trace_spans_dropped_total`, `vramgate_trace_export_failures_total` | |
 | `vramgate_request_duration_seconds`, `vramgate_ttft_seconds` (streams) | `model` |
 | `vramgate_model_load_seconds` | `model` |
 | `vramgate_swap_seconds` | `alias` |
@@ -471,11 +479,24 @@ alias chat -> qwen2.5-1.5b-instruct
 
 ### Observability
 
-**Prometheus and Grafana.** The Compose stack runs both on internal networks, without internet access: Prometheus on the control network, where it scrapes the orchestrator, and Grafana on a network of its own (`vramgate-grafana`) that only Prometheus and Caddy share ([setup guide, Observability](deploy/compose/README.md#observability)). Prometheus scrapes `/metrics` every 15 s over mTLS with a leaf the orchestrator issues and renews like the sidecars'; it reads the files on every scrape, so rotation needs no restart (checked with one-minute leaves). Grafana's provisioned dashboard covers health, GPU and VRAM, models, requests, latency and time to first token, queues and certificates, and has every phone-home feature off. Neither publishes a port of its own: Grafana is reached through an SSH tunnel to Caddy's listener on the host's loopback, with the admin password from `secrets/grafana_admin_password`, and Prometheus through Grafana's Explore view.
+**Prometheus and Grafana.** The Compose stack runs both on internal networks, without internet access: Prometheus on the control network, where it scrapes the orchestrator, and Grafana on a network of its own (`vramgate-grafana`) that only Prometheus and Caddy share ([setup guide, Observability](deploy/compose/README.md#observability)). Prometheus scrapes `/metrics` every 15 s over mTLS with a leaf the orchestrator issues and renews like the sidecars'; it reads the files on every scrape, so rotation needs no restart (checked with one-minute leaves). Grafana's provisioned dashboard covers health, GPU and VRAM, models, requests, latency and time to first token, queues, the phase requests found on arrival, why models were unloaded or put to sleep, error reasons and certificates, and has every phone-home feature off. Prometheus keeps 400 days (or 10 GB): enough for trends over a year, such as how often a model is evicted or how many requests wait for a cold load. Neither publishes a port of its own: Grafana is reached through an SSH tunnel to Caddy's listener on the host's loopback, with the admin password from `secrets/grafana_admin_password`, and Prometheus through Grafana's Explore view.
 
 ```bash
 ssh -N -L 13000:127.0.0.1:13000 gpu-host      # then http://localhost:13000, user admin
 ```
+
+**Traces.** With `serve --otlp-endpoint` set (on by default in Compose), the orchestrator records a trace per API request and exports it over OTLP/HTTP (JSON) in batches ([ADR 0009](docs/adr/0009-hand-written-tracing-to-tempo.md)):
+
+| Span | Parent | What it shows |
+|---|---|---|
+| `POST /v1/...` | the client's `traceparent`, or none | method, route, status, body size, model (the name asked for and the catalog id), `error.type` |
+| `vramgate.admit` | the request | the phase the model was in on arrival; its duration is the queue wait |
+| `vramgate.image_pull`, `vramgate.load`, `vramgate.wake` | the oldest request waiting for the model (a root span if none) | runtime, measured VRAM, the models evicted for it (`vramgate.evicted`) |
+| `vramgate.unload`, `vramgate.sleep` | the request that needed the room (an eviction), else none | `vramgate.reason`, `vramgate.by` |
+| `vramgate.runtime` | the request | the runtime's status, with a `first_byte` event; the runtime gets this span's `traceparent` |
+| `vramgate.prefetch` | none | images pulled at startup, and how many failed |
+
+Attributes come from a fixed allowlist: no prompt, response, upload, header value or key, and a model name only once the catalog knows it. Export never delays a request: a full queue or an unreachable Tempo drops spans and counts them (`vramgate_trace_spans_dropped_total`). In Compose, Grafana Tempo keeps 24 hours of traces in memory, on an internal network behind a sidecar that admits only the orchestrator; Grafana's Explore view queries it (data source *Tempo*). An incoming `traceparent` is continued, so a client's own trace includes vramgate's spans.
 
 **Alerts.** The rules in [`deploy/compose/prometheus/rules.yml`](deploy/compose/prometheus/rules.yml) are unit-tested with `promtool test rules` (`make prometheus-check`), and each has a runbook ([alerts and runbooks](docs/runbooks/README.md#alerts-and-health-reasons)):
 
@@ -535,7 +556,7 @@ The whole scheduler is testable without a GPU. CI runs everything except the rea
 | **Unit** | Catalog, store, backend, adapter, proxy, scheduler, admin and CLI under the race detector (over 400 test functions across all layers) | `make test` |
 | **Property-based** | Random event sequences against the pure core, checking the six invariants after every step | `go test ./internal/scheduler -run TestCoreInvariants -rapid.checks=20000` |
 | **Integration** | Real scheduler, proxy and admin wiring against in-process fake runtimes: swap under load, rollback, adoption, pinned crash recovery, OpenAI errors, learned VRAM, standby woken under load, sleep-first eviction, rerank translation, uploads and their limit, route and modality errors, certificate rotation under load through the sidecar chain (3-second leaves) | `go test -race ./test/integration` |
-| **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, the socket proxy's refusals, mTLS refusals (no certificate, wrong identity, LiteLLM unreachable except through its sidecar), over 70 s of requests across a certificate rotation with none failed, no prompts in Postgres; Prometheus' scrape (`promtool check metrics` on a live scrape, per-path `403`s, scraping on across its own rotation without a restart), Grafana behind its listener, alerts through Alertmanager to a webhook receiver (and a failed delivery without a URL), spend per modality at the catalog's prices and a spent budget refused, each sidecar restarted alone with its component following, the policy of every running container (with negative controls), no TCP or DNS to the internet from any component but `pull` and Alertmanager, Caddy's included | `make compose-test` |
+| **Compose** | The whole Docker Compose stack with fake runtimes, no GPU: one request per modality through Caddy and LiteLLM with a virtual key, `401`/`403`/`429`, the edge allowlist and limits, TLS 1.1 refused, the socket proxy's refusals, mTLS refusals (no certificate, wrong identity, LiteLLM unreachable except through its sidecar), over 70 s of requests across a certificate rotation with none failed, no prompts in Postgres; Prometheus' scrape (`promtool check metrics` on a live scrape, per-path `403`s, scraping on across its own rotation without a restart), Grafana behind its listener, a chat request's trace in Tempo with its load as a child of the request and no prompt, response or key in any trace, requests answered with Tempo stopped, alerts through Alertmanager to a webhook receiver (and a failed delivery without a URL), spend per modality at the catalog's prices and a spent budget refused, each sidecar restarted alone with its component following, the policy of every running container (with negative controls), no TCP or DNS to the internet from any component but `pull` and Alertmanager, Caddy's included | `make compose-test` |
 | **End-to-end (GPU)** | Real Docker and real models: two models resident at once, alias streaming, learned VRAM, swap, restart adoption (same container id), one request per modality (embeddings, rerank, transcription of generated speech, OCR of a rendered image), route allowlist, full stop | `make e2e-gpu` |
 | **Prod acceptance** | On the prod GPU with `catalog/prod.yaml`: every vLLM model with `standby_mib` loads, sleeps and frees at least half of its VRAM above `standby_mib`, and wakes faster than its cold load; all of them ready and answering at once; a report of the figures. The dry run does the same with fake vLLM runtimes on any NVIDIA GPU | `make e2e-prod-gpu` (prod hardware), `make e2e-prod-gpu-dryrun` |
 | **Compose (GPU)** | The Compose stack as shipped (GPU device, host PID namespace, mTLS) with the dev catalog and real models: VRAM measured from inside the container, the GPU figures and learned VRAM in Prometheus, runtimes on the internal network, one request per modality through Caddy and LiteLLM with a virtual key, an alias swap through the host CLI while LiteLLM's config and container stay the same | `make e2e-compose-gpu` |
@@ -566,6 +587,7 @@ make e2e-prod-gpu-dryrun # the same script with fake vLLM runtimes, on any NVIDI
 - Prod standby needs host RAM. A sleeping vLLM model keeps its weights in the container's CPU memory, so its catalog entry sets `memory_mib` (container RAM limit, default 16 GiB). The prod catalog sets 40 GiB for the chat model and 20 GiB for OCR, and the host needs that much free.
 - A wake that is running when `serve` stops is aborted and its runtime removed; the model loads cold when next needed. Runtimes that are asleep when `serve` stops are adopted asleep by the next start.
 - A failed sleep does not open the circuit breaker (the model still serves): the model is unloaded instead, and for the next 5 minutes eviction unloads it rather than trying to put it to sleep again. `models standby` still tries.
+- Traces start at the orchestrator: Caddy and LiteLLM add no spans yet (an incoming `traceparent` is continued, so they can join later). Tempo keeps traces for 24 hours in memory; a restart of Tempo loses them.
 - vLLM catalog `args` can't override vramgate's flags. Abbreviations of reserved flags are rejected, but unknown `*-url`/`*-endpoint` flags are blocked only by their full names.
 
 ## Connecting a client application

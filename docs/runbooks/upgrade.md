@@ -17,7 +17,7 @@ New settings in `.env.example`, new directories or secrets in the deploy README'
 
 ## Fix
 
-**1. Back up** what the upgrade could change: LiteLLM's database (a new LiteLLM image migrates it at start), the state file and the commit you run.
+**1. Back up** what the upgrade could change: LiteLLM's database (a new LiteLLM image migrates it at start), the state file and the commit you run. This is the same dump as the [regular backup](backup.md), taken right before the change.
 
 ```bash
 # deploy/compose/
@@ -92,6 +92,20 @@ echo 'VRAMGATE_PROMETHEUS_DATA=/srv/vramgate-prometheus' >> .env   # and VRAMGAT
 ```
 
 Compose refuses to start a service whose bind-mount source is missing, so the directories come first. Grafana's listener is `127.0.0.1:${VRAMGATE_GRAFANA_PORT:-13000}`. `up` creates the new `vramgate-grafana` network and recreates the edge network with its new driver option (no masquerading), with Caddy and its sidecar; checked with Compose 5.8.1 and a throwaway project. Runtimes keep running and are adopted.
+
+### To tracing (M7)
+
+Adds Tempo and its sidecar (an account of its own, uid 64184 by default, the network `tracing` and the certificate directory `certs/tempo`), and Prometheus keeps 400 days instead of 30. Follow the deploy README's [Upgrading to tracing](../../deploy/compose/README.md#upgrading-to-tracing-m7); before `docker compose up -d --wait`:
+
+```bash
+# the new uid: reserve it (deploy README, Setup step 1), or check it is free
+getent passwd 64184; getent group 64184
+sudo install -d -o vramgate -g vramgate -m 0700 /srv/vramgate/certs/tempo
+# deploy/compose/
+./check-ca-settings.sh
+```
+
+Verify with one request through the edge, then Grafana's *Explore* → *Tempo*: `{resource.service.name="vramgate"}` lists its trace within a few seconds.
 
 ## Verify
 
