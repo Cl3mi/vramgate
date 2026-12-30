@@ -39,7 +39,7 @@ Hand the key over through a channel fit for a password. Record its `key_alias`: 
 
 - `rpm_limit` and `tpm_limit` count requests and tokens per minute. LiteLLM reserves an estimate of each request against the window before forwarding it (without `max_tokens`, up to 1024 output tokens, at least a quarter of `tpm_limit`), so keep `tpm_limit` well above the largest request.
 - The counters live in LiteLLM's memory and restart from zero when LiteLLM restarts.
-- `max_budget` is in the unit of the catalog's prices (`price` on each catalog entry, [README](../../README.md#the-catalog)); unpriced models cost 0. A key whose spend reached its budget gets `422` ("Budget has been exceeded") until `budget_duration` resets the spend or `key/update` raises the budget. LiteLLM writes spend to Postgres every 10 s, so `v2/key/info` lags by that much.
+- `max_budget` is in the unit of the catalog's prices (`price` on each catalog entry, [reference](../reference.md#the-catalog)); unpriced models cost 0. A key whose spend reached its budget gets `422` ("Budget has been exceeded") until `budget_duration` resets the spend or `key/update` raises the budget. LiteLLM writes spend to Postgres every 10 s, so `v2/key/info` lags by that much.
 
 **Change** models or limits, for example after [adding a model](add-a-model.md):
 

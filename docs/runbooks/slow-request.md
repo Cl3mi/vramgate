@@ -2,7 +2,7 @@
 
 **Trigger.** A user reports that a request was slow, timed out (`504`) or failed (`429`, `503`). Or the dashboard shows high *Queue wait p95* or *Time to first token p95*, or many requests in *Requests by phase on arrival* that found their model `idle` (a cold load) or `sleeping` (a wake).
 
-**What it means.** A request's time is spent in four places: waiting in its model's queue, an image pull, a load or wake it waited for (and the evictions made for it), and the runtime itself. The trace of the request shows which ([README, Observability](../../README.md#observability)). The metrics show whether it is one request or a pattern.
+**What it means.** A request's time is spent in four places: waiting in its model's queue, an image pull, a load or wake it waited for (and the evictions made for it), and the runtime itself. The trace of the request shows which ([reference, Observability](../reference.md#observability)). The metrics show whether it is one request or a pattern.
 
 ## Diagnose
 
