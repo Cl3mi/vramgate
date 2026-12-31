@@ -16,6 +16,7 @@ Everything the gateway may run is declared in a versioned catalog. Weights are p
 
 ```yaml
 version: 1
+gpu: {name: NVIDIA GeForce GTX 1660 SUPER, compute: "7.5", vram_mib: 6144}   # the GPU this catalog is for
 aliases:
   chat: qwen2.5-1.5b-instruct          # stable role name → model id
 models:
@@ -28,6 +29,7 @@ models:
       revision: 91cad51170dc346986eccefdc2dd33a9da36ead9
       include: [qwen2.5-1.5b-instruct-q4_k_m.gguf]
     vram_estimate_mib: 2048
+    compute: "7.5+"                     # compute capabilities the image and weights run on
     args: [--ctx-size, "4096", --jinja] # --jinja: the chat template, for tool calls
     max_input_tokens: 3072              # optional: what clients may send and ask for,
     max_output_tokens: 1024             #   at most --ctx-size together
@@ -41,6 +43,8 @@ models:
 `max_input_tokens` and `max_output_tokens` go into LiteLLM's `model_info` with the runtime as `provider` and `region: on-premise`, which clients read from `/v1/model/info` to size their prompts (a client that finds none guesses, often more than the model takes); the catalog refuses sizes that add up to more than the context `--ctx-size` or `--max-model-len` sets. An alias gets the smallest sizes of its modality. `locked_aliases` lists aliases that a swap may not move and whose swap in the state file is ignored: `embed` in both catalogs, because another embedding model means re-indexing every document behind a search index. `allow_pickle: true` accepts pickle weights (`pytorch_model.bin`), which can run code when the runtime loads them; the prod catalog needs it for bge-m3, which has no safetensors weights, and the hash check against the pinned commit still applies.
 
 A `docling` entry (document OCR, `/v1/ocr`) has no `source`: Docling's layout, table and OCR models are in its image, pinned by the image's digest, which is also the entry's revision. `models pull` has nothing to fetch for it, and `models list` shows it as `in image`. Its `args` take only docling-serve's tuning settings (`DOCLING_SERVE_ENG_LOC_NUM_WORKERS=…`, the batch sizes, `QUEUE_MAX_SIZE`); vramgate fixes everything else ([ADR 0010](adr/0010-docling-for-document-ocr.md)).
+
+`gpu` names the GPU a catalog is written for, and `compute` per entry the compute capabilities its image and weights run on: `"7.5"` (one), `"7.5-12.0"` (a range) or `"8.9+"` (a minimum, as FP8 weights need). Both are optional. `vramgate catalog check` checks a catalog against its `gpu` block, or with `--host` against this host's GPU: the validation, the runtimes' dry run, the compute ranges, the fit (every model within the budget, and the pinned models of `--state` together with the largest on-demand one), and pickle weights without `allow_pickle`; it warns about entries without `compute`. `serve` refuses to start when an entry's range excludes the GPU. One catalog serves one GPU: moving to another is another catalog ([ADR 0011](adr/0011-one-catalog-per-gpu-profile.md)).
 
 `price` is what LiteLLM charges a virtual key for each request, in the unit of the keys' `max_budget`; without it a model costs 0 and budgets never run out. Chat and OCR models take `input_per_mtok` and `output_per_mtok` (per million tokens), embedding models `input_per_mtok`, rerank models `per_query`, ASR models `per_audio_second` (LiteLLM measures the upload), document models `per_page`. An alias costs, field by field, the most of any model of its modality, because a swap can point it at any of them without a new LiteLLM config.
 
@@ -61,7 +65,8 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models list` | Catalog models and whether they're pulled. |
 | `vramgate models gc --catalog <file>` | Removes from the store (`--store`) what no model of that catalog references: old revisions, dropped models, their hub views, leftovers of interrupted pulls and crashed hub-view builds (nothing while a pull of that model runs). `--dry-run` only lists them. It reads the store, not the gateway: run it with the catalog the gateway serves. |
 | `vramgate health` | Aggregate health (`ok`, `degraded` or `failing`) with reasons and certificate expiry; exits 0, 1 or 2. |
-| `vramgate doctor` | Checks the host: NVIDIA driver, CUDA version, the container toolkit's CDI spec, Docker (`--docker-host`), free disk in `--store`, the CA (`--pki-dir`) and published leaves (`--mtls-certs-dir`), the catalog (`--catalog`), its runtime images present locally, and the running gateway's health (`--admin-socket`). The clock is compared with `--time-url` only with `--online`. Each check prints `ok`, `warn`, `fail` or `skip` with a fix; exits 0, 1 (a warning) or 2 (a failure). |
+| `vramgate catalog check` | Checks a catalog (`--catalog`) offline against the GPU it declares, or this host's (`--host`): compute capabilities, fit with the pinned models (`--state`), pickle weights, the runtimes' dry run. Output and exit status as `doctor`'s. CI runs it on both shipped catalogs (`make catalog-check`). |
+| `vramgate doctor` | Checks the host: NVIDIA driver and the GPU's compute capability, CUDA version, the container toolkit's CDI spec, Docker (`--docker-host`), free disk in `--store`, the CA (`--pki-dir`) and published leaves (`--mtls-certs-dir`), the catalog (`--catalog`) against the GPU (`--state`, `--gpu-index`), its runtime images present locally, and the running gateway's health (`--admin-socket`). The clock is compared with `--time-url` only with `--online`. Each check prints `ok`, `warn`, `fail` or `skip` with a fix; exits 0, 1 (a warning) or 2 (a failure). |
 | `vramgate ca init\|status\|renew-intermediate` | mTLS CA: create the intermediate in `--pki-dir` and the root key in `--root-dir` (outside it, and outside `--data-dir` if given), each key with its own passphrase (`--passphrase-file`, `--root-passphrase-file`; files only), show expiry and where the root key is (exit 1 under 30 days or with the root key in `--pki-dir`), or issue a new intermediate with the root key. |
 | `vramgate sidecar` | mTLS proxy for a component that can't do mTLS: `--server <listen>=<upstream>:<ids>` in front of it, `--client <listen>=<upstream>:<id>` (loopback) for its outbound calls; certificates from `--certs`, reloaded without restarts. |
 

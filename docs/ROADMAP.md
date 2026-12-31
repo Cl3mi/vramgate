@@ -23,13 +23,13 @@ The milestones are ordered, not dated.
 | **After M6** | Catalog prices for LiteLLM budgets, Alertmanager with a webhook receiver and a watchdog, Caddy and LiteLLM following a restarted sidecar, the prod acceptance test (`make e2e-prod-gpu`, dry-run on the dev GPU), a snapshot of the release chain on every change to it, a real Hugging Face pull through the `pull` service in CI | ✅ |
 | [**M7 Tracing**](#m7-tracing) | One OpenTelemetry trace per request, from queue wait through load or wake to the first byte, in Tempo behind mTLS; metrics for the phase on arrival, queue wait, exit reasons and error causes; 400 days of Prometheus | ✅ |
 | [**M9 Document OCR**](#m9-document-ocr) | `/v1/ocr` in Mistral's OCR format: a PDF or image in, pages with Markdown, tables and layout blocks out, from a scheduled Docling runtime ([ADR 0010](adr/0010-docling-for-document-ocr.md)); priced per page | ✅ |
+| [**M10 Hardware profiles**](#m10-hardware-profiles) | A catalog declares its GPU and each entry's compute capabilities; `vramgate catalog check`, `doctor` and `serve` refuse a catalog that cannot work on the GPU before a model starts ([ADR 0011](adr/0011-one-catalog-per-gpu-profile.md)) | ✅ |
 
 ## Planned
 
 | Milestone | Scope | Status |
 |---|---|:-:|
 | [**M8 Prod hardware and v0.1.0**](#m8-prod-hardware-and-v010) | The prod profile verified on a ~96 GB GPU; the first signed release | ⬜ |
-| [**M10 Hardware profiles**](#m10-hardware-profiles) | GPU detection and `vramgate catalog check`: a catalog that cannot work on this host fails before deploy | ⬜ |
 | [**M11 Benchmark harness**](#m11-benchmark-harness) | One command that measures a deployment on its own hardware | ⬜ |
 
 ### M7 Tracing
@@ -90,6 +90,8 @@ The milestones are ordered, not dated.
 **Out of scope.** Several GPUs or hosts; non-NVIDIA GPUs.
 
 **Done when.** `catalog check` has table tests for each rule and runs in CI against both shipped catalogs; `doctor` reports a mismatched image build in a test with a faked GPU; the [add-a-model runbook](runbooks/add-a-model.md) starts with `catalog check`.
+
+**As built.** One catalog per GPU ([ADR 0011](adr/0011-one-catalog-per-gpu-profile.md)): an optional `gpu` block and a `compute` range per entry (`"7.5"`, `"7.5-12.0"`, `"8.9+"`). `vramgate catalog check` runs the validation, the runtimes' dry run, the compute, fit (with the pinned models of `--state`) and pickle rules against the declared GPU or with `--host` the host's; `make catalog-check` runs it in CI on both catalogs. `doctor` shows the compute capability and checks the catalog against the host GPU; `serve` logs the GPU and refuses to start on an image built for another one. On the GTX 1660 SUPER, `catalog check --host` passes the dev catalog and fails the prod one (FP8 and Blackwell TEI entries, the vLLM sizes). Chip-specific flags stay as commented `args` in their profile; image ranges are declared, not inspected.
 
 ### M11 Benchmark harness
 

@@ -116,7 +116,7 @@ curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model":"chat","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Any OpenAI SDK works. The gateway serves `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions` and `/v1/ocr` (documents, in Mistral's OCR format), and nothing else. Operators manage it with `vramgate models status | activate | swap | standby | deactivate`, `vramgate health` and `vramgate doctor`.
+Any OpenAI SDK works. The gateway serves `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/transcriptions` and `/v1/ocr` (documents, in Mistral's OCR format), and nothing else. Operators manage it with `vramgate models status | activate | swap | standby | deactivate`, `vramgate health` and `vramgate doctor`; `vramgate catalog check --host` says before a deploy whether a catalog can work on this GPU.
 
 For a shared server, the [Docker Compose stack](deploy/compose/README.md) adds Caddy, LiteLLM, Postgres, the mTLS sidecars, Prometheus, Grafana, Tempo and Alertmanager.
 
