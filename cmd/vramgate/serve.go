@@ -13,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/adapter"
@@ -167,6 +168,9 @@ func cmdServe(ctx context.Context, stop func(), args []string, log *slog.Logger)
 	}
 	adapters := f.adapters()
 	if err := validateCatalog(cat, adapters, params); err != nil {
+		return err
+	}
+	if err := checkGPU(ctx, g, cat, log); err != nil {
 		return err
 	}
 	// The CA loads before anything binds: a wrong passphrase fails fast.
@@ -373,6 +377,42 @@ func validateCatalog(cat *catalog.Catalog, reg adapter.Registry, p adapter.Param
 		if _, ok := a.(adapter.Sleeper); m.StandbyMiB > 0 && !ok {
 			return fmt.Errorf("model %s: standby_mib is set, but runtime %s cannot sleep", m.ID, m.Runtime)
 		}
+	}
+	return nil
+}
+
+// checkGPU logs the GPU and refuses a catalog with an entry whose compute
+// range excludes it: its runtime would fail at its first load. Without a
+// GPU reader (--gpu none) or a compute capability to read, there is
+// nothing to check.
+func checkGPU(ctx context.Context, g gpu.GPU, cat *catalog.Catalog, log *slog.Logger) error {
+	d, ok := g.(gpu.Describer)
+	if g == nil {
+		return nil
+	}
+	var info gpu.Info
+	var err error
+	if ok {
+		info, err = d.Info(ctx)
+	}
+	if !ok || err != nil {
+		log.Warn("GPU not described; runtime images are not checked against it", "err", err)
+		return nil
+	}
+	cc, err := catalog.ParseComputeCap(info.ComputeCap)
+	if err != nil {
+		log.Warn("GPU compute capability unknown; runtime images are not checked against it", "gpu", info.Name, "driver", info.Driver)
+		return nil
+	}
+	log.Info("gpu", "name", info.Name, "compute", info.ComputeCap, "memory_mib", info.MemoryMiB, "driver", info.Driver)
+	var bad []string
+	for _, f := range catalog.CheckCompute(cat, cc) {
+		if f.Level == catalog.LevelFail {
+			bad = append(bad, f.Message)
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("the catalog does not fit this GPU (vramgate catalog check --host says more): %s", strings.Join(bad, "; "))
 	}
 	return nil
 }
