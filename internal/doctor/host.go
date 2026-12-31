@@ -14,6 +14,7 @@ import (
 	"github.com/Cl3mi/vramgate/internal/catalog"
 	"github.com/Cl3mi/vramgate/internal/health"
 	"github.com/Cl3mi/vramgate/internal/pki"
+	"github.com/Cl3mi/vramgate/internal/state"
 )
 
 // minFree is the free space below which the store check warns.
@@ -86,12 +87,57 @@ func checkCatalog(ctx context.Context, env *Env) Result {
 	if err != nil {
 		return Result{Status: Fail, Message: err.Error(), Fix: fixCatalog}
 	}
-	if env.ValidateCatalog != nil {
-		if err := env.ValidateCatalog(ctx, cat, 0); err != nil {
-			return Result{Status: Fail, Message: fmt.Sprintf("%s: %v", env.CatalogPath, err), Fix: fixCatalog}
+	var w worst
+	t := Target{}
+	if env.GPU != nil {
+		info, err := env.GPU(ctx)
+		if err != nil {
+			w.add(Warn, fmt.Sprintf("GPU not read (%v); images are not checked against it", err), "the nvidia-driver check says why")
+		} else {
+			for _, r := range CompareGPU(cat.GPU, info) {
+				if r.Status != OK {
+					w.add(r.Status, r.Message, r.Fix)
+				}
+			}
+			t = Target{Name: info.Name, VRAMMiB: info.MemoryMiB}
+			if cc, err := catalog.ParseComputeCap(info.ComputeCap); err == nil {
+				t.Compute, t.ComputeKnown = cc, true
+			}
 		}
 	}
-	return Result{Status: OK, Message: fmt.Sprintf("%s: %s, %s", env.CatalogPath, plural(len(cat.Models), "model"), plural(len(cat.Aliases), "alias"))}
+	if t.VRAMMiB == 0 && cat.GPU != nil {
+		t.VRAMMiB = cat.GPU.VRAMMiB
+	}
+	if t.VRAMMiB > env.VRAMMarginMiB {
+		t.BudgetMiB = t.VRAMMiB - env.VRAMMarginMiB
+	}
+	st, err := state.Load(env.StatePath)
+	if env.StatePath == "" {
+		st, err = state.File{}, nil
+	}
+	if err != nil {
+		w.add(Warn, err.Error(), "pass serve's state file (--state)")
+	}
+	for _, r := range CatalogChecks(ctx, cat, t, st, env.ValidateCatalog) {
+		// A catalog without compute ranges is not a host problem: only
+		// catalog check warns about it. Without a GPU reader there is
+		// nothing to check against.
+		if r.Check == "compute" && r.Status == Warn && (t.ComputeKnown || env.GPU == nil) {
+			continue
+		}
+		if r.Status == Warn || r.Status == Fail {
+			w.add(r.Status, r.Message, r.Fix)
+		}
+	}
+	if w.Status != "" {
+		w.Message = env.CatalogPath + ": " + w.Message
+		return w.Result
+	}
+	msg := fmt.Sprintf("%s: %s, %s", env.CatalogPath, plural(len(cat.Models), "model"), plural(len(cat.Aliases), "alias"))
+	if t.ComputeKnown {
+		msg += ", checked against compute " + t.Compute.String()
+	}
+	return Result{Status: OK, Message: msg}
 }
 
 func plural(n int, word string) string {

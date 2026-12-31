@@ -14,6 +14,7 @@ import (
 
 	"github.com/Cl3mi/vramgate/internal/backend/docker"
 	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/gpu"
 	"github.com/Cl3mi/vramgate/internal/health"
 )
 
@@ -82,6 +83,12 @@ type Env struct {
 	// adapters, as serve does at startup, for a GPU of totalMiB (0:
 	// unknown).
 	ValidateCatalog func(ctx context.Context, cat *catalog.Catalog, totalMiB int) error
+	// GPU describes the host's GPU; nil when there is none to read.
+	GPU func(ctx context.Context) (gpu.Info, error)
+	// StatePath is serve's state file (pinned and disabled models, learned
+	// VRAM), and VRAMMarginMiB serve's --vram-margin-mib.
+	StatePath     string
+	VRAMMarginMiB int
 }
 
 // checkTimeout bounds each check.

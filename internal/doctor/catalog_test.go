@@ -74,7 +74,10 @@ func TestCatalogChecks(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var total int
-			dry := func(ctx context.Context, c *catalog.Catalog, mib int) error { total = mib; return tc.dryRun(ctx, c, mib) }
+			dry := func(ctx context.Context, c *catalog.Catalog, mib int) error {
+				total = mib
+				return tc.dryRun(ctx, c, mib)
+			}
 			rs := CatalogChecks(context.Background(), parseCatalog(t, checkedCatalog), tc.target, tc.st, dry)
 			if got := byCheck(rs); fmt.Sprint(got) != fmt.Sprint(tc.want) {
 				t.Errorf("results %v, want %v: %+v", got, tc.want, rs)
@@ -126,5 +129,41 @@ func TestLoadErrors(t *testing.T) {
 	}
 	if rs := LoadErrors(errors.New("read catalog: no such file")); len(rs) != 1 {
 		t.Fatalf("one error: %+v", rs)
+	}
+}
+
+func TestCheckCatalogAgainstGPU(t *testing.T) {
+	path := writeCatalog(t, checkedCatalog)
+	noCompute := writeCatalog(t, strings.Replace(checkedCatalog, "    compute: \"7.5\"\n", "", 1))
+	host := func(cc string, mib int) func(context.Context) (gpu.Info, error) {
+		return func(context.Context) (gpu.Info, error) {
+			return gpu.Info{Name: "host", ComputeCap: cc, MemoryMiB: mib}, nil
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		path   string
+		gpu    func(context.Context) (gpu.Info, error)
+		state  string
+		status Status
+		msg    string
+		dryMiB int
+	}{
+		{"same GPU", path, host("7.5", 6144), "", OK, "1 model, 1 alias, checked against compute 7.5", 6144},
+		{"blackwell host", path, host("12.0", 97887), "", Fail, "tei: its image runs on compute 7.5, the GPU has 12.0", 97887},
+		{"GPU not read", path, func(context.Context) (gpu.Info, error) { return gpu.Info{}, errors.New("nvidia-smi: not found") }, "", Warn, "GPU not read", 6144},
+		{"no compute in the catalog", noCompute, host("7.5", 6144), "", OK, "1 model", 6144},
+		{"missing state file", path, host("7.5", 6144), "/nonexistent/state.json", OK, "1 model", 6144},
+		{"bad state file", path, host("7.5", 6144), writeCatalog(t, "{"), Warn, "state", 6144},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dryMiB := -1
+			env := &Env{CatalogPath: tc.path, GPU: tc.gpu, StatePath: tc.state, VRAMMarginMiB: 512,
+				ValidateCatalog: func(_ context.Context, _ *catalog.Catalog, mib int) error { dryMiB = mib; return nil }}
+			expect(t, run(t, checkCatalog, env), tc.status, tc.msg)
+			if dryMiB != tc.dryMiB {
+				t.Errorf("dry run with %d MiB, want %d", dryMiB, tc.dryMiB)
+			}
+		})
 	}
 }

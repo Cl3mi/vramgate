@@ -39,6 +39,9 @@ func cmdDoctor(ctx context.Context, args []string, out io.Writer) error {
 	certsDir := fs.String("mtls-certs-dir", "/var/lib/vramgate/certs", "published leaves (serve's --mtls-certs-dir)")
 	online := fs.Bool("online", false, "compare the clock with --time-url (doctor is offline otherwise)")
 	timeURL := fs.String("time-url", "https://huggingface.co", "HTTPS URL whose Date header --online compares the clock with")
+	statePath := fs.String("state", "/var/lib/vramgate/state.json", "serve's state file: pinned and disabled models and learned VRAM, for the catalog's fit")
+	margin := fs.Int("vram-margin-mib", 512, "serve's --vram-margin-mib, for the catalog's fit")
+	gpuIndex := fs.Int("gpu-index", 0, "GPU the catalog is checked against (serve's --gpu-index)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -58,6 +61,9 @@ func cmdDoctor(ctx context.Context, args []string, out io.Writer) error {
 		HTTPDate:        httpDate,
 		Health:          admin.NewClient(af.socket).Health,
 		ValidateCatalog: dryRunCatalog,
+		GPU:             describeGPU(*gpuIndex),
+		StatePath:       *statePath,
+		VRAMMarginMiB:   *margin,
 	}
 	// A nil *docker.Client must not become a non-nil interface.
 	if dc, err := docker.NewClient(*dockerHost); err != nil {
@@ -129,6 +135,17 @@ func httpDate(ctx context.Context, url string) (time.Time, error) {
 		t = t.Add(time.Duration(age) * time.Second)
 	}
 	return t, nil
+}
+
+// describeGPU reads the GPU index through newGPU.
+func describeGPU(index int) func(context.Context) (gpu.Info, error) {
+	return func(ctx context.Context) (gpu.Info, error) {
+		d, ok := newGPU(index).(gpu.Describer)
+		if !ok {
+			return gpu.Info{}, errors.New("the GPU reader cannot describe the GPU")
+		}
+		return d.Info(ctx)
+	}
 }
 
 // dryRunCatalog runs the catalog through the runtime adapters as serve

@@ -39,11 +39,12 @@ func TestDoctorCommand(t *testing.T) {
 		}
 	}
 	if got.CatalogPath != "c.yaml" || got.StoreDir != "/s" || got.PKIDir != "/p" || got.CertsDir != "/c" || got.AdminSocket != "/a.sock" ||
-		got.DockerHost != "tcp://127.0.0.1:1" || !got.Online || got.TimeURL != "https://huggingface.co" {
+		got.DockerHost != "tcp://127.0.0.1:1" || !got.Online || got.TimeURL != "https://huggingface.co" ||
+		got.StatePath != "/var/lib/vramgate/state.json" || got.VRAMMarginMiB != 512 {
 		t.Errorf("env from the flags: %+v", got)
 	}
 	if got.Now == nil || got.Command == nil || got.FreeBytes == nil || got.HTTPDate == nil || got.Health == nil ||
-		got.ValidateCatalog == nil || got.Docker == nil || len(got.CDIDirs) == 0 {
+		got.ValidateCatalog == nil || got.Docker == nil || len(got.CDIDirs) == 0 || got.GPU == nil {
 		t.Errorf("env lacks a host function: %+v", got)
 	}
 
