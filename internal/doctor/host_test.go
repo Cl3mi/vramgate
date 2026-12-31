@@ -143,7 +143,7 @@ func TestCheckCatalog(t *testing.T) {
 		{"missing", filepath.Join(t.TempDir(), "none.yaml"), nil, Fail, "none.yaml"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := &Env{CatalogPath: tc.path, ValidateCatalog: func(context.Context, *catalog.Catalog) error { return tc.validate }}
+			env := &Env{CatalogPath: tc.path, ValidateCatalog: func(context.Context, *catalog.Catalog, int) error { return tc.validate }}
 			expect(t, run(t, checkCatalog, env), tc.status, tc.msg)
 		})
 	}

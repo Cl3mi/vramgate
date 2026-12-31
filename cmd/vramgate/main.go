@@ -34,6 +34,9 @@ commands:
   ca status          show the CA certificates and where the root key is; exit 1 if the
                      intermediate has < 30 days left or the root key is in --pki-dir
   ca renew-intermediate  issue a new intermediate CA (needs the root key from --root-dir)
+  catalog check      check a catalog against the GPU it declares, or this host's (--host): compute
+                     capability, fit with the pinned models (--state), pickle weights, the
+                     runtimes' dry run; exit 0 ok, 1 warning, 2 failure
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   health             show the gateway's aggregate health; exit 0 ok, 1 degraded, 2 failing
   doctor             check the host: GPU driver, CUDA, CDI, Docker, disk, clock, certificates,
@@ -160,6 +163,8 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 			return fmt.Errorf("%w: ca needs a subcommand: init, status or renew-intermediate", errUsage)
 		}
 		return cmdCA(ctx, args[1], args[2:], out)
+	case "catalog":
+		return cmdCatalog(ctx, args[1:], out)
 	case "litellm-config":
 		return cmdLiteLLMConfig(args[1:], out)
 	case "sidecar":

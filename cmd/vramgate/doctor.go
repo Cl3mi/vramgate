@@ -132,10 +132,13 @@ func httpDate(ctx context.Context, url string) (time.Time, error) {
 }
 
 // dryRunCatalog runs the catalog through the runtime adapters as serve
-// does, with the GPU total if nvidia-smi reads one.
-func dryRunCatalog(ctx context.Context, cat *catalog.Catalog) error {
+// does, for a GPU of totalMiB, or (0) with the GPU total if nvidia-smi
+// reads one.
+func dryRunCatalog(ctx context.Context, cat *catalog.Catalog, totalMiB int) error {
 	p := adapter.Params{}
-	if total, err := (gpu.NvidiaSMI{}).TotalMiB(ctx); err == nil {
+	if totalMiB > 0 {
+		p = adapter.Params{TotalMiB: totalMiB, TotalMeasured: true}
+	} else if total, err := (gpu.NvidiaSMI{}).TotalMiB(ctx); err == nil {
 		p = adapter.Params{TotalMiB: total, TotalMeasured: true}
 	}
 	return validateCatalog(cat, runtimeAdapters(), p)

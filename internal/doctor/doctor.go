@@ -79,8 +79,9 @@ type Env struct {
 	// Health asks the running gateway, through its admin socket.
 	Health func(ctx context.Context) (health.Report, error)
 	// ValidateCatalog dry-runs a parsed catalog through the runtime
-	// adapters, as serve does at startup.
-	ValidateCatalog func(ctx context.Context, cat *catalog.Catalog) error
+	// adapters, as serve does at startup, for a GPU of totalMiB (0:
+	// unknown).
+	ValidateCatalog func(ctx context.Context, cat *catalog.Catalog, totalMiB int) error
 }
 
 // checkTimeout bounds each check.

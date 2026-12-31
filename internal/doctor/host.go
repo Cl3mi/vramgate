@@ -87,7 +87,7 @@ func checkCatalog(ctx context.Context, env *Env) Result {
 		return Result{Status: Fail, Message: err.Error(), Fix: fixCatalog}
 	}
 	if env.ValidateCatalog != nil {
-		if err := env.ValidateCatalog(ctx, cat); err != nil {
+		if err := env.ValidateCatalog(ctx, cat, 0); err != nil {
 			return Result{Status: Fail, Message: fmt.Sprintf("%s: %v", env.CatalogPath, err), Fix: fixCatalog}
 		}
 	}
