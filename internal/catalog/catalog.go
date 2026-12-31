@@ -79,7 +79,10 @@ type Catalog struct {
 	// aliases whose model a client cannot change silently, such as an
 	// embedding model behind a search index.
 	LockedAliases []string `yaml:"locked_aliases"`
-	Models        []Model  `yaml:"models"`
+	// GPU is the GPU the catalog is written for; catalog check checks the
+	// catalog against it. Optional.
+	GPU    *GPU    `yaml:"gpu"`
+	Models []Model `yaml:"models"`
 }
 
 // Locked reports whether alias is in locked_aliases.
@@ -118,6 +121,9 @@ type Model struct {
 	// Price is what LiteLLM charges a virtual key per request, in the
 	// currency of the keys' max_budget. Unset fields cost nothing.
 	Price Price `yaml:"price"`
+	// Compute is the compute capabilities the image and the weights run
+	// on: "7.5", "7.5-12.0" or "8.9+" (FP8 weights need 8.9). Optional.
+	Compute string `yaml:"compute"`
 }
 
 // InImage reports whether the model's weights are in its runtime image
@@ -362,6 +368,19 @@ func (c *Catalog) Validate() error {
 		}
 		if m.MaxQueue <= 0 {
 			bad("max_queue must be positive")
+		}
+		if m.Compute != "" {
+			if _, err := ParseComputeRange(m.Compute); err != nil {
+				bad("compute: %v", err)
+			}
+		}
+	}
+	if g := c.GPU; g != nil {
+		if _, err := ParseComputeCap(g.Compute); err != nil {
+			errs = append(errs, fmt.Errorf("gpu.compute: %w", err))
+		}
+		if g.VRAMMiB <= 0 {
+			errs = append(errs, errors.New("gpu.vram_mib must be positive"))
 		}
 	}
 	for _, alias := range slices.Sorted(maps.Keys(c.Aliases)) {

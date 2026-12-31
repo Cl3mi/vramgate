@@ -257,6 +257,13 @@ func TestValidate(t *testing.T) {
 		{"document max tokens", docling(func(m *Model) { m.MaxInputTokens = 10 }), `max_input_tokens does not apply to "document" models`},
 		{"document max output", docling(func(m *Model) { m.MaxOutputTokens = 10 }), "max_output_tokens applies to chat and ocr models"},
 		{"document standby", docling(func(m *Model) { m.StandbyMiB = 10 }), "runtime docling has no standby"},
+		{"bad compute", func(c *Catalog) { c.Models[0].Compute = "sm_75" }, "models[0] (qwen-chat): compute:"},
+		{"empty compute range", func(c *Catalog) { c.Models[0].Compute = "12.0-7.5" }, "compute:"},
+		{"compute", func(c *Catalog) { c.Models[0].Compute = "7.5-12.0" }, ""},
+		{"gpu", func(c *Catalog) { c.GPU = &GPU{Name: "x", Compute: "7.5", VRAMMiB: 6144} }, ""},
+		{"gpu bad compute", func(c *Catalog) { c.GPU = &GPU{Compute: "x", VRAMMiB: 6144} }, "gpu.compute"},
+		{"gpu range compute", func(c *Catalog) { c.GPU = &GPU{Compute: "7.5+", VRAMMiB: 6144} }, "gpu.compute"},
+		{"gpu zero vram", func(c *Catalog) { c.GPU = &GPU{Compute: "7.5"} }, "gpu.vram_mib"},
 		{"ocr per audio second", func(c *Catalog) {
 			c.Models[0].Modality = ModalityOCR
 			c.Models[0].Source.Include = []string{"m.gguf", "mmproj-m-f16.gguf"}
