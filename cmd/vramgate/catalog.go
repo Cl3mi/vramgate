@@ -14,10 +14,10 @@ import (
 
 // cmdCatalog runs a catalog subcommand: check.
 func cmdCatalog(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "check" {
-		return fmt.Errorf("%w: catalog needs a subcommand: check", errUsage)
+	if len(args) > 0 && args[0] == "check" {
+		return cmdCatalogCheck(ctx, args[1:], out)
 	}
-	return cmdCatalogCheck(ctx, args[1:], out)
+	return fmt.Errorf("%w: catalog needs a subcommand: check", errUsage)
 }
 
 // cmdCatalogCheck checks a catalog offline against the GPU it declares, or

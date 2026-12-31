@@ -20,6 +20,7 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - run: make catalog-check
 
   lint:
     runs-on: ubuntu-24.04

@@ -10,7 +10,7 @@ comma    := ,
 # The archive SBOMs need syft on PATH; without it the snapshot skips them.
 SNAPSHOT_SKIP := publish,sign$(if $(shell command -v syft 2>/dev/null),,$(comma)sbom)
 
-.PHONY: build image test lint lint-docker prometheus-check compose-test e2e-gpu e2e-compose-gpu e2e-prod-gpu e2e-prod-gpu-dryrun demo release-snapshot clean
+.PHONY: build image test lint catalog-check lint-docker prometheus-check compose-test e2e-gpu e2e-compose-gpu e2e-prod-gpu e2e-prod-gpu-dryrun demo release-snapshot clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BIN) ./cmd/vramgate
@@ -23,6 +23,11 @@ test:
 
 lint:
 	$(GOLANGCI) run
+
+# The shipped catalogs against the GPUs they declare: offline, no GPU needed.
+catalog-check:
+	$(GO) run ./cmd/vramgate catalog check --catalog catalog/dev.yaml
+	$(GO) run ./cmd/vramgate catalog check --catalog catalog/prod.yaml
 
 # hadolint from its pinned image; the Dockerfiles go in on stdin.
 lint-docker:

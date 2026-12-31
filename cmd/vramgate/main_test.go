@@ -21,8 +21,10 @@ import (
 	"github.com/Cl3mi/vramgate/internal/adapter/llamacpp"
 	"github.com/Cl3mi/vramgate/internal/adapter/speaches"
 	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/doctor"
 	"github.com/Cl3mi/vramgate/internal/proxy"
 	"github.com/Cl3mi/vramgate/internal/scheduler"
+	"github.com/Cl3mi/vramgate/internal/state"
 	"github.com/Cl3mi/vramgate/internal/store"
 )
 
@@ -80,6 +82,34 @@ func TestShippedCatalogs(t *testing.T) {
 			m, ok := cat.Get(cat.Aliases[alias])
 			if !ok || string(m.Modality) != alias {
 				t.Errorf("prod.yaml: alias %s -> %q (%s)", alias, cat.Aliases[alias], m.Modality)
+			}
+		}
+	}
+}
+
+// TestShippedCatalogsDeclareHardware: each shipped catalog names its GPU
+// and every entry its compute range, and passes catalog check's rules
+// against that GPU without a warning (what make catalog-check runs in CI).
+func TestShippedCatalogsDeclareHardware(t *testing.T) {
+	for file, want := range map[string]catalog.GPU{"dev.yaml": {Compute: "7.5", VRAMMiB: 6144}, "prod.yaml": {Compute: "12.0", VRAMMiB: prodTotalMiB}} {
+		cat, err := catalog.Load(filepath.Join("..", "..", "catalog", file))
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if cat.GPU == nil || cat.GPU.Compute != want.Compute || cat.GPU.VRAMMiB != want.VRAMMiB || cat.GPU.Name == "" {
+			t.Errorf("%s: gpu %+v, want compute %s, vram_mib %d and a name", file, cat.GPU, want.Compute, want.VRAMMiB)
+			continue
+		}
+		for _, m := range cat.Models {
+			if _, ok := m.ComputeRange(); !ok {
+				t.Errorf("%s: %s has no compute range", file, m.ID)
+			}
+		}
+		cc, _ := catalog.ParseComputeCap(cat.GPU.Compute)
+		target := doctor.Target{Name: cat.GPU.Name, Compute: cc, ComputeKnown: true, VRAMMiB: cat.GPU.VRAMMiB, BudgetMiB: cat.GPU.VRAMMiB - defaultMarginMiB(t)}
+		for _, r := range doctor.CatalogChecks(context.Background(), cat, target, state.File{}, dryRunCatalog) {
+			if r.Status != doctor.OK {
+				t.Errorf("%s: %s %s: %s", file, r.Status, r.Check, r.Message)
 			}
 		}
 	}

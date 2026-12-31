@@ -3,12 +3,20 @@
 # TestShippedCatalogs parses it and dry-runs every model through its adapter.
 #
 # VRAM plan (MiB): chat 45056 + ocr 20480 + embed 3072 + rerank 4096 +
-# asr 5120 = 77824, below the budget of a 96 GB GPU minus the margin. The two
-# vLLM models sleep (standby) instead of unloading when room is needed.
+# asr 5120 + document 3072 = 80896, below the budget of a 96 GB GPU minus the
+# margin. The two vLLM models sleep (standby) instead of unloading when room
+# is needed.
 #
-# The TEI image is the Blackwell build (compute capability 12.0). On an H100
-# use text-embeddings-inference:hopper-1.10.1@sha256:fdce4cf43d04c91722dd59cd71f90ee373e4cffcd5c51a92d3ccb16a16ee1457.
+# vramgate catalog check checks this catalog against the GPU below (or with
+# --host against this host's). The TEI image is the Blackwell build (compute
+# 12.0); on an H100 (compute 9.0) use
+# text-embeddings-inference:hopper-1.10.1@sha256:fdce4cf43d04c91722dd59cd71f90ee373e4cffcd5c51a92d3ccb16a16ee1457
+# with compute: "9.0".
 version: 1
+gpu:
+  name: NVIDIA RTX PRO 6000 Blackwell
+  compute: "12.0"
+  vram_mib: 97887
 aliases:
   chat: qwen3-30b-a3b-instruct
   ocr: olmocr-2-7b
@@ -25,6 +33,8 @@ models:
     modality: chat
     runtime: vllm
     image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+    # FP8 weights need compute 8.9 (Ada) or later.
+    compute: "8.9+"
     source:
       repo: Qwen/Qwen3-30B-A3B-Instruct-2507-FP8
       revision: 5a5a776300a41aaa681dd7ff0106608ef2bc90db
@@ -45,6 +55,8 @@ models:
     modality: ocr
     runtime: vllm
     image: vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
+    # FP8 weights.
+    compute: "8.9+"
     source:
       repo: allenai/olmOCR-2-7B-1025-FP8
       revision: 6d05654f9a6b3e1de067653bd42ec962c48909ec
@@ -73,6 +85,8 @@ models:
     modality: embed
     runtime: tei
     image: ghcr.io/huggingface/text-embeddings-inference:120-1.10.1@sha256:c5336282ecbe204387cdc9f869caf9484f7949efb10ba17671ee80abc7022f0c
+    # TEI's Blackwell build runs on compute 12.0 only.
+    compute: "12.0"
     source:
       repo: BAAI/bge-m3
       revision: 5617a9f61b028005a4858fdac845db406aefb181
@@ -87,6 +101,7 @@ models:
     modality: rerank
     runtime: tei
     image: ghcr.io/huggingface/text-embeddings-inference:120-1.10.1@sha256:c5336282ecbe204387cdc9f869caf9484f7949efb10ba17671ee80abc7022f0c
+    compute: "12.0"
     source:
       repo: BAAI/bge-reranker-v2-m3
       revision: 953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e
@@ -99,6 +114,9 @@ models:
     modality: asr
     runtime: speaches
     image: ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda@sha256:f4eb14d1c53b19c5bd1f76d10ea9fc10288ceaf82dca09506d3f0ef92ee943de
+    # CTranslate2's CUDA build: measured on compute 7.5 (dev); compute 12.0 is
+    # checked by make e2e-prod-gpu.
+    compute: "7.5+"
     source:
       repo: Systran/faster-whisper-large-v3
       revision: edaa852ec7e145841d8ffdb056a99866b5f0a478
@@ -114,6 +132,8 @@ models:
     modality: document
     runtime: docling
     image: quay.io/docling-project/docling-serve-cu128:v1.39.0@sha256:16085398144b51996062d664a7a2420da80d08d1bcce12b2dac2f5513db8b797
+    # PyTorch for CUDA 12.8: sm_75 to sm_120.
+    compute: "7.5-12.0"
     vram_estimate_mib: 3072
     memory_mib: 16384
     load_timeout: 5m
