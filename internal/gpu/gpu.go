@@ -174,6 +174,7 @@ type Fake struct {
 	mu    sync.Mutex
 	total int
 	procs map[int]int
+	info  *Info
 }
 
 var _ GPU = (*Fake)(nil)

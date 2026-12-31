@@ -17,9 +17,10 @@ import (
 
 const installDriver = "install the NVIDIA driver; nvidia-smi must be on PATH and list the GPU"
 
-// checkDriver: nvidia-smi runs and lists a GPU, with the driver version.
+// checkDriver: nvidia-smi runs and lists a GPU, with the driver version,
+// memory and compute capability.
 func checkDriver(ctx context.Context, env *Env) Result {
-	out, err := env.Command(ctx, "nvidia-smi", "--query-gpu=driver_version,name,memory.total", "--format=csv,noheader,nounits")
+	out, err := env.Command(ctx, "nvidia-smi", "--query-gpu=driver_version,name,memory.total,compute_cap", "--format=csv,noheader,nounits")
 	if errors.Is(err, exec.ErrNotFound) {
 		return Result{Status: Fail, Message: "nvidia-smi not found", Fix: installDriver}
 	}
@@ -30,11 +31,15 @@ func checkDriver(ctx context.Context, env *Env) Result {
 	driver := ""
 	for line := range strings.Lines(strings.TrimSpace(out)) {
 		f := strings.Split(line, ",")
-		if len(f) != 3 {
+		if len(f) != 4 {
 			continue
 		}
 		driver = strings.TrimSpace(f[0])
-		gpus = append(gpus, fmt.Sprintf("%s (%s MiB)", strings.TrimSpace(f[1]), strings.TrimSpace(f[2])))
+		desc := strings.TrimSpace(f[2]) + " MiB"
+		if cc := strings.TrimSpace(f[3]); cc != "" && !strings.HasPrefix(cc, "[") {
+			desc += ", compute " + cc
+		}
+		gpus = append(gpus, fmt.Sprintf("%s (%s)", strings.TrimSpace(f[1]), desc))
 	}
 	if len(gpus) == 0 {
 		return Result{Status: Fail, Message: fmt.Sprintf("nvidia-smi lists no GPU: %q", strings.TrimSpace(out)), Fix: installDriver}

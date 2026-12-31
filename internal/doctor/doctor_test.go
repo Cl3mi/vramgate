@@ -29,7 +29,7 @@ func (c commands) run(_ context.Context, name string, args ...string) (string, e
 	return r.out, r.err
 }
 
-const smiQuery = "nvidia-smi --query-gpu=driver_version,name,memory.total --format=csv,noheader,nounits"
+const smiQuery = "nvidia-smi --query-gpu=driver_version,name,memory.total,compute_cap --format=csv,noheader,nounits"
 
 func run(t *testing.T, check func(context.Context, *Env) Result, env *Env) Result {
 	t.Helper()
@@ -56,10 +56,11 @@ func TestCheckDriver(t *testing.T) {
 		status Status
 		msg    string
 	}{
-		{"one GPU", commands{smiQuery: {out: "620.85.02, NVIDIA GeForce GTX 1660 SUPER, 6144\n"}}, OK,
-			"driver 620.85.02: NVIDIA GeForce GTX 1660 SUPER (6144 MiB)"},
-		{"two GPUs", commands{smiQuery: {out: "550.54, NVIDIA H100, 81559\n550.54, NVIDIA H100, 81559\n"}}, OK,
-			"NVIDIA H100 (81559 MiB), NVIDIA H100 (81559 MiB)"},
+		{"one GPU", commands{smiQuery: {out: "620.85.02, NVIDIA GeForce GTX 1660 SUPER, 6144, 7.5\n"}}, OK,
+			"driver 620.85.02: NVIDIA GeForce GTX 1660 SUPER (6144 MiB, compute 7.5)"},
+		{"two GPUs", commands{smiQuery: {out: "550.54, NVIDIA H100, 81559, 9.0\n550.54, NVIDIA H100, 81559, 9.0\n"}}, OK,
+			"NVIDIA H100 (81559 MiB, compute 9.0), NVIDIA H100 (81559 MiB, compute 9.0)"},
+		{"no compute", commands{smiQuery: {out: "470.1, Old GPU, 4096, [N/A]\n"}}, OK, "Old GPU (4096 MiB)"},
 		{"no nvidia-smi", commands{}, Fail, "nvidia-smi not found"},
 		{"driver not loaded", commands{smiQuery: {err: errors.New("exit status 9: NVIDIA-SMI has failed")}}, Fail, "NVIDIA-SMI has failed"},
 		{"no GPU", commands{smiQuery: {out: "No devices were found\n"}}, Fail, "lists no GPU"},
