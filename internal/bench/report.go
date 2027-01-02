@@ -19,6 +19,9 @@ type Report struct {
 	Aliases map[string]string `json:"aliases,omitempty"`
 	Results []Result          `json:"results"`
 	Skipped []Skip            `json:"skipped"`
+	// Error is why the run ended early; the results are those measured
+	// until then.
+	Error string `json:"error,omitempty"`
 }
 
 // Host is the machine the bench ran on. Local is false when the bench ran
@@ -116,6 +119,9 @@ func (r Report) Markdown() string {
 		fmt.Fprintf(&b, "| Catalog | %s, sha256 %s |\n", r.Catalog.File, short(r.Catalog.SHA256))
 	}
 	fmt.Fprintf(&b, "| Command | `%s` |\n", r.Command)
+	if r.Error != "" {
+		fmt.Fprintf(&b, "| Ended early | %s |\n", strings.ReplaceAll(r.Error, "\n", "; "))
+	}
 	if len(r.Catalog.Models) > 0 {
 		b.WriteString("\n## Models\n\n")
 		b.WriteString(r.models())

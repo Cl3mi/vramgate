@@ -28,6 +28,16 @@ type fakeAdmin struct {
 	count map[string]int
 	// onStandby runs after a successful Standby, without the lock.
 	onStandby func(id string)
+	// slowUnload leaves a deactivated model unloading until the next
+	// Status, as the scheduler does; Activate and Swap refuse it meanwhile.
+	slowUnload bool
+}
+
+func (f *fakeAdmin) busy(id string) error {
+	if f.model(id).Phase == "unloading" {
+		return fmt.Errorf("model is busy changing state, retry later: %s is unloading", id)
+	}
+	return nil
 }
 
 func newFakeAdmin(aliases map[string]string, models ...scheduler.ModelStatus) *fakeAdmin {
@@ -58,6 +68,11 @@ func (f *fakeAdmin) Status(context.Context) (scheduler.Snapshot, error) {
 	s := f.snap
 	s.Aliases = maps.Clone(f.snap.Aliases)
 	s.Models = slices.Clone(f.snap.Models)
+	for i := range f.snap.Models {
+		if f.snap.Models[i].Phase == "unloading" {
+			f.snap.Models[i].Phase = "idle"
+		}
+	}
 	return s, nil
 }
 
@@ -65,6 +80,9 @@ func (f *fakeAdmin) Activate(_ context.Context, id string, mode state.Mode) erro
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.call("activate", "activate "+id+" "+string(mode)); err != nil {
+		return err
+	}
+	if err := f.busy(id); err != nil {
 		return err
 	}
 	m := f.model(id)
@@ -83,6 +101,9 @@ func (f *fakeAdmin) Deactivate(_ context.Context, id string) error {
 	}
 	m := f.model(id)
 	m.Mode, m.Phase = state.Disabled, "idle"
+	if f.slowUnload {
+		m.Phase = "unloading"
+	}
 	return nil
 }
 
@@ -105,6 +126,9 @@ func (f *fakeAdmin) Swap(_ context.Context, alias, from, to string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.call("swap", "swap "+alias+" "+from+" "+to); err != nil {
+		return err
+	}
+	if err := f.busy(to); err != nil {
 		return err
 	}
 	f.snap.Aliases[alias] = to
@@ -139,6 +163,9 @@ func newFakeAPI(t *testing.T, fa *fakeAdmin) (*fakeAPI, API) {
 		}
 		if fa != nil {
 			fa.mu.Lock()
+			if id, ok := fa.snap.Aliases[model]; ok {
+				model = id
+			}
 			fa.model(model).Phase = "ready"
 			fa.mu.Unlock()
 		}
@@ -352,4 +379,72 @@ func TestRunStandbyFailureSkipsOnlyThatModel(t *testing.T) {
 	if !v1Failed || !v2Measured {
 		t.Errorf("v1's wake failed: %v, v2's wake measured: %v; want both (results %+v, skips %+v)", v1Failed, v2Measured, rep.Results, rep.Skipped)
 	}
+}
+
+func TestRunWaitsForUnloads(t *testing.T) {
+	cat := testCatalog(catalog.Model{ID: "a", Modality: catalog.ModalityChat}, catalog.Model{ID: "b", Modality: catalog.ModalityChat})
+	fa := newFakeAdmin(map[string]string{"chat": "a"},
+		scheduler.ModelStatus{ID: "a", Mode: state.OnDemand, Phase: "ready"},
+		scheduler.ModelStatus{ID: "b", Mode: state.OnDemand, Phase: "ready"},
+	)
+	fa.slowUnload = true
+	before, _ := fa.Status(context.Background())
+	_, api := newFakeAPI(t, fa)
+	rep, err := Run(context.Background(), Config{API: api, Admin: fa, Catalog: cat, Models: []string{"a", "b"}, Runs: 1, ColdRuns: 2, Disruptive: true})
+	if err != nil {
+		t.Fatalf("a deactivation that returns while the model unloads: %v", err)
+	}
+	for _, id := range []string{"a", "b"} {
+		if !slices.ContainsFunc(rep.Results, func(r Result) bool { return r.Name == "cold_ttfb" && r.Model == id && r.Runs == 2 }) {
+			t.Errorf("no cold_ttfb for %s with 2 runs: %+v", id, rep.Results)
+		}
+	}
+	after, _ := fa.Status(context.Background())
+	if !equalState(after, before) {
+		t.Errorf("after the run: %+v, want %+v", after, before)
+	}
+}
+
+func TestRunReportsAnEarlyEnd(t *testing.T) {
+	cat := testCatalog(catalog.Model{ID: "a", Modality: catalog.ModalityChat})
+	fa := newFakeAdmin(map[string]string{"chat": "a"}, scheduler.ModelStatus{ID: "a", Mode: state.OnDemand, Phase: "ready"})
+	fa.fail["deactivate"] = 1
+	_, api := newFakeAPI(t, fa)
+	rep, err := Run(context.Background(), Config{API: api, Admin: fa, Catalog: cat, Runs: 1, ColdRuns: 1, Disruptive: true})
+	if err == nil || !strings.Contains(rep.Error, "deactivate a failed") {
+		t.Errorf("err %v, report error %q: want the run's error in the report", err, rep.Error)
+	}
+	if !strings.Contains(rep.Markdown(), "deactivate a failed") {
+		t.Errorf("the Markdown does not say the run ended early:\n%s", rep.Markdown())
+	}
+}
+
+func TestRunReportsLearnedVRAMAfterTheRun(t *testing.T) {
+	cat := testCatalog(catalog.Model{ID: "a", Modality: catalog.ModalityChat})
+	fa := newFakeAdmin(map[string]string{"chat": "a"}, scheduler.ModelStatus{ID: "a", Mode: state.OnDemand, Phase: "ready"})
+	_, api := newFakeAPI(t, fa)
+	cfg := Config{API: api, Admin: learnOnStatus{fa}, Catalog: cat, Runs: 1}
+	rep, err := Run(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Catalog.Models[0].LearnedMiB != 900 {
+		t.Errorf("learned %d MiB, want the 900 the gateway learned during the run", rep.Catalog.Models[0].LearnedMiB)
+	}
+}
+
+// learnOnStatus reports 900 MiB learned for every model from its second
+// Status on, as a gateway that learned them during the run.
+type learnOnStatus struct{ *fakeAdmin }
+
+func (l learnOnStatus) Status(ctx context.Context) (scheduler.Snapshot, error) {
+	s, err := l.fakeAdmin.Status(ctx)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.count["status"]++; l.count["status"] > 1 {
+		for i := range s.Models {
+			s.Models[i].LearnedMiB = 900
+		}
+	}
+	return s, err
 }

@@ -88,6 +88,18 @@ func Run(ctx context.Context, cfg Config) (rep Report, err error) {
 	if err != nil {
 		return rep, err
 	}
+	// Last, after the restore: the VRAM the gateway learned during the run,
+	// and why the run ended early.
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		if snap, serr := cfg.Admin.Status(sctx); serr == nil {
+			rep.Catalog = catalogInfo(cfg, snap)
+		}
+		if err != nil {
+			rep.Error = err.Error()
+		}
+	}()
 	if cfg.Disruptive {
 		defer func() {
 			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
@@ -113,7 +125,8 @@ func Run(ctx context.Context, cfg Config) (rep Report, err error) {
 	if !cfg.Disruptive {
 		return rep, nil
 	}
-	return rep, r.disruptive(ctx, ids, before)
+	err = r.disruptive(ctx, ids, before)
+	return rep, err
 }
 
 // disruptive runs the measurements that change the deployment: cold loads,
@@ -157,6 +170,11 @@ func (r *runner) cold(ctx context.Context, m catalog.Model) error {
 	for range r.cfg.ColdRuns {
 		if err := r.cfg.Admin.Deactivate(ctx, m.ID); err != nil {
 			return adminErr(ctx, fmt.Errorf("deactivate %s: %w", m.ID, err))
+		}
+		// Deactivate returns once the mode is set, not once the runtime is
+		// gone; an activation meanwhile is refused.
+		if err := settle(ctx, r.cfg.Admin, m.ID); err != nil {
+			return adminErr(ctx, err)
 		}
 		if err := r.cfg.Admin.Activate(ctx, m.ID, state.OnDemand); err != nil {
 			return adminErr(ctx, fmt.Errorf("activate %s: %w", m.ID, err))
@@ -541,15 +559,26 @@ func Restore(ctx context.Context, a Admin, api API, cat *catalog.Catalog, before
 	if err != nil {
 		return err
 	}
+	// Each call waits until its models are not on their way out, which the
+	// scheduler would refuse as busy.
+	call := func(f func() error, ids ...string) {
+		for _, id := range ids {
+			if err := settle(ctx, a, id); err != nil {
+				errs = append(errs, err)
+				return
+			}
+		}
+		errs = append(errs, f())
+	}
 	cur := modes(now)
 	for _, m := range before.Models {
 		if m.Mode != state.Disabled && cur[m.ID] != m.Mode {
-			errs = append(errs, a.Activate(ctx, m.ID, m.Mode))
+			call(func() error { return a.Activate(ctx, m.ID, m.Mode) }, m.ID)
 		}
 	}
 	for _, alias := range slices.Sorted(maps.Keys(before.Aliases)) {
 		if from, to := now.Aliases[alias], before.Aliases[alias]; from != "" && from != to {
-			errs = append(errs, a.Swap(ctx, alias, from, to))
+			call(func() error { return a.Swap(ctx, alias, from, to) }, from, to)
 		}
 	}
 	if now, err = a.Status(ctx); err != nil {
@@ -560,9 +589,9 @@ func Restore(ctx context.Context, a Admin, api API, cat *catalog.Catalog, before
 		switch {
 		case cur[m.ID] == m.Mode:
 		case m.Mode == state.Disabled:
-			errs = append(errs, a.Deactivate(ctx, m.ID))
+			call(func() error { return a.Deactivate(ctx, m.ID) }, m.ID)
 		default:
-			errs = append(errs, a.Activate(ctx, m.ID, m.Mode))
+			call(func() error { return a.Activate(ctx, m.ID, m.Mode) }, m.ID)
 		}
 	}
 	if now, err = a.Status(ctx); err != nil {
