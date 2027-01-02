@@ -249,3 +249,61 @@ func TestRunNeedsPositiveRuns(t *testing.T) {
 		t.Error("Runs 0: want an error")
 	}
 }
+
+func TestRunRestoresAfterFailure(t *testing.T) {
+	cat := testCatalog(catalog.Model{ID: "a", Modality: catalog.ModalityChat}, catalog.Model{ID: "b", Modality: catalog.ModalityChat})
+	fa := newFakeAdmin(map[string]string{"chat": "a"},
+		scheduler.ModelStatus{ID: "a", Mode: state.Pinned, Phase: "ready"},
+		scheduler.ModelStatus{ID: "b", Mode: state.OnDemand, Phase: "idle"},
+	)
+	fa.fail["swap"] = 2
+	before, _ := fa.Status(context.Background())
+	_, api := newFakeAPI(t, fa)
+	_, err := Run(context.Background(), Config{API: api, Admin: fa, Catalog: cat, Runs: 1, ColdRuns: 1, Disruptive: true})
+	if err == nil || !strings.Contains(err.Error(), "swap chat b a failed") {
+		t.Fatalf("err %v, want the failed swap back", err)
+	}
+	after, _ := fa.Status(context.Background())
+	if !equalState(after, before) {
+		t.Errorf("after the failed run: %+v, want the modes and aliases of %+v (calls %q)", after, before, fa.calls)
+	}
+}
+
+func TestRunSkips(t *testing.T) {
+	cat := testCatalog(
+		catalog.Model{ID: "a", Modality: catalog.ModalityChat},
+		catalog.Model{ID: "e", Modality: catalog.ModalityEmbed},
+		catalog.Model{ID: "r", Modality: catalog.ModalityRerank},
+	)
+	cat.LockedAliases = []string{"embed"}
+	fa := newFakeAdmin(map[string]string{"chat": "a", "embed": "e", "rerank": "r"},
+		scheduler.ModelStatus{ID: "a", Mode: state.OnDemand, Phase: "ready"},
+		scheduler.ModelStatus{ID: "e", Mode: state.OnDemand, Phase: "ready"},
+		scheduler.ModelStatus{ID: "r", Mode: state.OnDemand, Phase: "ready"},
+	)
+	_, api := newFakeAPI(t, fa)
+	rep, err := Run(context.Background(), Config{API: api, Admin: fa, Catalog: cat, Runs: 1, ColdRuns: 1, Disruptive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, s := range rep.Skipped {
+		got[s.Name+" "+s.Model] = s.Reason
+	}
+	want := map[string]string{
+		"standby ":                    "no standby_mib",
+		"swap embed":                  "locked alias",
+		"swap chat":                   "no second model of its modality",
+		"swap rerank":                 "no second model of its modality",
+		"swap_failed_requests chat":   "no second model of its modality",
+		"swap_failed_requests rerank": "no second model of its modality",
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("skip %q = %q, want %q (skips %v)", k, got[k], v, got)
+		}
+	}
+	if slices.ContainsFunc(fa.calls, func(c string) bool { return strings.HasPrefix(c, "swap") || strings.HasPrefix(c, "standby") }) {
+		t.Errorf("calls %q: nothing to swap or put to sleep", fa.calls)
+	}
+}

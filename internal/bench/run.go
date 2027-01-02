@@ -10,6 +10,9 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Cl3mi/vramgate/internal/catalog"
@@ -107,7 +110,230 @@ func Run(ctx context.Context, cfg Config) (rep Report, err error) {
 			return rep, err
 		}
 	}
-	return rep, nil
+	if !cfg.Disruptive {
+		return rep, nil
+	}
+	return rep, r.disruptive(ctx, ids, before)
+}
+
+// disruptive runs the measurements that change the deployment: cold loads,
+// sleep and wake, and the swaps of every alias whose target is measured.
+func (r *runner) disruptive(ctx context.Context, ids []string, before scheduler.Snapshot) error {
+	var models []catalog.Model
+	for _, id := range ids {
+		m, _ := r.cfg.Catalog.Get(id)
+		models = append(models, m)
+	}
+	for _, m := range models {
+		if err := r.cold(ctx, m); err != nil {
+			return err
+		}
+	}
+	if err := r.standby(ctx, models); err != nil {
+		return err
+	}
+	for _, alias := range slices.Sorted(maps.Keys(before.Aliases)) {
+		if target := before.Aliases[alias]; slices.Contains(ids, target) {
+			if err := r.swaps(ctx, alias, target, before); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// adminErr returns ctx's error when ctx ended, else err.
+func adminErr(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// cold times the first request after an unload, ColdRuns times. The model
+// is left on-demand.
+func (r *runner) cold(ctx context.Context, m catalog.Model) error {
+	var xs []float64
+	for range r.cfg.ColdRuns {
+		if err := r.cfg.Admin.Deactivate(ctx, m.ID); err != nil {
+			return adminErr(ctx, fmt.Errorf("deactivate %s: %w", m.ID, err))
+		}
+		if err := r.cfg.Admin.Activate(ctx, m.ID, state.OnDemand); err != nil {
+			return adminErr(ctx, fmt.Errorf("activate %s: %w", m.ID, err))
+		}
+		s, err := r.cfg.API.once(ctx, m)
+		if err != nil {
+			return r.failed(ctx, "cold_ttfb", m.ID, err)
+		}
+		xs = append(xs, s.TTFB.Seconds())
+	}
+	r.result("cold_ttfb", m.ID, "s", xs, "")
+	return nil
+}
+
+// standby times putting each model with standby_mib to sleep, and the first
+// request after it (the wake), Runs times.
+func (r *runner) standby(ctx context.Context, models []catalog.Model) error {
+	found := false
+	for _, m := range models {
+		if m.StandbyMiB == 0 {
+			continue
+		}
+		found = true
+		// Pinned models stay awake.
+		if err := r.cfg.Admin.Activate(ctx, m.ID, state.OnDemand); err != nil {
+			return adminErr(ctx, fmt.Errorf("activate %s: %w", m.ID, err))
+		}
+		var sleep, wake []float64
+		for range r.cfg.Runs {
+			if _, err := r.cfg.API.once(ctx, m); err != nil {
+				return r.failed(ctx, "standby", m.ID, err)
+			}
+			start := time.Now()
+			if err := r.sleep(ctx, m.ID); err != nil {
+				return adminErr(ctx, fmt.Errorf("standby %s: %w", m.ID, err))
+			}
+			sleep = append(sleep, time.Since(start).Seconds())
+			s, err := r.cfg.API.once(ctx, m)
+			if err != nil {
+				return r.failed(ctx, "wake_ttfb", m.ID, err)
+			}
+			wake = append(wake, ms(s.TTFB))
+		}
+		r.result("standby", m.ID, "s", sleep, "")
+		r.result("wake_ttfb", m.ID, "ms", wake, "")
+	}
+	if !found {
+		r.skip("standby", "", "no standby_mib")
+	}
+	return nil
+}
+
+// sleep puts id to sleep, retrying while the scheduler still counts the
+// request that just finished as in flight.
+func (r *runner) sleep(ctx context.Context, id string) error {
+	for i := 0; ; i++ {
+		err := r.cfg.Admin.Standby(ctx, id)
+		if err == nil || i == 20 || !strings.Contains(err.Error(), "in flight") {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// second returns another model of m's modality that is not disabled.
+func second(cat *catalog.Catalog, snap scheduler.Snapshot, m catalog.Model) (catalog.Model, bool) {
+	mode := modes(snap)
+	for _, o := range cat.Models {
+		if o.ID != m.ID && o.Modality == m.Modality && mode[o.ID] != state.Disabled {
+			return o, true
+		}
+	}
+	return catalog.Model{}, false
+}
+
+// swaps times swapping alias from target to a second model and back, each
+// to a loaded model, ColdRuns rounds; then the swap under load.
+func (r *runner) swaps(ctx context.Context, alias, target string, snap scheduler.Snapshot) error {
+	if r.cfg.Catalog.Locked(alias) {
+		r.skip("swap", alias, "locked alias")
+		return nil
+	}
+	m, _ := r.cfg.Catalog.Get(target)
+	o, ok := second(r.cfg.Catalog, snap, m)
+	if !ok {
+		r.skip("swap", alias, "no second model of its modality")
+		r.skip("swap_failed_requests", alias, "no second model of its modality")
+		return nil
+	}
+	var xs []float64
+	for range r.cfg.ColdRuns {
+		for _, step := range [][2]catalog.Model{{m, o}, {o, m}} {
+			d, ok, err := r.swap(ctx, "swap", alias, step[0], step[1])
+			if err != nil || !ok {
+				return err
+			}
+			xs = append(xs, ms(d))
+		}
+	}
+	r.result("swap", alias, "ms", xs, "to "+o.ID+" and back")
+	return r.swapUnderLoad(ctx, alias, m, o)
+}
+
+// swap loads to (so the swap flips to a loaded model) and times the swap.
+// ok is false when loading to failed, which is recorded as a skip of name.
+func (r *runner) swap(ctx context.Context, name, alias string, from, to catalog.Model) (time.Duration, bool, error) {
+	if err := settle(ctx, r.cfg.Admin, to.ID); err != nil {
+		return 0, false, adminErr(ctx, err)
+	}
+	if _, err := r.cfg.API.once(ctx, to); err != nil {
+		return 0, false, r.failed(ctx, name, alias, fmt.Errorf("load %s: %w", to.ID, err))
+	}
+	start := time.Now()
+	if err := r.cfg.Admin.Swap(ctx, alias, from.ID, to.ID); err != nil {
+		return 0, false, adminErr(ctx, fmt.Errorf("swap %s from %s to %s: %w", alias, from.ID, to.ID, err))
+	}
+	return time.Since(start), true, nil
+}
+
+// loadClients is the number of clients during the swap under load.
+const loadClients = 8
+
+// swapUnderLoad swaps alias to o and back while 8 clients send the
+// workload to the alias, and counts the requests that failed.
+func (r *runner) swapUnderLoad(ctx context.Context, alias string, m, o catalog.Model) error {
+	via := m
+	via.ID = alias
+	done := make(chan struct{})
+	var sent, failed atomic.Int64
+	var wg sync.WaitGroup
+	for range loadClients {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				_, err := r.cfg.API.once(ctx, via)
+				if ctx.Err() != nil {
+					return
+				}
+				sent.Add(1)
+				if err != nil {
+					failed.Add(1)
+					r.cfg.Log.Warn("request failed during the swap", "alias", alias, "err", err)
+				}
+			}
+		})
+	}
+	ok, err := func() (bool, error) {
+		for sent.Load() < loadClients {
+			select {
+			case <-ctx.Done():
+				return false, ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		for _, step := range [][2]catalog.Model{{m, o}, {o, m}} {
+			if _, ok, err := r.swap(ctx, "swap_failed_requests", alias, step[0], step[1]); err != nil || !ok {
+				return false, err
+			}
+		}
+		return true, nil
+	}()
+	close(done)
+	wg.Wait()
+	if err != nil || !ok {
+		return err
+	}
+	r.result("swap_failed_requests", alias, "", []float64{float64(failed.Load())},
+		fmt.Sprintf("%d clients, %d requests, swapped to %s and back", loadClients, sent.Load(), o.ID))
+	return nil
 }
 
 // runner collects one run's results.
@@ -341,10 +567,35 @@ func Restore(ctx context.Context, a Admin, api API, cat *catalog.Catalog, before
 			continue
 		}
 		if mod, ok := cat.Get(m.ID); ok {
+			if err := settle(ctx, a, m.ID); err != nil {
+				errs = append(errs, err)
+				continue
+			}
 			if _, err := api.once(ctx, mod); err != nil {
 				errs = append(errs, fmt.Errorf("reload %s: %w", m.ID, err))
 			}
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// settle waits until id is not on its way out (draining, unloading or
+// going to sleep): a request then would be refused instead of loading it.
+func settle(ctx context.Context, a Admin, id string) error {
+	for {
+		snap, err := a.Status(ctx)
+		if err != nil {
+			return err
+		}
+		switch phases(snap)[id] {
+		case "draining", "unloading", "suspending":
+		default:
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
