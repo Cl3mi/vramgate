@@ -1,0 +1,251 @@
+package bench
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Cl3mi/vramgate/internal/catalog"
+	"github.com/Cl3mi/vramgate/internal/scheduler"
+	"github.com/Cl3mi/vramgate/internal/state"
+)
+
+// fakeAdmin keeps a snapshot that its calls change the way the scheduler
+// would, and records the calls. fail[method] = n fails the nth call of
+// method (1-based), -1 fails every call.
+type fakeAdmin struct {
+	mu    sync.Mutex
+	snap  scheduler.Snapshot
+	calls []string
+	fail  map[string]int
+	count map[string]int
+}
+
+func newFakeAdmin(aliases map[string]string, models ...scheduler.ModelStatus) *fakeAdmin {
+	return &fakeAdmin{snap: scheduler.Snapshot{Aliases: maps.Clone(aliases), Models: models}, fail: map[string]int{}, count: map[string]int{}}
+}
+
+func (f *fakeAdmin) call(method, desc string) error {
+	f.calls = append(f.calls, desc)
+	f.count[method]++
+	if n, ok := f.fail[method]; ok && (n == -1 || n == f.count[method]) {
+		return fmt.Errorf("%s failed", desc)
+	}
+	return nil
+}
+
+func (f *fakeAdmin) model(id string) *scheduler.ModelStatus {
+	for i := range f.snap.Models {
+		if f.snap.Models[i].ID == id {
+			return &f.snap.Models[i]
+		}
+	}
+	panic("no model " + id)
+}
+
+func (f *fakeAdmin) Status(context.Context) (scheduler.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.snap
+	s.Aliases = maps.Clone(f.snap.Aliases)
+	s.Models = slices.Clone(f.snap.Models)
+	return s, nil
+}
+
+func (f *fakeAdmin) Activate(_ context.Context, id string, mode state.Mode) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("activate", "activate "+id+" "+string(mode)); err != nil {
+		return err
+	}
+	m := f.model(id)
+	m.Mode = mode
+	if mode == state.Pinned {
+		m.Phase = "ready"
+	}
+	return nil
+}
+
+func (f *fakeAdmin) Deactivate(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("deactivate", "deactivate "+id); err != nil {
+		return err
+	}
+	m := f.model(id)
+	m.Mode, m.Phase = state.Disabled, "idle"
+	return nil
+}
+
+func (f *fakeAdmin) Standby(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("standby", "standby "+id); err != nil {
+		return err
+	}
+	f.model(id).Phase = "sleeping"
+	return nil
+}
+
+func (f *fakeAdmin) Swap(_ context.Context, alias, from, to string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.call("swap", "swap "+alias+" "+from+" "+to); err != nil {
+		return err
+	}
+	f.snap.Aliases[alias] = to
+	fm, tm := f.model(from), f.model(to)
+	if fm.Mode == state.Pinned {
+		fm.Mode, tm.Mode = state.OnDemand, state.Pinned
+	}
+	fm.Phase, tm.Phase = "idle", "ready"
+	return nil
+}
+
+// fakeAPI answers every workload and counts the requests per model; a
+// request loads the model in fa.
+type fakeAPI struct {
+	mu    sync.Mutex
+	count map[string]int
+	fa    *fakeAdmin
+}
+
+func newFakeAPI(t *testing.T, fa *fakeAdmin) (*fakeAPI, API) {
+	f := &fakeAPI{count: map[string]int{}, fa: fa}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model := modelOf(r)
+		f.mu.Lock()
+		f.count[model]++
+		f.mu.Unlock()
+		if fa != nil {
+			fa.mu.Lock()
+			fa.model(model).Phase = "ready"
+			fa.mu.Unlock()
+		}
+		switch r.URL.Path {
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\ndata: [DONE]\n\n")
+		case "/v1/ocr":
+			fmt.Fprint(w, `{"usage_info":{"pages_processed":2}}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return f, API{Base: srv.URL}
+}
+
+// modelOf reads the model of a JSON or multipart request.
+func modelOf(r *http.Request) string {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+		return r.FormValue("model")
+	}
+	var b struct{ Model string }
+	_ = json.NewDecoder(r.Body).Decode(&b)
+	return b.Model
+}
+
+func (f *fakeAPI) requests(model string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.count[model]
+}
+
+func testCatalog(models ...catalog.Model) *catalog.Catalog {
+	return &catalog.Catalog{Version: 1, Models: models}
+}
+
+func TestRestore(t *testing.T) {
+	cat := testCatalog(
+		catalog.Model{ID: "a", Modality: catalog.ModalityChat},
+		catalog.Model{ID: "b", Modality: catalog.ModalityChat},
+		catalog.Model{ID: "p", Modality: catalog.ModalityChat},
+		catalog.Model{ID: "d", Modality: catalog.ModalityChat},
+		catalog.Model{ID: "w", Modality: catalog.ModalityEmbed},
+	)
+	before := scheduler.Snapshot{Aliases: map[string]string{"chat": "a"}, Models: []scheduler.ModelStatus{
+		{ID: "a", Mode: state.OnDemand, Phase: "ready"},
+		{ID: "b", Mode: state.OnDemand, Phase: "idle"},
+		{ID: "p", Mode: state.Pinned, Phase: "ready"},
+		{ID: "d", Mode: state.Disabled, Phase: "idle"},
+		{ID: "w", Mode: state.OnDemand, Phase: "ready"},
+	}}
+	now := func() *fakeAdmin {
+		return newFakeAdmin(map[string]string{"chat": "b"},
+			scheduler.ModelStatus{ID: "a", Mode: state.OnDemand, Phase: "idle"},
+			scheduler.ModelStatus{ID: "b", Mode: state.OnDemand, Phase: "ready"},
+			scheduler.ModelStatus{ID: "p", Mode: state.Disabled, Phase: "idle"},
+			scheduler.ModelStatus{ID: "d", Mode: state.OnDemand, Phase: "idle"},
+			scheduler.ModelStatus{ID: "w", Mode: state.OnDemand, Phase: "idle"},
+		)
+	}
+
+	t.Run("puts everything back", func(t *testing.T) {
+		fa := now()
+		reqs, api := newFakeAPI(t, fa)
+		if err := Restore(context.Background(), fa, api, cat, before); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"activate p pinned", "swap chat b a", "deactivate d"} {
+			if !slices.Contains(fa.calls, want) {
+				t.Errorf("calls %q lack %q", fa.calls, want)
+			}
+		}
+		after, _ := fa.Status(context.Background())
+		if !equalState(after, before) {
+			t.Errorf("after restore: %+v, want the modes and aliases of %+v", after, before)
+		}
+		if reqs.requests("w") != 1 || reqs.requests("a") != 0 {
+			t.Errorf("warm requests: w %d, a %d; want 1 for w (was ready) and none for a (the swap back loaded it)", reqs.requests("w"), reqs.requests("a"))
+		}
+		if reqs.requests("d") != 0 || reqs.requests("p") != 0 {
+			t.Errorf("requests to d %d and p %d, want none (disabled, or loaded by its activation)", reqs.requests("d"), reqs.requests("p"))
+		}
+	})
+
+	t.Run("joins every error and still runs the rest", func(t *testing.T) {
+		fa := now()
+		fa.fail["activate"] = -1
+		reqs, api := newFakeAPI(t, fa)
+		err := Restore(context.Background(), fa, api, cat, before)
+		if err == nil || !strings.Contains(err.Error(), "activate p pinned failed") {
+			t.Fatalf("err %v, want the failed activation", err)
+		}
+		if !slices.Contains(fa.calls, "swap chat b a") || !slices.Contains(fa.calls, "deactivate d") {
+			t.Errorf("calls %q: the swap and the deactivation should still run", fa.calls)
+		}
+		if reqs.requests("w") != 1 {
+			t.Errorf("w got %d warm requests, want 1", reqs.requests("w"))
+		}
+	})
+}
+
+func TestResolveModels(t *testing.T) {
+	cat := testCatalog(catalog.Model{ID: "a", Modality: catalog.ModalityChat}, catalog.Model{ID: "e", Modality: catalog.ModalityEmbed})
+	snap := scheduler.Snapshot{Aliases: map[string]string{"chat": "a", "embed": "e", "chat2": "a"}}
+	if got, err := resolveModels(cat, snap, nil); err != nil || !slices.Equal(got, []string{"a", "e"}) {
+		t.Errorf("default: %v, %v; want the distinct alias targets [a e]", got, err)
+	}
+	if got, err := resolveModels(cat, snap, []string{"embed", "a"}); err != nil || !slices.Equal(got, []string{"e", "a"}) {
+		t.Errorf("aliases and ids: %v, %v; want [e a]", got, err)
+	}
+	if _, err := resolveModels(cat, snap, []string{"nope"}); err == nil {
+		t.Error("an unknown model: want an error")
+	}
+}
+
+func TestRunNeedsPositiveRuns(t *testing.T) {
+	fa := newFakeAdmin(nil)
+	_, api := newFakeAPI(t, fa)
+	if _, err := Run(context.Background(), Config{API: api, Admin: fa, Catalog: testCatalog(), Runs: 0}); err == nil {
+		t.Error("Runs 0: want an error")
+	}
+}
