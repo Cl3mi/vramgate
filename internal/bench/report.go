@@ -180,7 +180,7 @@ func (r Report) summary() string {
 	}
 	chat := r.Aliases["chat"]
 	if res, ok := r.find("cold_ttfb", chat); ok {
-		row("Cold load to first byte, "+chat, bold(res))
+		row("Cold load to first token, "+chat, bold(res))
 	}
 	if res, ok := r.find("ttft", chat); ok {
 		row("Time to first token, loaded", bold(res))

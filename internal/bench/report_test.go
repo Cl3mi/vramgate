@@ -47,7 +47,7 @@ func TestSection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"| Measurement | Result |", "≈ 0.14 ms", "50.4 s", "41.2 ms", "63.4 tok/s", "8 ms", "**0**"} {
+	for _, want := range []string{"| Measurement | Result |", "≈ 0.14 ms", "Cold load to first token, qwen2.5-1.5b-instruct-q4 | **50.4 s**", "41.2 ms", "63.4 tok/s", "8 ms", "**0**"} {
 		if !strings.Contains(sum, want) {
 			t.Errorf("summary lacks %q:\n%s", want, sum)
 		}

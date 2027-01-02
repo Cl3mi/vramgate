@@ -1,0 +1,367 @@
+{
+  "version": 1,
+  "started": "2027-01-02T14:32:28.142702113Z",
+  "command": "vramgate bench --url http://127.0.0.1:18091 --admin-socket ./.data/bench-admin.sock --catalog catalog/dev.yaml --disruptive --yes --overhead ./.data/bench/overhead.txt --out ./.data/bench",
+  "host": {
+    "gpu": "NVIDIA GeForce GTX 1660 SUPER",
+    "compute": "7.5",
+    "memory_mib": 6144,
+    "driver": "620.85.02",
+    "cpu": "Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz",
+    "local": true
+  },
+  "gateway": {
+    "url": "http://127.0.0.1:18091",
+    "path": "direct",
+    "version": "unknown"
+  },
+  "catalog": {
+    "file": "catalog/dev.yaml",
+    "sha256": "c0ddc47abc53cc1e7b9cd97cab15b890c95a9626ce37f1ed320d734df8f9d1af",
+    "models": [
+      {
+        "id": "qwen2.5-0.5b-instruct",
+        "runtime": "llamacpp",
+        "image": "ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:bd2da299042a1d169a7ca237a2a87b99473ee18829c44900518c62cdcde19772",
+        "revision": "9217f5db79a29953eb74d5343926648285ec7e67",
+        "estimate_mib": 1024,
+        "learned_mib": 540
+      },
+      {
+        "id": "qwen2.5-1.5b-instruct",
+        "runtime": "llamacpp",
+        "image": "ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:bd2da299042a1d169a7ca237a2a87b99473ee18829c44900518c62cdcde19772",
+        "revision": "91cad51170dc346986eccefdc2dd33a9da36ead9",
+        "estimate_mib": 2048,
+        "learned_mib": 1198
+      },
+      {
+        "id": "bge-small-en-v1.5",
+        "runtime": "tei",
+        "image": "ghcr.io/huggingface/text-embeddings-inference:turing-1.10.1@sha256:da7cd8662ddae9c41ee65f299e043cb808df1874d9f8ffc583444b236911f687",
+        "revision": "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a",
+        "estimate_mib": 1024,
+        "learned_mib": 176
+      },
+      {
+        "id": "ms-marco-minilm-l6-v2",
+        "runtime": "tei",
+        "image": "ghcr.io/huggingface/text-embeddings-inference:turing-1.10.1@sha256:da7cd8662ddae9c41ee65f299e043cb808df1874d9f8ffc583444b236911f687",
+        "revision": "233902d25c440f23af6f7d6e94d2946bac0bee0a",
+        "estimate_mib": 1024,
+        "learned_mib": 176
+      },
+      {
+        "id": "whisper-small",
+        "runtime": "speaches",
+        "image": "ghcr.io/speaches-ai/speaches:0.9.0-rc.3-cuda@sha256:f4eb14d1c53b19c5bd1f76d10ea9fc10288ceaf82dca09506d3f0ef92ee943de",
+        "revision": "536b0662742c02347bc0e980a01041f333bce120",
+        "estimate_mib": 1536,
+        "learned_mib": 452
+      },
+      {
+        "id": "qwen2.5-vl-3b-instruct",
+        "runtime": "llamacpp",
+        "image": "ghcr.io/ggml-org/llama.cpp:server-cuda@sha256:bd2da299042a1d169a7ca237a2a87b99473ee18829c44900518c62cdcde19772",
+        "revision": "5037fcf163dd95d1e41d1974465f0898ed108ca2",
+        "estimate_mib": 4096,
+        "learned_mib": 3564
+      },
+      {
+        "id": "docling-1.39",
+        "runtime": "docling",
+        "image": "quay.io/docling-project/docling-serve-cu128:v1.39.0@sha256:16085398144b51996062d664a7a2420da80d08d1bcce12b2dac2f5513db8b797",
+        "revision": "sha256:16085398144b51996062d664a7a2420da80d08d1bcce12b2dac2f5513db8b797",
+        "estimate_mib": 2560,
+        "learned_mib": 662
+      }
+    ]
+  },
+  "aliases": {
+    "asr": "whisper-small",
+    "chat": "qwen2.5-1.5b-instruct",
+    "document": "docling-1.39",
+    "embed": "bge-small-en-v1.5",
+    "ocr": "qwen2.5-vl-3b-instruct",
+    "rerank": "ms-marco-minilm-l6-v2"
+  },
+  "results": [
+    {
+      "name": "latency",
+      "model": "whisper-small",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 376.046303,
+      "p95": 406.019915,
+      "min": 373.453483,
+      "max": 406.019915
+    },
+    {
+      "name": "rtf",
+      "model": "whisper-small",
+      "unit": "",
+      "runs": 10,
+      "p50": 0.037604630300000004,
+      "p95": 0.040601991500000004,
+      "min": 0.0373453483,
+      "max": 0.040601991500000004,
+      "note": "10 s of audio"
+    },
+    {
+      "name": "ttft",
+      "model": "qwen2.5-1.5b-instruct",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 7.652769,
+      "p95": 9.716205,
+      "min": 7.435954,
+      "max": 9.716205
+    },
+    {
+      "name": "decode",
+      "model": "qwen2.5-1.5b-instruct",
+      "unit": "tok/s",
+      "runs": 10,
+      "p50": 150.27124764802426,
+      "p95": 152.86098194608894,
+      "min": 145.11303500449424,
+      "max": 152.86098194608894
+    },
+    {
+      "name": "total",
+      "model": "qwen2.5-1.5b-instruct",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 845.644664,
+      "p95": 882.663427,
+      "min": 838.774262,
+      "max": 882.663427
+    },
+    {
+      "name": "latency",
+      "model": "docling-1.39",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 2020.490906,
+      "p95": 2046.552681,
+      "min": 2014.33145,
+      "max": 2046.552681
+    },
+    {
+      "name": "per_page",
+      "model": "docling-1.39",
+      "unit": "s",
+      "runs": 10,
+      "p50": 1.010245453,
+      "p95": 1.0232763405,
+      "min": 1.007165725,
+      "max": 1.0232763405
+    },
+    {
+      "name": "latency",
+      "model": "bge-small-en-v1.5",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 94.315633,
+      "p95": 142.817809,
+      "min": 89.676354,
+      "max": 142.817809
+    },
+    {
+      "name": "ttft",
+      "model": "qwen2.5-vl-3b-instruct",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 14.141089,
+      "p95": 31.404123,
+      "min": 13.340985,
+      "max": 31.404123
+    },
+    {
+      "name": "decode",
+      "model": "qwen2.5-vl-3b-instruct",
+      "unit": "tok/s",
+      "runs": 10,
+      "p50": 93.61036886164295,
+      "p95": 94.84391467563843,
+      "min": 73.90372010207354,
+      "max": 94.84391467563843
+    },
+    {
+      "name": "total",
+      "model": "qwen2.5-vl-3b-instruct",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 1338.218631,
+      "p95": 1700.443818,
+      "min": 1323.360487,
+      "max": 1700.443818
+    },
+    {
+      "name": "latency",
+      "model": "ms-marco-minilm-l6-v2",
+      "unit": "ms",
+      "runs": 10,
+      "p50": 47.597681,
+      "p95": 62.81225,
+      "min": 45.062882,
+      "max": 62.81225
+    },
+    {
+      "name": "cold_ttfb",
+      "model": "whisper-small",
+      "unit": "s",
+      "runs": 3,
+      "p50": 5.160433331,
+      "p95": 6.804966488,
+      "min": 4.809093883,
+      "max": 6.804966488
+    },
+    {
+      "name": "cold_ttfb",
+      "model": "qwen2.5-1.5b-instruct",
+      "unit": "s",
+      "runs": 3,
+      "p50": 88.850144333,
+      "p95": 94.875058871,
+      "min": 88.788514196,
+      "max": 94.875058871
+    },
+    {
+      "name": "cold_ttfb",
+      "model": "docling-1.39",
+      "unit": "s",
+      "runs": 3,
+      "p50": 16.524362801,
+      "p95": 28.377719458,
+      "min": 16.013483794,
+      "max": 28.377719458
+    },
+    {
+      "name": "cold_ttfb",
+      "model": "bge-small-en-v1.5",
+      "unit": "s",
+      "runs": 3,
+      "p50": 8.954730787999999,
+      "p95": 9.650463379,
+      "min": 8.556154289,
+      "max": 9.650463379
+    },
+    {
+      "name": "cold_ttfb",
+      "model": "qwen2.5-vl-3b-instruct",
+      "unit": "s",
+      "runs": 3,
+      "p50": 119.41617533,
+      "p95": 125.392901153,
+      "min": 117.358139386,
+      "max": 125.392901153
+    },
+    {
+      "name": "cold_ttfb",
+      "model": "ms-marco-minilm-l6-v2",
+      "unit": "s",
+      "runs": 3,
+      "p50": 8.551934726,
+      "p95": 9.582607811,
+      "min": 8.515303535,
+      "max": 9.582607811
+    },
+    {
+      "name": "swap",
+      "model": "chat",
+      "unit": "ms",
+      "runs": 6,
+      "p50": 10.092947,
+      "p95": 34.581278,
+      "min": 7.81702,
+      "max": 34.581278,
+      "note": "to qwen2.5-0.5b-instruct and back"
+    },
+    {
+      "name": "swap_failed_requests",
+      "model": "chat",
+      "unit": "",
+      "runs": 1,
+      "p50": 0,
+      "p95": 0,
+      "min": 0,
+      "max": 0,
+      "note": "8 clients, 524 requests, swapped to qwen2.5-0.5b-instruct and back"
+    },
+    {
+      "name": "overhead_direct",
+      "model": "",
+      "unit": "µs",
+      "runs": 6,
+      "p50": 88.033,
+      "p95": 97.005,
+      "min": 84.581,
+      "max": 97.005,
+      "note": "in-process"
+    },
+    {
+      "name": "overhead_gateway",
+      "model": "",
+      "unit": "µs",
+      "runs": 6,
+      "p50": 231.2,
+      "p95": 290.121,
+      "min": 226.695,
+      "max": 290.121,
+      "note": "in-process"
+    }
+  ],
+  "skipped": [
+    {
+      "name": "standby",
+      "model": "",
+      "reason": "no standby_mib"
+    },
+    {
+      "name": "swap",
+      "model": "asr",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap_failed_requests",
+      "model": "asr",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap",
+      "model": "document",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap_failed_requests",
+      "model": "document",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap",
+      "model": "embed",
+      "reason": "locked alias"
+    },
+    {
+      "name": "swap",
+      "model": "ocr",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap_failed_requests",
+      "model": "ocr",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap",
+      "model": "rerank",
+      "reason": "no second model of its modality"
+    },
+    {
+      "name": "swap_failed_requests",
+      "model": "rerank",
+      "reason": "no second model of its modality"
+    }
+  ]
+}

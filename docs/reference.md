@@ -66,6 +66,7 @@ The running gateway is managed through its admin socket. Add `--admin-socket .da
 | `vramgate models gc --catalog <file>` | Removes from the store (`--store`) what no model of that catalog references: old revisions, dropped models, their hub views, leftovers of interrupted pulls and crashed hub-view builds (nothing while a pull of that model runs). `--dry-run` only lists them. It reads the store, not the gateway: run it with the catalog the gateway serves. |
 | `vramgate health` | Aggregate health (`ok`, `degraded` or `failing`) with reasons and certificate expiry; exits 0, 1 or 2. |
 | `vramgate catalog check` | Checks a catalog (`--catalog`) offline against the GPU it declares, or this host's (`--host`): compute capabilities, fit with the pinned models (`--state`), pickle weights, the runtimes' dry run. Output and exit status as `doctor`'s. CI runs it on both shipped catalogs (`make catalog-check`). |
+| `vramgate bench` | Measures a running gateway through its API (`--url`, with `--key-file` or `$VRAMGATE_BENCH_KEY`, `--ca-file` for the edge) and admin socket: time to first token, decode tokens/s and latency per model, `--runs` requests each after a warm-up. By default it measures only loaded models and changes nothing. `--disruptive` (asks first, or `--yes`) also measures cold loads, sleep and wake, alias swaps and a swap under 8 clients, then restores every mode and alias and reloads the models that were loaded, also after a failure or Ctrl-C. Writes JSON and Markdown (`--out`); exits 0, 1 (something skipped or failed) or 2. `vramgate bench report [--update FILE] REPORT.json` renders a report or regenerates the tables in docs. [Guide](benchmarks/README.md) |
 | `vramgate doctor` | Checks the host: NVIDIA driver and the GPU's compute capability, CUDA version, the container toolkit's CDI spec, Docker (`--docker-host`), free disk in `--store`, the CA (`--pki-dir`) and published leaves (`--mtls-certs-dir`), the catalog (`--catalog`) against the GPU (`--state`, `--gpu-index`), its runtime images present locally, and the running gateway's health (`--admin-socket`). The clock is compared with `--time-url` only with `--online`. Each check prints `ok`, `warn`, `fail` or `skip` with a fix; exits 0, 1 (a warning) or 2 (a failure). |
 | `vramgate ca init\|status\|renew-intermediate` | mTLS CA: create the intermediate in `--pki-dir` and the root key in `--root-dir` (outside it, and outside `--data-dir` if given), each key with its own passphrase (`--passphrase-file`, `--root-passphrase-file`; files only), show expiry and where the root key is (exit 1 under 30 days or with the root key in `--pki-dir`), or issue a new intermediate with the root key. |
 | `vramgate sidecar` | mTLS proxy for a component that can't do mTLS: `--server <listen>=<upstream>:<ids>` in front of it, `--client <listen>=<upstream>:<id>` (loopback) for its outbound calls; certificates from `--certs`, reloaded without restarts. |
@@ -217,26 +218,38 @@ make e2e-prod-gpu-dryrun # the same script with fake vLLM runtimes, on any NVIDI
 
 ## Benchmarks
 
-Every number below was measured on the development machine: a **GTX 1660 SUPER (6 GB)** with an **Intel i5-9400F** and llama.cpp `server-cuda` images, using the dev catalog's Q4_K_M models. Each row says how to reproduce it.
+Every number below was measured on the development machine, a **GTX 1660 SUPER (6 GB)** with an **Intel i5-9400F**, with the dev catalog, by `make bench`. It runs `vramgate bench --disruptive` against `serve` on its plain listener, so the figures leave out Caddy and LiteLLM. The tables are generated from [its report](benchmarks/dev-gtx1660s.json), and the [benchmarks guide](benchmarks/README.md) explains how to run the same bench on another host and what each figure means.
 
-| Measurement | Result | How |
-|---|---:|---|
-| Gateway overhead per request | **≈ 0.14 ms** (216 µs vs. 77 µs direct) | `go test -run '^$' -bench GatewayOverhead -count 6 ./test/integration` |
-| Restart `serve` → serving again | **≈ 70 ms, 0 reloads** | `make e2e-gpu`, "restart adopts the running runtime" |
-| Cold load the same model would cost instead | 50–56 s | `make e2e-gpu`, `load_seconds` in the log |
-| Alias flip to an already-resident model | **8 ms** | `make e2e-gpu`, `models swap` output |
-| Requests dropped during a swap under load | **0** of all requests from 8 concurrent streaming clients | `go test -run SwapUnderLoad ./test/integration` |
+<!-- bench:summary:begin -->
+| Measurement | Result |
+|---|---:|
+| Gateway overhead per request (in-process) | **≈ 0.14 ms** (231 µs vs. 88 µs direct) |
+| Cold load to first token, qwen2.5-1.5b-instruct | **88.9 s** |
+| Time to first token, loaded | **7.65 ms** |
+| Decode speed | **150 tok/s** |
+| Alias flip to a resident model | **10.1 ms** |
+| Requests dropped during a swap, 8 concurrent streams | **0** |
+<!-- bench:summary:end -->
 
-**Measured VRAM footprint** (learned from the runtime's process tree, `--ctx-size 4096`):
+**Per model.** Learned VRAM is read from the runtime's process tree; "Loaded" is the median time to first token (chat, OCR) or request latency with the model loaded; "Cold load" is the median time from the request that starts the runtime to its first token or answer.
 
-| Model | Catalog estimate | Measured | Cold load |
-|---|---:|---:|---:|
-| Qwen2.5-0.5B-Instruct Q4_K_M | 1024 MiB | 540 MiB | 55.6 s |
-| Qwen2.5-1.5B-Instruct Q4_K_M | 2048 MiB | 1198 MiB | 50.0 s |
+<!-- bench:models:begin -->
+| Model | Runtime | VRAM estimate | Learned | Loaded | Decode | Cold load |
+|---|---|---:|---:|---:|---:|---:|
+| qwen2.5-0.5b-instruct | llamacpp | 1024 MiB | 540 MiB | – | – | – |
+| qwen2.5-1.5b-instruct | llamacpp | 2048 MiB | 1198 MiB | 7.65 ms to first token | 150 tok/s | 88.9 s |
+| bge-small-en-v1.5 | tei | 1024 MiB | 176 MiB | 94.3 ms | – | 8.95 s |
+| ms-marco-minilm-l6-v2 | tei | 1024 MiB | 176 MiB | 47.6 ms | – | 8.55 s |
+| whisper-small | speaches | 1536 MiB | 452 MiB | 376 ms | – | 5.16 s |
+| qwen2.5-vl-3b-instruct | llamacpp | 4096 MiB | 3564 MiB | 14.1 ms to first token | 93.6 tok/s | 119 s |
+| docling-1.39 | docling | 2560 MiB | 662 MiB | 2020 ms | – | 16.5 s |
+<!-- bench:models:end -->
+
+A restarted `serve` serves again in **≈ 70 ms with 0 reloads**, adopting its running runtimes (`make e2e-gpu`, "restart adopts the running runtime"). This is not a bench figure: the bench cannot restart a gateway that systemd or Compose runs.
 
 Notes:
 - **Overhead.** The gateway-overhead benchmark runs in-process against a fake runtime that answers instantly, so it isolates what vramgate adds: alias resolution, admission through the event loop, and one extra HTTP hop. Against a real model's response time of tens to thousands of milliseconds, 0.14 ms is noise.
-- **Cold loads.** The 50–56 s cold loads on this card are dominated by runtime start-up, not by reading the weights. A fresh llama.cpp runtime's first request waits as well: measured against the runtime directly, without vramgate, Qwen2.5-0.5B sent its first token 58 s after `/health` turned ready (51 s after the start) and then paused 16 s mid-stream, while the second request answered in 27 ms. A likely cause is CUDA's kernel cache not surviving between containers (not confirmed). That cost is exactly what adoption avoids on every gateway restart.
+- **Cold loads.** A cold llama.cpp model sends its first token 89 s (Qwen2.5-1.5B) to 119 s (Qwen2.5-VL-3B) after the request that starts it on this card: 48–55 s until the runtime reports ready (`load_seconds` in serve's log), then 35–65 s until the first request's first token. Both are runtime start-up, not reading the weights. Measured against the runtime directly, without vramgate, Qwen2.5-0.5B sent its first token 58 s after `/health` turned ready (51 s after the start) and then paused 16 s mid-stream, while the second request answered in 27 ms. A likely cause is CUDA's kernel cache not surviving between containers (not confirmed). That cost is exactly what adoption avoids on every gateway restart.
 - **Reservations stay conservative.** The scheduler reserves `max(estimate, learned)`, so a model that uses less than its estimate still reserves the estimate. Tighten `vram_estimate_mib` in the catalog to pack more models.
 
 ## Limitations

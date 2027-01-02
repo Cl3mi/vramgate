@@ -28,14 +28,14 @@ On a single GPU server:
 
 - **VRAM runs out.** Every model wants a slice, and nothing tracks who holds what.
 - **Switching models means downtime.** Restarting a runtime drops every request in flight.
-- **Restarts are slow.** Each model pays a cold load again, about a minute each on the dev GPU.
+- **Restarts are slow.** Each model pays a cold load again: on the dev GPU, a 1.5B llama.cpp model sends its first token about 90 s after the request that starts it.
 - **The supply chain is trusted blindly.** Downloaded weights are rarely verified, and images are rarely pinned.
 
 ## Engineering highlights
 
 - **A pure scheduler core.** All decisions come from one function without I/O, `Decide(state, now, event) → actions`. One goroutine owns the state, and workers carry out the actions against Docker. Property-based tests throw random event sequences at the core and check its [invariants](#scheduler-invariants) after every step.
 - **Zero-downtime swaps with rollback.** Clients call a stable alias such as `chat`. A swap loads the new model next to the old one, flips the alias atomically and drains the old one. If the new model fails to load, the alias stays where it was.
-- **Adoption across restarts.** A restarted gateway picks up its running runtimes in about 70 ms, where a cold load takes 50 s. A hash of each container's spec makes sure it never adopts a runtime whose image, arguments or mounts have changed.
+- **Adoption across restarts.** A restarted gateway picks up its running runtimes in about 70 ms, where a cold load takes about 90 s to the first token. A hash of each container's spec makes sure it never adopts a runtime whose image, arguments or mounts have changed.
 - **Learned VRAM.** It measures each runtime's real memory use across its whole process tree, then reserves `max(estimate, measured)`. Idle vLLM models are put to sleep before anything is unloaded, so the next request wakes them in seconds.
 - **A verified model supply chain.** Weights are pinned to a Hugging Face commit and checked file by file against the hub's SHA-256. Pickle formats are refused and images are pinned by digest.
 - **mTLS with its own CA.** Every hop behind the edge uses SPIFFE-style identities. Leaves last 7 days and are renewed at two thirds of their life, without a restart or a dropped request (tested under load).
@@ -92,15 +92,20 @@ These hold after every step of every generated event sequence ([rapid](https://g
 
 ## Benchmarks
 
-Measured on a GTX 1660 SUPER (6 GB) with an i5-9400F, using llama.cpp and Q4_K_M models. The [reference](docs/reference.md#benchmarks) has the command behind each number.
+Measured on a GTX 1660 SUPER (6 GB) with an i5-9400F, using llama.cpp and Q4_K_M models, by `make bench` ([report](docs/benchmarks/dev-gtx1660s.json), [how to run it on your hardware](docs/benchmarks/README.md)). The [reference](docs/reference.md#benchmarks) has every model's figures.
 
+<!-- bench:summary:begin -->
 | Measurement | Result |
 |---|---:|
-| Gateway overhead per request | **≈ 0.14 ms** |
-| Restart → serving again | **≈ 70 ms, 0 reloads** (a cold load: 50–56 s) |
-| Alias flip to a resident model | **8 ms** |
+| Gateway overhead per request (in-process) | **≈ 0.14 ms** (231 µs vs. 88 µs direct) |
+| Cold load to first token, qwen2.5-1.5b-instruct | **88.9 s** |
+| Time to first token, loaded | **7.65 ms** |
+| Decode speed | **150 tok/s** |
+| Alias flip to a resident model | **10.1 ms** |
 | Requests dropped during a swap, 8 concurrent streams | **0** |
-| Qwen2.5-1.5B VRAM: estimate → measured | 2048 → **1198 MiB** |
+<!-- bench:summary:end -->
+
+A restarted gateway serves again in **≈ 70 ms with 0 reloads**, adopting its running runtimes (`make e2e-gpu`).
 
 ## Quickstart
 

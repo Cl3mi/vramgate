@@ -10,7 +10,7 @@ comma    := ,
 # The archive SBOMs need syft on PATH; without it the snapshot skips them.
 SNAPSHOT_SKIP := publish,sign$(if $(shell command -v syft 2>/dev/null),,$(comma)sbom)
 
-.PHONY: build image test lint catalog-check lint-docker prometheus-check compose-test e2e-gpu e2e-compose-gpu e2e-prod-gpu e2e-prod-gpu-dryrun demo release-snapshot clean
+.PHONY: build image test lint catalog-check lint-docker prometheus-check compose-test e2e-gpu e2e-compose-gpu e2e-prod-gpu e2e-prod-gpu-dryrun bench demo release-snapshot clean
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BIN) ./cmd/vramgate
@@ -43,6 +43,10 @@ compose-test:
 
 e2e-gpu:
 	test/e2e/smoke.sh
+
+# Benchmarks the dev profile on the GPU and regenerates the docs' tables.
+bench:
+	test/e2e/bench.sh
 
 e2e-compose-gpu:
 	test/e2e/compose-gpu.sh

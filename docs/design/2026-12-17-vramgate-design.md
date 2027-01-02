@@ -385,6 +385,7 @@ Flags come before positional arguments; a flag after them is refused.
 | Fakes | `gpu.Fake` (implements the GPU interface) and `test/fakeruntime` (OpenAI-compatible server with configurable load delay, simulated VRAM claim, failure injection, streaming) | used by the layers above and below |
 | Integration (no GPU) | full compose stack with fake runtimes: swap under load drops **zero** requests; crash recovery; orchestrator restart adopts runtimes; **mTLS rotation with 2-minute certificates under load drops zero requests**; a runtime cannot reach the internet; the container hardening policy holds; LiteLLM key, allow-list and limits behave correctly | CI |
 | E2E (real GPU) | `make e2e-gpu` with the `dev` profile on the GTX 1660: real llama.cpp, TEI, speaches and a small VL model; one request per modality; a swap | local, manual |
+| Benchmark (real GPU, M11) | `make bench`: `vramgate bench --disruptive` against `serve` with the `dev` profile measures time to first token, decode speed and latency per model, cold loads, swaps and a swap under 8 clients, then restores modes and aliases. Its report is committed (`docs/benchmarks/dev-gtx1660s.json`) and the README's and the reference's tables are generated from it; a test keeps them in sync. Operators run `vramgate bench` against their own deployment ([guide](../benchmarks/README.md)) | local, manual |
 
 Tests are written test-first per the project workflow.
 

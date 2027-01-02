@@ -372,3 +372,34 @@ func TestServeAdaptersCarryTheDocumentLimits(t *testing.T) {
 		t.Fatalf("docling adapter %+v, want %+v", got, want)
 	}
 }
+
+// TestBenchTablesInSync keeps the generated benchmark tables in the docs
+// equal to what `vramgate bench report --update` renders from the
+// committed dev-GPU report.
+func TestBenchTablesInSync(t *testing.T) {
+	rep, err := readBenchReport("../../docs/benchmarks/dev-gtx1660s.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, sections := range map[string][]string{
+		"../../README.md":         {"summary"},
+		"../../docs/reference.md": {"summary", "models"},
+	} {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range sections {
+			if !strings.Contains(string(data), "<!-- bench:"+s+":begin -->") {
+				t.Errorf("%s has no bench:%s section", file, s)
+			}
+		}
+		got, err := updateSections(string(data), rep)
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if got != string(data) {
+			t.Errorf("%s: the generated tables differ from docs/benchmarks/dev-gtx1660s.json; run `vramgate bench report --update %s docs/benchmarks/dev-gtx1660s.json`", file, filepath.Base(file))
+		}
+	}
+}

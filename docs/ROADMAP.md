@@ -24,13 +24,13 @@ The milestones are ordered, not dated.
 | [**M7 Tracing**](#m7-tracing) | One OpenTelemetry trace per request, from queue wait through load or wake to the first byte, in Tempo behind mTLS; metrics for the phase on arrival, queue wait, exit reasons and error causes; 400 days of Prometheus | ✅ |
 | [**M9 Document OCR**](#m9-document-ocr) | `/v1/ocr` in Mistral's OCR format: a PDF or image in, pages with Markdown, tables and layout blocks out, from a scheduled Docling runtime ([ADR 0010](adr/0010-docling-for-document-ocr.md)); priced per page | ✅ |
 | [**M10 Hardware profiles**](#m10-hardware-profiles) | A catalog declares its GPU and each entry's compute capabilities; `vramgate catalog check`, `doctor` and `serve` refuse a catalog that cannot work on the GPU before a model starts ([ADR 0011](adr/0011-one-catalog-per-gpu-profile.md)) | ✅ |
+| [**M11 Benchmark harness**](#m11-benchmark-harness) | `vramgate bench` measures a running deployment through its API and admin socket (time to first token, tokens/s, latency, cold loads, sleep and wake, swaps, a swap under load) and restores it; `make bench` on the dev GPU generates the README's and the reference's tables. The prod run is part of M8 | ✅ |
 
 ## Planned
 
 | Milestone | Scope | Status |
 |---|---|:-:|
 | [**M8 Prod hardware and v0.1.0**](#m8-prod-hardware-and-v010) | The prod profile verified on a ~96 GB GPU; the first signed release | ⬜ |
-| [**M11 Benchmark harness**](#m11-benchmark-harness) | One command that measures a deployment on its own hardware | ⬜ |
 
 ### M7 Tracing
 
@@ -54,7 +54,7 @@ The milestones are ordered, not dated.
 
 **Scope.**
 - Run `make e2e-prod-gpu` on a ~96 GB GPU (RTX PRO 6000 Blackwell class): vLLM's sleep mode and wake, several vLLM instances sharing the GPU, and TEI's Blackwell build with bge-m3.
-- Record the figures (load, sleep and wake times, measured VRAM per model, swap under load) in the design spec's assumptions (§13) and in the README's benchmarks next to the dev GPU's.
+- Record the figures (load, sleep and wake times, measured VRAM per model, swap under load) in the design spec's assumptions (§13), and run `vramgate bench --disruptive` with `catalog/prod.yaml` through the edge: its report goes to `docs/benchmarks/` next to the dev GPU's ([guide](benchmarks/README.md)), and the README shows both.
 - Fix what the run finds. An assumption that fails gets an ADR and a change, not a footnote.
 - Tag v0.1.0 through the release chain ([runbook](runbooks/release.md)): binaries and image signed with cosign, SBOM, SLSA provenance, verified as [`SECURITY.md`](../SECURITY.md) describes.
 
@@ -105,3 +105,5 @@ The milestones are ordered, not dated.
 **Out of scope.** Model quality evaluations; load testing of LiteLLM or Postgres.
 
 **Done when.** The harness runs on the dev GPU in `make e2e-gpu`'s environment and on the prod GPU, and the README's benchmark tables are generated from its reports.
+
+**As built.** `vramgate bench` in the binary ([guide](benchmarks/README.md)), against any OpenAI-compatible URL with a key from `--key-file` or `$VRAMGATE_BENCH_KEY`, and the admin socket. By default it measures only loaded models and changes nothing; `--disruptive` asks first and then measures cold loads (`--cold-runs`, default 3, since each costs a load), sleep and wake, alias swaps to a loaded model and back, and a swap under 8 clients. Afterwards, also after a failure or Ctrl-C, it restores modes and aliases and reloads what was loaded. `make bench` runs it on the dev GPU and regenerates the tables between `<!-- bench:… -->` markers from `docs/benchmarks/dev-gtx1660s.json`; `TestBenchTablesInSync` keeps them equal. Its first dev runs found that `models deactivate` returns before the runtime is gone (the bench now waits for it), and that a cold llama.cpp model's first token takes 89 s, not the 50–56 s the docs had: that was the time until the runtime reported ready. The gateway's version is not exposed and is reported as unknown. The prod GPU's report is part of [M8](#m8-prod-hardware-and-v010).
