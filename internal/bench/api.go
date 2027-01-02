@@ -76,8 +76,12 @@ func (a API) post(ctx context.Context, path, contentType string, body []byte) (*
 	}
 	if resp.StatusCode/100 != 2 {
 		defer resp.Body.Close()
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		return nil, &StatusError{Status: resp.StatusCode, Body: strings.TrimSpace(string(data))}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		body := string(data)
+		if a.Key != "" {
+			body = strings.ReplaceAll(body, a.Key, "[key]") // a server that echoes it
+		}
+		return nil, &StatusError{Status: resp.StatusCode, Body: truncate(strings.TrimSpace(body), 300)}
 	}
 	return resp, nil
 }

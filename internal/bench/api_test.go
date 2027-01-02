@@ -198,3 +198,15 @@ func TestEmbedRerankTranscribeDocument(t *testing.T) {
 		}
 	}
 }
+
+func TestAPIErrorRedactsAnEchoedKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprintf(w, `{"error":{"message":"invalid key: %s"}}`, r.Header.Get("Authorization"))
+	}))
+	defer srv.Close()
+	_, err := API{Base: srv.URL, Key: testKey}.Embed(context.Background(), "embed")
+	if err == nil || strings.Contains(err.Error(), testKey) {
+		t.Errorf("err %v: want a 401 without the key the server echoed", err)
+	}
+}
