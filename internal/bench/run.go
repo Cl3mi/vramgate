@@ -180,32 +180,39 @@ func (r *runner) standby(ctx context.Context, models []catalog.Model) error {
 			continue
 		}
 		found = true
-		// Pinned models stay awake.
-		if err := r.cfg.Admin.Activate(ctx, m.ID, state.OnDemand); err != nil {
-			return adminErr(ctx, fmt.Errorf("activate %s: %w", m.ID, err))
+		if err := r.standbyModel(ctx, m); err != nil {
+			return err
 		}
-		var sleep, wake []float64
-		for range r.cfg.Runs {
-			if _, err := r.cfg.API.once(ctx, m); err != nil {
-				return r.failed(ctx, "standby", m.ID, err)
-			}
-			start := time.Now()
-			if err := r.sleep(ctx, m.ID); err != nil {
-				return adminErr(ctx, fmt.Errorf("standby %s: %w", m.ID, err))
-			}
-			sleep = append(sleep, time.Since(start).Seconds())
-			s, err := r.cfg.API.once(ctx, m)
-			if err != nil {
-				return r.failed(ctx, "wake_ttfb", m.ID, err)
-			}
-			wake = append(wake, ms(s.TTFB))
-		}
-		r.result("standby", m.ID, "s", sleep, "")
-		r.result("wake_ttfb", m.ID, "ms", wake, "")
 	}
 	if !found {
 		r.skip("standby", "", "no standby_mib")
 	}
+	return nil
+}
+
+func (r *runner) standbyModel(ctx context.Context, m catalog.Model) error {
+	// Pinned models stay awake.
+	if err := r.cfg.Admin.Activate(ctx, m.ID, state.OnDemand); err != nil {
+		return adminErr(ctx, fmt.Errorf("activate %s: %w", m.ID, err))
+	}
+	var sleep, wake []float64
+	for range r.cfg.Runs {
+		if _, err := r.cfg.API.once(ctx, m); err != nil {
+			return r.failed(ctx, "standby", m.ID, err)
+		}
+		start := time.Now()
+		if err := r.sleep(ctx, m.ID); err != nil {
+			return adminErr(ctx, fmt.Errorf("standby %s: %w", m.ID, err))
+		}
+		sleep = append(sleep, time.Since(start).Seconds())
+		s, err := r.cfg.API.once(ctx, m)
+		if err != nil {
+			return r.failed(ctx, "wake_ttfb", m.ID, err)
+		}
+		wake = append(wake, ms(s.TTFB))
+	}
+	r.result("standby", m.ID, "s", sleep, "")
+	r.result("wake_ttfb", m.ID, "ms", wake, "")
 	return nil
 }
 

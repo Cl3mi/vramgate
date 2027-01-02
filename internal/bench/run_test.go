@@ -26,6 +26,8 @@ type fakeAdmin struct {
 	calls []string
 	fail  map[string]int
 	count map[string]int
+	// onStandby runs after a successful Standby, without the lock.
+	onStandby func(id string)
 }
 
 func newFakeAdmin(aliases map[string]string, models ...scheduler.ModelStatus) *fakeAdmin {
@@ -91,6 +93,11 @@ func (f *fakeAdmin) Standby(_ context.Context, id string) error {
 		return err
 	}
 	f.model(id).Phase = "sleeping"
+	if f.onStandby != nil {
+		f.mu.Unlock()
+		f.onStandby(id)
+		f.mu.Lock()
+	}
 	return nil
 }
 
@@ -115,15 +122,21 @@ type fakeAPI struct {
 	mu    sync.Mutex
 	count map[string]int
 	fa    *fakeAdmin
+	fail  map[string]bool // models whose requests answer 500
 }
 
 func newFakeAPI(t *testing.T, fa *fakeAdmin) (*fakeAPI, API) {
-	f := &fakeAPI{count: map[string]int{}, fa: fa}
+	f := &fakeAPI{count: map[string]int{}, fa: fa, fail: map[string]bool{}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		model := modelOf(r)
 		f.mu.Lock()
 		f.count[model]++
+		fail := f.fail[model]
 		f.mu.Unlock()
+		if fail {
+			http.Error(w, `{"error":{"message":"boom"}}`, http.StatusInternalServerError)
+			return
+		}
 		if fa != nil {
 			fa.mu.Lock()
 			fa.model(model).Phase = "ready"
@@ -305,5 +318,38 @@ func TestRunSkips(t *testing.T) {
 	}
 	if slices.ContainsFunc(fa.calls, func(c string) bool { return strings.HasPrefix(c, "swap") || strings.HasPrefix(c, "standby") }) {
 		t.Errorf("calls %q: nothing to swap or put to sleep", fa.calls)
+	}
+}
+
+func TestRunStandbyFailureSkipsOnlyThatModel(t *testing.T) {
+	cat := testCatalog(
+		catalog.Model{ID: "v1", Modality: catalog.ModalityChat, StandbyMiB: 100},
+		catalog.Model{ID: "v2", Modality: catalog.ModalityChat, StandbyMiB: 100},
+	)
+	fa := newFakeAdmin(map[string]string{"chat": "v1"},
+		scheduler.ModelStatus{ID: "v1", Mode: state.OnDemand, Phase: "ready"},
+		scheduler.ModelStatus{ID: "v2", Mode: state.OnDemand, Phase: "ready"},
+	)
+	reqs, api := newFakeAPI(t, fa)
+	// v1 answers until its standby measurement, then fails.
+	var once sync.Once
+	fa.onStandby = func(id string) {
+		if id == "v1" {
+			once.Do(func() { reqs.mu.Lock(); reqs.fail["v1"] = true; reqs.mu.Unlock() })
+		}
+	}
+	rep, err := Run(context.Background(), Config{API: api, Admin: fa, Catalog: cat, Models: []string{"v1", "v2"}, Runs: 1, ColdRuns: 1, Disruptive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v1Failed, v2Measured bool
+	for _, s := range rep.Skipped {
+		v1Failed = v1Failed || (s.Name == "wake_ttfb" && s.Model == "v1" && strings.HasPrefix(s.Reason, "failed:"))
+	}
+	for _, r := range rep.Results {
+		v2Measured = v2Measured || (r.Name == "wake_ttfb" && r.Model == "v2")
+	}
+	if !v1Failed || !v2Measured {
+		t.Errorf("v1's wake failed: %v, v2's wake measured: %v; want both (results %+v, skips %+v)", v1Failed, v2Measured, rep.Results, rep.Skipped)
 	}
 }

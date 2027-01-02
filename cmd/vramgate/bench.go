@@ -83,10 +83,7 @@ func cmdBench(ctx context.Context, args []string, in io.Reader, out, errOut io.W
 	if err != nil {
 		return err
 	}
-	var names []string
-	if *models != "" {
-		names = strings.Split(*models, ",")
-	}
+	names := modelList(*models)
 	if *disruptive && !*yes {
 		ok, err := confirm(in, errOut, cat, names, *coldRuns)
 		if err != nil {
@@ -139,6 +136,18 @@ func cmdBench(ctx context.Context, args []string, in io.Reader, out, errOut io.W
 		return &exitError{code: 1, err: fmt.Errorf("%d measurements were skipped or failed (listed in the report)", len(rep.Skipped))}
 	}
 	return nil
+}
+
+// modelList splits --models at commas, dropping blanks; empty means every
+// alias target.
+func modelList(s string) []string {
+	var out []string
+	for _, n := range strings.Split(s, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // benchKey reads the API key from file, or else from $VRAMGATE_BENCH_KEY.

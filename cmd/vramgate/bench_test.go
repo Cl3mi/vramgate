@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,4 +128,13 @@ func loadBenchReport(t *testing.T, path string) bench.Report {
 		t.Fatal(err)
 	}
 	return r
+}
+
+func TestBenchModelsList(t *testing.T) {
+	if got := modelList(" chat, embed ,,qwen "); !slices.Equal(got, []string{"chat", "embed", "qwen"}) {
+		t.Errorf("modelList = %q", got)
+	}
+	if got := modelList(""); got != nil {
+		t.Errorf("modelList(\"\") = %q, want nil (every alias target)", got)
+	}
 }
