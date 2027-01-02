@@ -1,0 +1,18 @@
+goos: linux
+goarch: amd64
+pkg: github.com/Cl3mi/vramgate/test/integration
+cpu: Intel(R) Core(TM) i5-9400F CPU @ 2.90GHz
+BenchmarkGatewayOverhead/direct-6         	   15612	     70000 ns/op
+BenchmarkGatewayOverhead/direct-6         	   15102	     72000 ns/op
+BenchmarkGatewayOverhead/direct-6         	   14997	     74000 ns/op
+BenchmarkGatewayOverhead/direct-6         	   14803	     76000 ns/op
+BenchmarkGatewayOverhead/direct-6         	   14522	     78000 ns/op
+BenchmarkGatewayOverhead/direct-6         	   14010	     80000 ns/op
+BenchmarkGatewayOverhead/gateway-6        	    5512	    210000 ns/op
+BenchmarkGatewayOverhead/gateway-6        	    5421	    212000 ns/op
+BenchmarkGatewayOverhead/gateway-6        	    5390	    214000 ns/op
+BenchmarkGatewayOverhead/gateway-6        	    5301	    216000 ns/op
+BenchmarkGatewayOverhead/gateway-6        	    5288	    218000 ns/op
+BenchmarkGatewayOverhead/gateway-6        	    5197	    220000 ns/op
+PASS
+ok  	github.com/Cl3mi/vramgate/test/integration	14.071s
