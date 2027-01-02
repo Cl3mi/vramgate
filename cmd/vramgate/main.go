@@ -37,6 +37,10 @@ commands:
   catalog check      check a catalog against the GPU it declares, or this host's (--host): compute
                      capability, fit with the pinned models (--state), pickle weights, the
                      runtimes' dry run; exit 0 ok, 1 warning, 2 failure
+  bench              measure a running gateway: TTFT, tokens/s, latency per model; --disruptive also
+                     cold loads, sleep and wake, swaps; restores modes and aliases; report as JSON
+                     and Markdown
+  bench report       render a bench report, or update the generated tables in docs (--update)
   litellm-config     print LiteLLM's config for the catalog (aliases and ids, all routed here)
   health             show the gateway's aggregate health; exit 0 ok, 1 degraded, 2 failing
   doctor             check the host: GPU driver, CUDA, CDI, Docker, disk, clock, certificates,
@@ -165,6 +169,8 @@ func run(ctx context.Context, stop func(), args []string, out io.Writer, log *sl
 		return cmdCA(ctx, args[1], args[2:], out)
 	case "catalog":
 		return cmdCatalog(ctx, args[1:], out)
+	case "bench":
+		return cmdBench(ctx, args[1:], os.Stdin, out, os.Stderr)
 	case "litellm-config":
 		return cmdLiteLLMConfig(args[1:], out)
 	case "sidecar":

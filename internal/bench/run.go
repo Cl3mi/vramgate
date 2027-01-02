@@ -84,7 +84,7 @@ func Run(ctx context.Context, cfg Config) (rep Report, err error) {
 		Version: 1, Started: time.Now().UTC(), Command: cfg.Command, Host: cfg.Host, Gateway: cfg.Gateway,
 		Catalog: catalogInfo(cfg, before), Aliases: maps.Clone(before.Aliases), Results: []Result{}, Skipped: []Skip{},
 	}
-	ids, err := resolveModels(cfg.Catalog, before, cfg.Models)
+	ids, err := ResolveModels(cfg.Catalog, before, cfg.Models)
 	if err != nil {
 		return rep, err
 	}
@@ -457,9 +457,9 @@ func primary(m catalog.Model) string {
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
-// resolveModels turns ids and aliases into ids, or returns every alias
+// ResolveModels turns ids and aliases into ids, or returns every alias
 // target when names is empty.
-func resolveModels(cat *catalog.Catalog, snap scheduler.Snapshot, names []string) ([]string, error) {
+func ResolveModels(cat *catalog.Catalog, snap scheduler.Snapshot, names []string) ([]string, error) {
 	if len(names) == 0 {
 		for _, a := range slices.Sorted(maps.Keys(snap.Aliases)) {
 			names = append(names, snap.Aliases[a])

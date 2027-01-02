@@ -30,7 +30,7 @@ func WAV(seconds int) []byte {
 	var b bytes.Buffer
 	le := func(v any) { _ = binary.Write(&b, binary.LittleEndian, v) }
 	b.WriteString("RIFF")
-	le(uint32(36 + 2*n))
+	le(uint32(36 + 2*n)) //nolint:gosec // G115: a few seconds of audio
 	b.WriteString("WAVEfmt ")
 	le(uint32(16))
 	le(uint16(1)) // PCM
@@ -40,7 +40,7 @@ func WAV(seconds int) []byte {
 	le(uint16(2))        // block align
 	le(uint16(16))       // bits per sample
 	b.WriteString("data")
-	le(uint32(2 * n))
+	le(uint32(2 * n)) //nolint:gosec // G115: a few seconds of audio
 	for i := range n {
 		le(int16(8000 * math.Sin(2*math.Pi*440*float64(i)/rate)))
 	}

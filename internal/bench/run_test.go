@@ -231,13 +231,13 @@ func TestRestore(t *testing.T) {
 func TestResolveModels(t *testing.T) {
 	cat := testCatalog(catalog.Model{ID: "a", Modality: catalog.ModalityChat}, catalog.Model{ID: "e", Modality: catalog.ModalityEmbed})
 	snap := scheduler.Snapshot{Aliases: map[string]string{"chat": "a", "embed": "e", "chat2": "a"}}
-	if got, err := resolveModels(cat, snap, nil); err != nil || !slices.Equal(got, []string{"a", "e"}) {
+	if got, err := ResolveModels(cat, snap, nil); err != nil || !slices.Equal(got, []string{"a", "e"}) {
 		t.Errorf("default: %v, %v; want the distinct alias targets [a e]", got, err)
 	}
-	if got, err := resolveModels(cat, snap, []string{"embed", "a"}); err != nil || !slices.Equal(got, []string{"e", "a"}) {
+	if got, err := ResolveModels(cat, snap, []string{"embed", "a"}); err != nil || !slices.Equal(got, []string{"e", "a"}) {
 		t.Errorf("aliases and ids: %v, %v; want [e a]", got, err)
 	}
-	if _, err := resolveModels(cat, snap, []string{"nope"}); err == nil {
+	if _, err := ResolveModels(cat, snap, []string{"nope"}); err == nil {
 		t.Error("an unknown model: want an error")
 	}
 }
